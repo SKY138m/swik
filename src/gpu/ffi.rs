@@ -1,0 +1,953 @@
+//! Raw `extern "C"` FFI declarations matching `hip/kernels.h` 1:1.
+//!
+//! No caller outside `src/gpu/mod.rs` should ever touch these unsafe functions directly.
+
+use std::ffi::{c_char, c_void};
+
+unsafe extern "C" {
+    pub fn my_hip_error_string(err: i32) -> *const c_char;
+
+    pub fn my_hip_device_count(count_out: *mut i32) -> i32;
+    pub fn my_hip_set_device(device_id: i32) -> i32;
+    pub fn my_hip_mem_free(free_bytes_out: *mut usize) -> i32;
+    pub fn my_hip_pci_bus_id(device_id: i32, buf: *mut c_char, len: i32) -> i32;
+    pub fn my_hip_device_info(
+        device_id: i32,
+        name_buf: *mut c_char,
+        name_buf_len: usize,
+        arch_buf: *mut c_char,
+        arch_buf_len: usize,
+        total_mem_bytes_out: *mut usize,
+        warp_size_out: *mut i32,
+    ) -> i32;
+
+    pub fn my_hip_malloc(ptr_out: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn my_hip_free(ptr: *mut c_void) -> i32;
+    pub fn my_hip_memcpy_h2d(
+        dst_dev: *mut c_void,
+        src_host: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_memcpy_d2h(
+        dst_host: *mut c_void,
+        src_dev: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
+    pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
+    pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
+
+    pub fn my_hip_event_create(event_out: *mut *mut c_void) -> i32;
+    pub fn my_hip_event_destroy(event: *mut c_void) -> i32;
+    pub fn my_hip_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn my_hip_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> i32;
+    pub fn my_hip_event_elapsed_ms(
+        ms_out: *mut f32,
+        start_event: *mut c_void,
+        end_event: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_stream_begin_capture(stream: *mut c_void) -> i32;
+    pub fn my_hip_stream_end_capture_instantiate(
+        stream: *mut c_void,
+        graph_exec_out: *mut *mut c_void,
+    ) -> i32;
+    pub fn my_hip_graph_launch(graph_exec: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn my_hip_graph_exec_destroy(graph_exec: *mut c_void) -> i32;
+
+    pub fn my_hip_matmul_f32(
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_w16a32(
+        x: *const f32,
+        w_f16: *const u16,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_f16(
+        x_f16: *const u16,
+        w_f16: *const u16,
+        y_f16: *mut u16,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_f32_to_f16(
+        src: *const f32,
+        dst_f16: *mut u16,
+        n_elems: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_wmma_f16_f32(
+        x_f16: *const u16,
+        w_f16: *const u16,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quantize_f16_to_i8_blk256(
+        src_f16: *const u16,
+        dst_i8: *mut i8,
+        dst_scales: *mut f32,
+        n_elems: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_wmma_i8_blk256_f32(
+        x_i8: *const i8,
+        x_scales: *const f32,
+        w_i8: *const i8,
+        w_scales: *const f32,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_swiglu_to_i8_blk256(
+        gate: *const f32,
+        up: *const f32,
+        out_i8: *mut i8,
+        out_scales: *mut f32,
+        out_sum16: *mut f32,
+        n: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_elem_gate_to_i8_blk256(
+        attn_out: *const f32,
+        gate: *const f32,
+        out_i8: *mut i8,
+        out_scales: *mut f32,
+        out_sum16: *mut f32,
+        n: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_post_norm_add_rms_norm_eps_to_i8_blk256(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        norm_out_i8: *mut i8,
+        norm_out_scales: *mut f32,
+        norm_out_sum16: *mut f32,
+        n_rows: i32,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_wmma(
+        x: *const f32,
+        w_f16: *const u16,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_ffn_gate_up_swiglu_gemv_w16a32(
+        x: *const f32,
+        w_gate_f16: *const u16,
+        w_up_f16: *const u16,
+        out: *mut f32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_ffn_gate_up_swiglu_wmma(
+        x: *const f32,
+        w_gate_f16: *const u16,
+        w_up_f16: *const u16,
+        out: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dequantize_row_f32(
+        src: *const u8,
+        dst: *mut f32,
+        ggml_type: i32,
+        n_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dequantize_row_f16(
+        src: *const u8,
+        dst_f16: *mut u16,
+        ggml_type: i32,
+        n_elems: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dequantize_row_i8_blk256(
+        src: *const u8,
+        dst_i8: *mut i8,
+        dst_scales: *mut f32,
+        ggml_type: i32,
+        n_elems: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_f32(
+        x: *const f32,
+        w: *const u8,
+        y: *mut f32,
+        ggml_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quantize_q8_1_f32(
+        x: *const f32,
+        out_q8_1: *mut u8,
+        n_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_repack_quant(
+        src: *const u8,
+        dst: *mut u8,
+        src_type: i32,
+        dst_type: i32,
+        n_rows: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_q8_1_f32(
+        x_q8_1: *const u8,
+        w: *const u8,
+        y: *mut f32,
+        ggml_type: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_q8_1_kv_q8_0_f32(
+        x_q8_1: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        yk: *mut f32,
+        yv: *mut f32,
+        kv_dim: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_gemv_qkvg_q8_1_f32(
+        x_q8_1: *const u8,
+        wq: *const u8, qt_q: i32, n_q: i32, yq: *mut f32,
+        wk: *const u8, qt_k: i32, n_k: i32, yk: *mut f32,
+        wv: *const u8, qt_v: i32, n_v: i32, yv: *mut f32,
+        wg: *const u8, qt_g: i32, n_g: i32, yg: *mut f32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
+        x_q8_1: *const u8,
+        w_gate: *const u8, qt_gate: i32,
+        w_up: *const u8, qt_up: i32,
+        gate_tmp_f32: *mut f32,
+        out_q8_1: *mut u8,
+        n_ff: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        out_q8_1: *mut u8,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_elem_gate_q8_1_f32(
+        attn_out: *const f32,
+        gate: *const f32,
+        out_q8_1: *mut u8,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_swiglu_q8_1_f32(
+        gate: *const f32,
+        up: *const f32,
+        out_q8_1: *mut u8,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_qk_norm_rope_kv_dev_f32(
+        q: *mut f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        d_pos: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        is_swa: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rms_norm_f32(
+        x: *const f32,
+        weight: *const f32,
+        out: *mut f32,
+        n_rows: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_add_rms_norm_f32(
+        x: *mut f32,
+        delta: *const f32,
+        weight: *const f32,
+        norm_out: *mut f32,
+        n_rows: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_post_norm_add_rms_norm_f32(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        norm_out: *mut f32,
+        n_rows: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rope_neox_f32(
+        x: *mut f32,
+        freq_factors: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        pos_start: i32,
+        freq_base: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rope_norm_f32(
+        x: *mut f32,
+        freq_factors: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        pos_start: i32,
+        freq_base: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_qkvg_post_f32(
+        qkvg: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        freq_factors: *const f32,
+        q_out: *mut f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        gate_out: *mut f32,
+        m: i32,
+        pos_start: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_qkvg_post_dev_f32(
+        qkvg: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        freq_factors: *const f32,
+        q_out: *mut f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        gate_out: *mut f32,
+        d_pos: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_shortconv_step_f32(
+        bcx: *const f32,
+        conv_weight: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n_embd: i32,
+        l_cache: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_kv_cache_write_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        pos: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_step_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        pos: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_head_gate_f32(
+        attn_out: *mut f32,
+        gate_logits: *const f32,
+        n_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_embed_lookup_f16(
+        table_f16: *const u16,
+        out_f32: *mut f32,
+        token_id: i32,
+        n_embd: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_swiglu_f32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_add_inplace_f32(
+        dst: *mut f32,
+        src: *const f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_argmax_f32(
+        data: *const f32,
+        out_idx: *mut i32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_elem_gate_f32(
+        out: *mut f32,
+        gate: *const f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_swiglu_to_f16(
+        gate: *const f32,
+        up: *const f32,
+        out_f16: *mut u16,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_elem_gate_to_f16(
+        attn_out: *const f32,
+        gate: *const f32,
+        out_f16: *mut u16,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_post_norm_add_rms_norm_eps_to_f16(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        norm_out_f16: *mut u16,
+        n_rows: i32,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_q8_1_batch_f32(
+        x_q8_1: *const u8,
+        w: *const u8,
+        y: *mut f32,
+        ggml_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_argmax_batch_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        m: i32,
+        n_vocab: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_topk16_logits_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        out_scores: *mut f32,
+        m: i32,
+        n_vocab: i32,
+        scale: f32,
+        softcap: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_copy_tap_f32(
+        src: *const f32,
+        taps: *mut f32,
+        m: i32,
+        dim: i32,
+        tap_idx: i32,
+        n_taps: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dflash_conv_f32(
+        x: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        out: *mut f32,
+        rows: i32,
+        h: i32,
+        side: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dflash_conv_add_rms_norm_f32(
+        res_io: *mut f32,
+        branch: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        norm_w: *const f32,
+        out_norm: *mut f32,
+        rows: i32,
+        h: i32,
+        side: i32,
+        eps: f32,
+        norm_start: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_dflash_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        kv_len: i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_logit_scale_softcap_f32(
+        logits: *mut f32,
+        n: i32,
+        scale: f32,
+        softcap: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_post_norm_add_rms_norm_eps_f32(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        norm_out: *mut f32,
+        n_rows: i32,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rope_norm_dev_f32(
+        x: *mut f32,
+        freq_factors: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        d_pos: *const i32,
+        freq_base: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_kv_cache_write_dev_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        d_pos: *const i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        elem_gate: *const f32,
+        out_q8_1: *mut u8,
+        d_pos: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_step_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        d_pos: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_shortconv_batch_f32(
+        bcx: *const f32,
+        conv_weight: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        m: i32,
+        n_embd: i32,
+        l_cache: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_kv_cache_write_batch_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        pos_start: i32,
+        m: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_batch_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        pos_start: i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_step_gated_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        gate_logits: *const f32,
+        out: *mut f32,
+        pos: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_step_gated_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        gate_logits: *const f32,
+        out: *mut f32,
+        d_pos: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_batch_gated_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        gate_logits: *const f32,
+        out: *mut f32,
+        pos_start: i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_sigmoid_head_gate_batch_f32(
+        attn_out: *mut f32,
+        gate_logits: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_embed_lookup_batch_f16(
+        table_f16: *const u16,
+        token_ids: *const i32,
+        out_f32: *mut f32,
+        m: i32,
+        n_embd: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_copy_f32(
+        src: *const f32,
+        dst: *mut f32,
+        src_offset: i32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_repack_tile16(
+        src: *const u8,
+        dst: *mut u8,
+        quant_type: i32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_wmma16_f16(
+        x_f16: *const u16,
+        w_t16: *const u8,
+        y: *mut f32,
+        splitk_scratch: *mut f32,
+        quant_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dequantize_tile16_row_f16(
+        w_t16: *const u8,
+        dst_f16: *mut u16,
+        quant_type: i32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_dequantize_tile16_row_i8_blk256(
+        w_t16: *const u8,
+        dst_i8: *mut i8,
+        dst_scales: *mut f32,
+        quant_type: i32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quantize_f32_to_i8_blk256_sum16(
+        src: *const f32,
+        dst_i8: *mut i8,
+        dst_scales: *mut f32,
+        dst_sum16: *mut f32,
+        n_elems: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_wmma16_i8(
+        x_i8: *const i8,
+        x_scales: *const f32,
+        x_sum16: *const f32,
+        w_t16: *const u8,
+        y: *mut f32,
+        splitk_scratch: *mut f32,
+        quant_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rope_neox_dev_f32(
+        x: *mut f32,
+        freq_factors: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        d_pos: *const i32,
+        freq_base: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_kv_cache_write_batch_dev_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        d_pos: *const i32,
+        m: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_batch_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        d_pos: *const i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_dflash_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        d_pos: *const i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_rope_norm_tree_dev_f32(
+        x: *mut f32,
+        freq_factors: *const f32,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        n_dims: i32,
+        d_pos: *const i32,
+        d_depths: *const i32,
+        freq_base: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_tree_dev_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        d_pos: *const i32,
+        d_depths: *const i32,
+        d_tree_mask: *const i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        swa_window: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_compact_kv_rows_f32(
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        pos_start: i32,
+        host_src_idx: *const i32,
+        n_keep: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_compact_rows_f32(
+        buf: *mut f32,
+        host_src_idx: *const i32,
+        n_keep: i32,
+        row_len: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}

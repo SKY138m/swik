@@ -1,0 +1,103 @@
+<h1 align="center">swik</h1>
+
+<h3 align="center">라데온 한 장으로 30B 모델을 빠르게.</h3>
+<p align="center">RDNA 4만 보고 Rust와 HIP C++로 만든 LLM 엔진입니다.</p>
+
+<p align="center">
+  <a href="#속도">속도</a> · <a href="#모델">모델</a> · <a href="#설치"><b>설치</b></a> ·
+  <a href="#그래픽카드">그래픽카드</a> · <a href="#옵션">옵션</a> · <a href="#문서">문서</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ab887" alt="MIT 라이선스"></a>
+  <img src="https://img.shields.io/badge/AMD-RDNA_4-ED1C24" alt="AMD RDNA 4">
+  <img src="https://img.shields.io/badge/OS-Linux-FCC624" alt="Linux">
+</p>
+
+<p align="center"><sub><a href="README.md">English</a> · <b>한국어</b></sub></p>
+
+## 속도
+
+**RX 9070 (16GB)** 한 장에서 Muse Glimmer 1.5 30B를 돌린 결과입니다.
+
+| | 초당 토큰 |
+| --- | ---: |
+| **코드 쓰기** | **84** |
+| **영어 쓰기** | **71** |
+| **한국어 쓰기** | **49** |
+| **질문 읽기** | **2,150** |
+
+<sub>IQ3_XXS, DFlash-2 초안 모델 사용, greedy, 256토큰. 질문 읽기는 2,638토큰, 초안 모델 끔. [여기까지 온 과정](docs/speed.md)</sub>
+
+## 모델
+
+| 모델 | 파일 | 크기 |
+| --- | --- | ---: |
+| **Meta Muse Glimmer 1.5 30B** | GSQ-RCO IQ3\_XXS | 11.76GiB |
+| **DFlash-2 초안 모델** (선택, 더 빨라짐) | `dflash-*.gguf` | 2GiB 미만 |
+
+[Hugging Face에서 받기](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
+
+## 설치
+
+Linux, ROCm(`hipcc` 포함), Rust 1.85 이상이 필요합니다.
+
+**1. 빌드**
+
+```sh
+git clone https://github.com/SKY138m/swik
+cd swik
+cargo build --release --features hip
+```
+
+**2. 모델 받기**
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -U huggingface_hub
+.venv/bin/hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+  --include "*IQ3_XXS.gguf" --include "dflash-*" --local-dir models
+```
+
+**3. 물어보기**
+
+```sh
+./target/release/swik \
+  --model models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --draft models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
+  --prompt "파이썬으로 뱀 게임 만들어줘."
+```
+
+## 그래픽카드
+
+| 그래픽카드 | 상태 |
+| --- | --- |
+| **RX 9070** | 확인함 |
+| **RX 9070 XT 등 다른 gfx1201** | 될 것으로 보이지만 아직 확인 못 함 |
+| **RX 9060 XT 16GB (gfx1200)** | 빌드만 확인 |
+
+확인 못 한 카드를 쓰신다면 [결과를 알려 주세요](https://github.com/SKY138m/swik/issues).
+
+## 옵션
+
+| 옵션 | 하는 일 |
+| --- | --- |
+| `--draft <파일>` | 초안 모델로 답변을 더 빠르게 |
+| `--system <글>` | 시스템 프롬프트 넣기 |
+| `--device <번호>` | 쓸 그래픽카드 고르기 |
+| `--reasoning <단계>` | 생각 길이: `low`, `medium`, `high`, `xhigh`(기본) |
+| `--show-thinking` | 답변 전의 생각 과정 보기 |
+
+나머지는 `swik --help`에 있습니다.
+
+## 문서
+
+[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [속도 기록](docs/speed.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
+
+## 감사
+
+[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)(양자화 표와 형식), [Strata](https://github.com/Niko1221/Strata)(초안 생성과 커널 설계), [DFlash](https://github.com/z-lab/dflash)(초안 방식)의 작업을 바탕으로 했습니다. 무엇이 어디서 왔는지는 [제3자 고지](THIRD_PARTY.md)에 적었습니다.
+
+---
+
+[MIT 라이선스](LICENSE) · [제3자 고지](THIRD_PARTY.md)

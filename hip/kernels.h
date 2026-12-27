@@ -1,0 +1,1047 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// Runtime & Memory Management (C ABI boundary between Rust and HIP C++)
+//
+// Convention for EVERY function in this header:
+//   - Returns `int32_t` HIP error code (`0 == hipSuccess`).
+//   - All pointers are opaque `void*` / typed raw pointers; ownership & RAII
+//     live on the Rust side (`src/gpu/mod.rs`).
+//   - Every kernel takes `void* stream` (`NULL` = default stream) and checks
+//     `hipGetLastError()` before returning.
+// ============================================================================
+
+const char* my_hip_error_string(int32_t err);
+
+int32_t my_hip_device_count(int32_t* count_out);
+int32_t my_hip_set_device(int32_t device_id);
+int32_t my_hip_mem_free(size_t* free_bytes_out);
+int32_t my_hip_pci_bus_id(int32_t device_id, char* buf, int32_t len);
+int32_t my_hip_device_info(
+    int32_t device_id,
+    char*   name_buf,
+    size_t  name_buf_len,
+    char*   arch_buf,
+    size_t  arch_buf_len,
+    size_t* total_mem_bytes_out,
+    int32_t* warp_size_out
+);
+
+int32_t my_hip_malloc(void** ptr_out, size_t bytes);
+int32_t my_hip_free(void* ptr);
+int32_t my_hip_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, void* stream);
+int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, void* stream);
+
+int32_t my_hip_stream_create(void** stream_out);
+int32_t my_hip_stream_destroy(void* stream);
+int32_t my_hip_stream_sync(void* stream);
+
+int32_t my_hip_event_create(void** event_out);
+int32_t my_hip_event_destroy(void* event);
+int32_t my_hip_event_record(void* event, void* stream);
+int32_t my_hip_stream_wait_event(void* stream, void* event);
+int32_t my_hip_event_elapsed_ms(float* ms_out, void* start_event, void* end_event);
+
+// HIP Graph capture/replay for zero-launch-overhead Decode (M == 1).
+int32_t my_hip_stream_begin_capture(void* stream);
+int32_t my_hip_stream_end_capture_instantiate(void* stream, void** graph_exec_out);
+int32_t my_hip_graph_launch(void* graph_exec, void* stream);
+int32_t my_hip_graph_exec_destroy(void* graph_exec);
+
+// ============================================================================
+// Multi-Token Matrix Multiplication Kernels
+//
+// Shape convention (matches GGUF linear weights directly):
+//   X : [M, K] row-major  (M = number of tokens >= 1, K = in_features)
+//   W : [N, K] row-major  (N = out_features,          K = in_features)
+//   Y : [M, N] row-major  (Y[m, n] = sum_{k=0..K-1} X[m, k] * W[n, k])
+// ============================================================================
+
+/// Pure F32: W(f32) * X(f32) -> Y(f32), F32 accumulation.
+int32_t my_hip_matmul_f32(
+    const float* x,
+    const float* w,
+    float*       y,
+    int32_t      m,
+    int32_t      n,
+    int32_t      k,
+    void*        stream
+);
+
+/// F16 weights (native GGUF) * F32 activations -> Y(f32), F32 accumulation.
+int32_t my_hip_matmul_w16a32(
+    const float*    x,
+    const uint16_t* w_f16,
+    float*          y,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Pure F16 I/O: W(f16) * X(f16) -> Y(f16), F32 accumulation.
+int32_t my_hip_matmul_f16(
+    const uint16_t* x_f16,
+    const uint16_t* w_f16,
+    uint16_t*       y_f16,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Convert F32 array to F16 on GPU.
+int32_t my_hip_f32_to_f16(
+    const float* src,
+    uint16_t*    dst_f16,
+    int64_t      n_elems,
+    void*        stream
+);
+
+/// Double-buffered 128x128x64 RDNA4 WMMA GEMM: X(f16) * W(f16)^T -> Y(f32).
+int32_t my_hip_matmul_wmma_f16_f32(
+    const uint16_t* x_f16,
+    const uint16_t* w_f16,
+    float*          y,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Quantize F16 array to per-256-block signed int8 + float32 scales on GPU.
+int32_t my_hip_quantize_f16_to_i8_blk256(
+    const uint16_t* src_f16,
+    int8_t*         dst_i8,
+    float*          dst_scales,
+    int64_t         n_elems,
+    void*           stream
+);
+
+/// RDNA4 IU8 WMMA GEMM (128x128x128 / 128x64x128, per-256-block scales): X(i8) * W(i8)^T -> Y(f32).
+int32_t my_hip_matmul_wmma_i8_blk256_f32(
+    const int8_t* x_i8,
+    const float*  x_scales,
+    const int8_t* w_i8,
+    const float*  w_scales,
+    float*        y,
+    int32_t       m,
+    int32_t       n,
+    int32_t       k,
+    void*         stream
+);
+
+/// Fused SwiGLU directly to per-256-block signed int8 + float32 scales (+ optional per-16-elem float sums).
+int32_t my_hip_swiglu_to_i8_blk256(
+    const float* gate,
+    const float* up,
+    int8_t*      out_i8,
+    float*       out_scales,
+    float*       out_sum16,
+    int64_t      n,
+    void*        stream
+);
+
+/// Fused sigmoid elementwise gate directly to per-256-block signed int8 + float32 scales (+ optional per-16-elem float sums).
+int32_t my_hip_sigmoid_elem_gate_to_i8_blk256(
+    const float* attn_out,
+    const float* gate,
+    int8_t*      out_i8,
+    float*       out_scales,
+    float*       out_sum16,
+    int64_t      n,
+    void*        stream
+);
+
+/// Fused post-norm + residual add + next RMSNorm directly to per-256-block int8 + float32 scales (+ optional per-16-elem float sums).
+int32_t my_hip_post_norm_add_rms_norm_eps_to_i8_blk256(
+    float*       x,
+    const float* delta,
+    const float* post_weight,
+    const float* next_weight,
+    int8_t*      norm_out_i8,
+    float*       norm_out_scales,
+    float*       norm_out_sum16,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+);
+
+/// RDNA4 WMMA (gfx1200/gfx1201): casts X(f32)->fp16 in LDS, W(f16) -> Y(f32), F32 acc.
+int32_t my_hip_matmul_wmma(
+    const float*    x,
+    const uint16_t* w_f16,
+    float*          y,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Fused M==1 FFN gate + up + SwiGLU GEMV: out[n] = silu(dot(w_gate[n], x)) * dot(w_up[n], x).
+int32_t my_hip_ffn_gate_up_swiglu_gemv_w16a32(
+    const float*    x,
+    const uint16_t* w_gate_f16,
+    const uint16_t* w_up_f16,
+    float*          out,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Fused multi-token FFN gate + up + SwiGLU WMMA (RDNA4 gfx12).
+int32_t my_hip_ffn_gate_up_swiglu_wmma(
+    const float*    x,
+    const uint16_t* w_gate_f16,
+    const uint16_t* w_up_f16,
+    float*          out,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Quantized block dequantization to F32 (supports all 13 GGML quant types in Glimmer 1.5).
+int32_t my_hip_dequantize_row_f32(
+    const uint8_t* src,
+    float*         dst,
+    int32_t        ggml_type,
+    int32_t        n_elems,
+    void*          stream
+);
+
+/// Quantized matmul with F32 activations & F32 accumulation: Y[m, n] = X[m, k] * dequant(W[n, k])^T.
+int32_t my_hip_matmul_quant_f32(
+    const float*   x,
+    const uint8_t* w,
+    float*         y,
+    int32_t        ggml_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// Quantize F32 activation vector [n_elems] into Q8_1 blocks (40 bytes per 32 floats).
+int32_t my_hip_quantize_q8_1_f32(
+    const float* x,
+    uint8_t*     out_q8_1,
+    int32_t      n_elems,
+    void*        stream
+);
+
+/// Lossless GPU weight repacker: converts IQ1_S/IQ1_M -> RP2 (50), Q3_K -> RP3_Q3K (51),
+/// IQ2_XXS/IQ2_XS -> RP3_IQ2 (52) on load for zero-LUT peak-bandwidth RDNA4 GEMV.
+int32_t my_hip_repack_quant(
+    const uint8_t* src,
+    uint8_t*       dst,
+    int32_t        src_type,
+    int32_t        dst_type,
+    int32_t        n_rows,
+    int32_t        k,
+    void*          stream
+);
+
+/// Fast M==1 Q8_1 + RDNA4 sudot4 + LDS-LUT quantized GEMV for all 13 GGML types.
+int32_t my_hip_matmul_quant_q8_1_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* w,
+    float*         y,
+    int32_t        ggml_type,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// Fused Q8_0 KV projection (attn_k + attn_v in 1 launch).
+int32_t my_hip_matmul_quant_q8_1_kv_q8_0_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* wk,
+    const uint8_t* wv,
+    float*         yk,
+    float*         yv,
+    int32_t        kv_dim,
+    int32_t        k,
+    void*          stream
+);
+
+/// Single-launch fused Q + K + V + Gate GEMV (mixed quant types).
+int32_t my_hip_glimmer_gemv_qkvg_q8_1_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* wq, int32_t qt_q, int32_t n_q, float* yq,
+    const uint8_t* wk, int32_t qt_k, int32_t n_k, float* yk,
+    const uint8_t* wv, int32_t qt_v, int32_t n_v, float* yv,
+    const uint8_t* wg, int32_t qt_g, int32_t n_g, float* yg,
+    int32_t        k,
+    void*          stream
+);
+
+/// Single-launch (homo) or 2-launch (mixed) specialized FFN Gate + Up + SwiGLU -> Q8_1.
+int32_t my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* w_gate, int32_t qt_gate,
+    const uint8_t* w_up,   int32_t qt_up,
+    float*         gate_tmp_f32,
+    uint8_t*       out_q8_1,
+    int32_t        n_ff,
+    int32_t        k,
+    void*          stream
+);
+
+/// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.
+int32_t my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
+    float*       x,
+    const float* delta,
+    const float* post_weight,
+    const float* next_weight,
+    uint8_t*     out_q8_1,
+    int32_t      dim,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+);
+
+/// Fused elementwise sigmoid gate + Q8_1 quantize: `out_q8_1 = quant_q8_1(attn_out * sigmoid(gate))`.
+int32_t my_hip_sigmoid_elem_gate_q8_1_f32(
+    const float* attn_out,
+    const float* gate,
+    uint8_t*     out_q8_1,
+    int32_t      n,
+    void*        stream
+);
+
+/// Fused SwiGLU + Q8_1 quantize: `out_q8_1 = quant_q8_1(silu(gate) * up)`.
+int32_t my_hip_swiglu_q8_1_f32(
+    const float* gate,
+    const float* up,
+    uint8_t*     out_q8_1,
+    int32_t      n,
+    void*        stream
+);
+
+/// Fused M==1 Glimmer QK-Norm + optional Interleaved RoPE + KV cache write (head_dim == 128).
+int32_t my_hip_glimmer_qk_norm_rope_kv_dev_f32(
+    float*         q,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        is_swa,
+    float          freq_base,
+    float          eps,
+    void*          stream
+);
+
+// ============================================================================
+// RMSNorm Kernel (multi-row: full hidden [M, D] or per-head [M * H, head_dim])
+// ============================================================================
+
+int32_t my_hip_rms_norm_f32(
+    const float* x,
+    const float* weight,
+    float*       out,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        eps,
+    void*        stream
+);
+
+/// Fused residual add + RMSNorm: `x[i] += delta[i]; norm_out[i] = rms_norm(x, weight)[i]`.
+int32_t my_hip_add_rms_norm_f32(
+    float*       x,
+    const float* delta,
+    const float* weight,
+    float*       norm_out,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        eps,
+    void*        stream
+);
+
+/// Fused post-norm + residual add + optional next RMSNorm.
+int32_t my_hip_post_norm_add_rms_norm_f32(
+    float*       x,
+    const float* delta,
+    const float* post_weight,
+    const float* next_weight,
+    float*       norm_out,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        eps,
+    void*        stream
+);
+
+// ============================================================================
+// NeoX Rotary Position Embedding (in-place on [M, n_heads, head_dim])
+// ============================================================================
+
+int32_t my_hip_rope_neox_f32(
+    float*       x,
+    const float* freq_factors, // NULL for standard RoPE (SWA layers)
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      head_dim,
+    int32_t      n_dims,
+    int32_t      pos_start,
+    float        freq_base,
+    void*        stream
+);
+
+/// Interleaved (NORM) RoPE: rotates pairs (2*i, 2*i + 1) for Glimmer SWA layers.
+int32_t my_hip_rope_norm_f32(
+    float*       x,
+    const float* freq_factors,
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      head_dim,
+    int32_t      n_dims,
+    int32_t      pos_start,
+    float        freq_base,
+    void*        stream
+);
+
+/// Fused Q+K+V+gate post-processing (head_dim == 128):
+/// Splits qkvg[m, q_dim + 2*kv_dim + n_heads], applies QK-Norm + NeoX RoPE to Q and K,
+/// writes Q to q_out, K/V directly to k_cache/v_cache at pos_start..pos_start+m, and gate to gate_out.
+int32_t my_hip_qkvg_post_f32(
+    const float* qkvg,
+    const float* q_norm,
+    const float* k_norm,
+    const float* freq_factors, // NULL for standard RoPE
+    float*       q_out,
+    float*       k_cache,
+    float*       v_cache,
+    float*       gate_out,
+    int32_t      m,
+    int32_t      pos_start,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      n_dims,
+    float        freq_base,
+    float        eps,
+    void*        stream
+);
+
+/// Device-pos variant of `my_hip_qkvg_post_f32` for M == 1 HIP Graph capture (`*d_pos`).
+int32_t my_hip_qkvg_post_dev_f32(
+    const float*   qkvg,
+    const float*   q_norm,
+    const float*   k_norm,
+    const float*   freq_factors,
+    float*         q_out,
+    float*         k_cache,
+    float*         v_cache,
+    float*         gate_out,
+    const int32_t* d_pos,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        n_dims,
+    float          freq_base,
+    float          eps,
+    void*          stream
+);
+
+// ============================================================================
+// ShortConv1D Step (causal depthwise conv + B/C/X gating + state shift)
+// ============================================================================
+
+int32_t my_hip_shortconv_step_f32(
+    const float* bcx,
+    const float* conv_weight,
+    float*       state,
+    float*       out,
+    int32_t      n_embd,
+    int32_t      l_cache,
+    void*        stream
+);
+
+int32_t my_hip_shortconv_batch_f32(
+    const float* bcx,         // [m, 3 * n_embd]
+    const float* conv_weight, // [n_embd, l_cache]
+    float*       state,       // [n_embd, l_cache - 1]
+    float*       out,         // [m, n_embd]
+    int32_t      m,
+    int32_t      n_embd,
+    int32_t      l_cache,
+    void*        stream
+);
+
+// ============================================================================
+// KV Cache Write, GQA/SWA Attention Step, and Per-Head Sigmoid Gate
+// ============================================================================
+
+int32_t my_hip_kv_cache_write_f32(
+    const float* k_in,
+    const float* v_in,
+    float*       k_cache,
+    float*       v_cache,
+    int32_t      pos,
+    int32_t      kv_dim,
+    void*        stream
+);
+
+int32_t my_hip_attention_step_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float*       out,
+    int32_t      pos,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      swa_window, // 0 = full causal attention
+    void*        stream
+);
+
+int32_t my_hip_sigmoid_head_gate_f32(
+    float*       attn_out,
+    const float* gate_logits,
+    int32_t      n_heads,
+    int32_t      head_dim,
+    void*        stream
+);
+
+int32_t my_hip_kv_cache_write_batch_f32(
+    const float* k_in,    // [m, kv_dim]
+    const float* v_in,    // [m, kv_dim]
+    float*       k_cache,
+    float*       v_cache,
+    int32_t      pos_start,
+    int32_t      m,
+    int32_t      kv_dim,
+    void*        stream
+);
+
+int32_t my_hip_attention_batch_f32(
+    const float* q,       // [m, n_heads, head_dim]
+    const float* k_cache,
+    const float* v_cache,
+    float*       out,     // [m, n_heads, head_dim]
+    int32_t      pos_start,
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      swa_window,
+    void*        stream
+);
+
+/// Fused decode attention + per-head sigmoid gate (head_dim == 128).
+int32_t my_hip_attention_step_gated_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    const float* gate_logits,
+    float*       out,
+    int32_t      pos,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      swa_window,
+    void*        stream
+);
+
+/// Device-pos variant of `my_hip_attention_step_gated_f32` for HIP Graph capture (`*d_pos`).
+int32_t my_hip_attention_step_gated_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    const float*   gate_logits,
+    float*         out,
+    const int32_t* d_pos,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+/// Fused prefill Q4-tiled attention + per-head sigmoid gate (head_dim == 128).
+int32_t my_hip_attention_batch_gated_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    const float* gate_logits,
+    float*       out,
+    int32_t      pos_start,
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      swa_window,
+    void*        stream
+);
+
+int32_t my_hip_sigmoid_head_gate_batch_f32(
+    float*       attn_out,    // [m, n_heads, head_dim]
+    const float* gate_logits, // [m, n_heads]
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      head_dim,
+    void*        stream
+);
+
+// ============================================================================
+// Elementwise & Utility Kernels (Embedding Lookup, SwiGLU, Residual Add, Argmax)
+// ============================================================================
+
+int32_t my_hip_embed_lookup_f16(
+    const uint16_t* table_f16,
+    float*          out_f32,
+    int32_t         token_id,
+    int32_t         n_embd,
+    void*           stream
+);
+
+int32_t my_hip_embed_lookup_batch_f16(
+    const uint16_t* table_f16,
+    const int32_t*  token_ids, // [m] on device
+    float*          out_f32,   // [m, n_embd]
+    int32_t         m,
+    int32_t         n_embd,
+    void*           stream
+);
+
+int32_t my_hip_copy_f32(
+    const float* src,
+    float*       dst,
+    int32_t      src_offset,
+    int32_t      n,
+    void*        stream
+);
+
+int32_t my_hip_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float*       out,
+    int32_t      n,
+    void*        stream
+);
+
+int32_t my_hip_add_inplace_f32(
+    float*       dst,
+    const float* src,
+    int32_t      n,
+    void*        stream
+);
+
+int32_t my_hip_argmax_f32(
+    const float* data,
+    int32_t*     out_idx,
+    int32_t      n,
+    void*        stream
+);
+
+/// Elementwise sigmoid gate: `out[i] *= sigmoid(gate[i])`.
+int32_t my_hip_sigmoid_elem_gate_f32(
+    float*       out,
+    const float* gate,
+    int32_t      n,
+    void*        stream
+);
+
+/// Fused post-norm + residual add + optional next RMSNorm with separate epsilons.
+int32_t my_hip_post_norm_add_rms_norm_eps_f32(
+    float*       x,
+    const float* delta,
+    const float* post_weight,
+    const float* next_weight,
+    float*       norm_out,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+);
+
+/// Interleaved (NORM) RoPE with device pos pointer (`*d_pos`) for HIP Graph capture.
+int32_t my_hip_rope_norm_dev_f32(
+    float*         x,
+    const float*   freq_factors,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        head_dim,
+    int32_t        n_dims,
+    const int32_t* d_pos,
+    float          freq_base,
+    void*          stream
+);
+
+/// Device-pos KV cache write for M == 1 HIP Graph capture.
+int32_t my_hip_kv_cache_write_dev_f32(
+    const float*   k_in,
+    const float*   v_in,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    int32_t        kv_dim,
+    void*          stream
+);
+
+/// Device-pos decode attention (no head gate) for M == 1 HIP Graph capture.
+int32_t my_hip_attention_step_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    const int32_t* d_pos,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+/// Fused Glimmer M==1 attention + elementwise sigmoid gate -> Q8_1 (head_dim == 128).
+int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    const float*   elem_gate,
+    uint8_t*       out_q8_1,
+    const int32_t* d_pos,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+/// Fast wave32 parallel dequantization to F16 (for RDNA4 WMMA prefill).
+int32_t my_hip_dequantize_row_f16(
+    const uint8_t* src,
+    uint16_t*      dst_f16,
+    int32_t        ggml_type,
+    int64_t        n_elems,
+    void*          stream
+);
+
+/// Fused SwiGLU -> F16 output for prefill WMMA (eliminates F32 ffn_hidden traffic).
+int32_t my_hip_swiglu_to_f16(
+    const float* gate,
+    const float* up,
+    uint16_t*    out_f16,
+    int32_t      n,
+    void*        stream
+);
+
+/// Fused elementwise sigmoid attention gate -> F16 output for prefill WMMA.
+int32_t my_hip_sigmoid_elem_gate_to_f16(
+    const float* attn_out,
+    const float* gate,
+    uint16_t*    out_f16,
+    int32_t      n,
+    void*        stream
+);
+
+/// Fused post_norm(post_eps) + residual_add + next_rms_norm(next_eps) -> F16 output (for WMMA prefill).
+int32_t my_hip_post_norm_add_rms_norm_eps_to_f16(
+    float*       x,
+    const float* delta,
+    const float* post_weight,
+    const float* next_weight,
+    uint16_t*    norm_out_f16,
+    int32_t      n_rows,
+    int32_t      dim,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+);
+
+/// Small-batch (M = 1..64) Q8_1 quantized GEMM sharing W across M tokens in registers.
+int32_t my_hip_matmul_quant_q8_1_batch_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* w,
+    float*         y,
+    int32_t        ggml_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// Batch argmax over [m, n_vocab] F32 logits -> [m] int32 token IDs.
+int32_t my_hip_argmax_batch_f32(
+    const float* logits,
+    int32_t*     out_ids,
+    int32_t      m,
+    int32_t      n_vocab,
+    void*        stream
+);
+
+/// Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to winners.
+int32_t my_hip_topk16_logits_f32(
+    const float* logits,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    float        scale,
+    float        softcap,
+    void*        stream
+);
+
+/// Copy hidden state [m, dim] into tap buffer [m, n_taps * dim] at slice `tap_idx`.
+int32_t my_hip_copy_tap_f32(
+    const float* src,
+    float*       taps,
+    int32_t      m,
+    int32_t      dim,
+    int32_t      tap_idx,
+    int32_t      n_taps,
+    void*        stream
+);
+
+/// DFlash-2 grouped causal-in-block conv (side = 0).
+int32_t my_hip_dflash_conv_f32(
+    const float* x,
+    const float* delta,
+    const float* base,
+    float*       out,
+    int32_t      rows,
+    int32_t      H,
+    int32_t      side,
+    void*        stream
+);
+
+/// DFlash-2 grouped conv (side = 1) + residual add + optional RMSNorm (rows >= norm_start).
+int32_t my_hip_dflash_conv_add_rms_norm_f32(
+    float*       res_io,
+    const float* branch,
+    const float* delta,
+    const float* base,
+    const float* norm_w,
+    float*       out_norm,
+    int32_t      rows,
+    int32_t      H,
+    int32_t      side,
+    float        eps,
+    int32_t      norm_start,
+    void*        stream
+);
+
+/// Non-causal DFlash-2 GQA attention over [start_pos .. kv_len - 1] (head_dim == 128).
+int32_t my_hip_attention_dflash_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float*       out,
+    int32_t      kv_len,
+    int32_t      m,
+    int32_t      n_heads,
+    int32_t      n_kv_heads,
+    int32_t      head_dim,
+    int32_t      swa_window,
+    void*        stream
+);
+
+/// Logit scaling + softcap: `logits[i] = softcap * tanh((logits[i] * scale) / softcap)`.
+int32_t my_hip_logit_scale_softcap_f32(
+    float*  logits,
+    int32_t n,
+    float   scale,
+    float   softcap,
+    void*   stream
+);
+
+/// Repack quantized weights from row-major to Tile16 (+0 B VRAM, 16-row coalesced).
+int32_t my_hip_repack_tile16(
+    const uint8_t* src,
+    uint8_t*       dst,
+    int32_t        quant_type,
+    int32_t        rows,
+    int32_t        cols,
+    void*          stream
+);
+
+/// RDNA4 FP16 WMMA quantized GEMM for M = 1..16 tokens over Tile16 weights (optional Split-K).
+int32_t my_hip_matmul_quant_wmma16_f16(
+    const uint16_t* x_f16,
+    const uint8_t*  w_t16,
+    float*          y,
+    float*          splitk_scratch,
+    int32_t         quant_type,
+    int32_t         m,
+    int32_t         n,
+    int32_t         k,
+    void*           stream
+);
+
+/// Dequantize Tile16 weights to row-major F16 (for Prefill WMMA in Tile16 mode).
+int32_t my_hip_dequantize_tile16_row_f16(
+    const uint8_t* w_t16,
+    uint16_t*      dst_f16,
+    int32_t        quant_type,
+    int32_t        rows,
+    int32_t        cols,
+    void*          stream
+);
+
+/// Dequantize row-major quantized weights to per-256-block int8 + float32 scales (for IU8 WMMA prefill).
+int32_t my_hip_dequantize_row_i8_blk256(
+    const uint8_t* src,
+    int8_t*        dst_i8,
+    float*         dst_scales,
+    int32_t        ggml_type,
+    int64_t        n_elems,
+    void*          stream
+);
+
+/// Dequantize Tile16 weights to row-major per-256-block int8 + float32 scales (for IU8 WMMA prefill).
+int32_t my_hip_dequantize_tile16_row_i8_blk256(
+    const uint8_t* w_t16,
+    int8_t*        dst_i8,
+    float*         dst_scales,
+    int32_t        quant_type,
+    int32_t        rows,
+    int32_t        cols,
+    void*          stream
+);
+
+/// Quantize F32 [m, k] to per-256-block signed int8 + float32 scales + per-16-elem float sums (for IU8 Verify-16).
+int32_t my_hip_quantize_f32_to_i8_blk256_sum16(
+    const float* src,
+    int8_t*      dst_i8,
+    float*       dst_scales,
+    float*       dst_sum16,
+    int64_t      n_elems,
+    void*        stream
+);
+
+/// RDNA4 IU8 WMMA Verify-16 kernel (1..16 tokens, Tile16 weights, Split-K).
+int32_t my_hip_matmul_quant_wmma16_i8(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w_t16,
+    float*         y,
+    float*         splitk_scratch,
+    int32_t        quant_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+int32_t my_hip_rope_neox_dev_f32(
+    float*         x,
+    const float*   freq_factors,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        head_dim,
+    int32_t        n_dims,
+    const int32_t* d_pos,
+    float          freq_base,
+    void*          stream
+);
+
+int32_t my_hip_kv_cache_write_batch_dev_f32(
+    const float*   k_in,
+    const float*   v_in,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        kv_dim,
+    void*          stream
+);
+
+int32_t my_hip_attention_batch_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+int32_t my_hip_attention_dflash_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+/// Interleaved (NORM) RoPE with per-token tree depth offsets `d_depths[m]`.
+int32_t my_hip_rope_norm_tree_dev_f32(
+    float*         x,
+    const float*   freq_factors,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        head_dim,
+    int32_t        n_dims,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    float          freq_base,
+    void*          stream
+);
+
+/// Tree-masked GQA attention for speculative tree verification (`m <= 16`).
+int32_t my_hip_attention_tree_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    const int32_t* d_tree_mask,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+/// In-place topological KV compaction for accepted tree path (`src_idx[k] >= k`, `k = 0..n_keep-1`).
+int32_t my_hip_compact_kv_rows_f32(
+    float*         k_cache,
+    float*         v_cache,
+    int32_t        pos_start,
+    const int32_t* host_src_idx,
+    int32_t        n_keep,
+    int32_t        kv_dim,
+    void*          stream
+);
+
+/// In-place topological row compaction (e.g. DFlash taps buffer, `src_idx[k] >= k`).
+int32_t my_hip_compact_rows_f32(
+    float*         buf,
+    const int32_t* host_src_idx,
+    int32_t        n_keep,
+    int32_t        row_len,
+    void*          stream
+);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif

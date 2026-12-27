@@ -1,0 +1,52 @@
+[package]
+name = "swik"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Clean, readable RDNA4 (HIP C++ / Rust) inference engine for Glimmer 1.5 30B"
+
+[features]
+default = []
+hip = []
+# Developer-only kernel tests and benchmarks (they use a small reference model).
+kernel-tests = ["hip"]
+
+[[bin]]
+name = "glimmer_run"
+path = "src/bin/glimmer_run.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "bench_gpu"
+path = "src/bin/bench_gpu.rs"
+required-features = ["kernel-tests"]
+
+[[bin]]
+name = "test_quant13"
+path = "src/bin/test_quant13.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "test_hip_matmul"
+path = "src/bin/test_hip_matmul.rs"
+required-features = ["kernel-tests"]
+
+[[bin]]
+name = "test_hip_kernels"
+path = "src/bin/test_hip_kernels.rs"
+required-features = ["kernel-tests"]
+
+[[bin]]
+name = "profile_gpu"
+path = "src/bin/profile_gpu.rs"
+required-features = ["kernel-tests"]
+
+[dependencies]
+half = "2.4"
+memmap2 = "0.9"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

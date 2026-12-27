@@ -1,0 +1,8 @@
+/target/
+*.gguf
+*.bin
+*.f32
+dumps/
+__pycache__/
+*.pyc
+.DS_Store
