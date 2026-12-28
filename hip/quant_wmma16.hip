@@ -4078,6 +4078,8 @@ int32_t my_hip_matmul_quant_wmma16_i8_il(
     }
     const int n_sb256 = k >> 8;
     const int n_wg_x  = ((n >> 4) + 7) >> 3;
+    // FFN down for this model (N=6656, K=19968) benefits from a deeper split.
+    // Attention output has the same N but K=4096, so it keeps the 112-WG target.
     const int target_wgs = (n_wg_x >= 40 && n_wg_x < 112 && n_sb256 >= 64) ? 416 : 112;
     int nsk = 1;
     if (splitk_scratch != nullptr && n_wg_x < target_wgs && n_sb256 >= 4) {
