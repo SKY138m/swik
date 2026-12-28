@@ -248,7 +248,7 @@ README의 숫자는 이 표입니다. 위의 기록은 Abliterated 파일과 예
 
 - **일치**: tree/linear `ko`/`en`/`code` 256토큰 모두 기준선과 100% 일치. IL/융합 단계에서 짧은 프롬프트(`m<16` tail)와 old 모델의 IL on/off 토큰도 exact 확인. `test_il`은 12개 exec type의 IL↔Tile16 왕복과 IU8/FP16 WMMA `max_abs=0`을 통과.
 - **IL**: 16행×256열 lane-contiguous 레이아웃으로 52층 416개 레이어 행렬을 같은 바이트 수로 재배치(상주 VRAM +0). `output.weight`와 드래프트는 Tile16 유지. 짧은 prefill(`m<16`)에서만 최대 54.5 MiB의 일시적 unpack scratch 사용.
-- **융합**: `m=16` graph verify에서 **FFN gate/up**을 한 커널에서 실행해 두 번의 런치를 하나로 묶었습니다(두 경로 모두 split-K를 쓰지 않았습니다). QKVG 융합 코드도 있었지만, 이 모델은 `q_dim=4096`, `kv_dim=256`으로 `qkvg_blocks=68`인데 당시 가드가 `>=112`라서 실제로는 q/k/v/gate가 4개 따로 split-K로 실행됐습니다. 아래 `fb16782`의 개선은 IL 레이아웃과 FFN gate/up 융합에서 나온 것입니다. (2026-12-28 확인: 가드를 낮춰 QKVG를 실제로 묶으면 verify는 29.8ms까지 줄지만 split-K가 사라져 토큰이 달라지므로 채택하지 않았습니다.)
+- **융합**: `m=16` graph verify에서 **FFN gate/up**을 한 커널에서 실행해 두 번의 런치를 하나로 묶었습니다(두 경로 모두 split-K를 쓰지 않았습니다). QKVG 융합 코드도 있었지만, 이 모델은 `q_dim=4096`, `kv_dim=256`으로 `qkvg_blocks=68`인데 당시 가드가 `>=112`라서 실제로는 q/k/v/gate가 4개 따로 split-K로 실행됐습니다. 아래 `fb16782`의 개선은 IL 레이아웃과 FFN gate/up 융합에서 나온 것입니다. (2026-12-28 확인: 가드를 낮춰 QKVG를 실제로 묶으면 verify는 29.8ms까지 줄지만 split-K가 사라져 토큰이 달라져 이 단계에서는 채택하지 않았습니다. 이후 F32 기준 KL·top-1 검사로 판정해 기본으로 켰습니다. 아래 "QKVG 융합 채택과 품질 검사" 참고.)
 - **tree attention**: dot reduction을 `ds_bpermute` 5단계에서 RDNA VALU `v_permlane16`/`v_permlanex16` 5단계로 교체. xor-16/8/4/2/1 합산 순서는 그대로라 bit-exact. `pos=288` profile 기준 tree attention `3.52 → 2.69 ms`(−24%), linear batch(`1.90 ms`)와의 격차 `1.62 → 0.79 ms`.
 - **전체 개선**: Tile16 대비 verify `−2.9~3.1 ms/r`, tok/s `+7.7~8.2%`. 최종 `mtp`는 ko `2.07`, en `2.95`, code `3.54`(기준선과 동일).
 - **폐기한 tree attention 변형**: prefix KV를 토큰 그룹(T=2/4)에서 공유(`4.04`/`4.52 ms`), head-group H=16(`3.82 ms`), 16-lane/query(`3.93 ms`), exp2 1회 분기(`3.76 ms`), 2-position prefetch(`3.62 ms`), `KCHUNK=64`(`6.80 ms`). WMMA linear attention으로 대체하면 code 53번째 토큰에서 parity가 깨져 채택하지 않음.
@@ -270,3 +270,18 @@ README의 숫자는 이 표입니다. 위의 기록은 Abliterated 파일과 예
 - **배리어**: tree/linear 출력은 exact로 변하지 않았습니다. IL fused 커널의 `global_inv` 24→0, single/F16 IL 커널 2→0. tree verify 시간은 noise 범위, linear는 소폭/neutral. 같은 `u32x4_t`를 F16 stage_x에 시도했으나 일부 F16 IL 타입의 VGPR이 급증(예: 47→136)해 원복.
 - **제외**: PR #1 커밋 3(clang 23 WMMA cast)은 clang 21.1.8에서 `quant_wmma16.hip`·`matmul.hip` device object가 적용 전후 바이트 단위로 동일해 성능 이득이 없으므로 남기지 않았습니다(출력 parity는 exact).
 - **검증**: `test_il` 12종 통과, tree/linear `ko`/`en`/`code` 256토큰 exact, `SWIK_VERIFY_IL=0` tree 3종도 exact.
+
+## QKVG 융합 채택과 품질 검사 (2026-12-28)
+
+QKVG를 한 커널로 묶으면 split-K가 사라져 합산 순서가 달라집니다. 토큰이 같은지만 보면 품질을 판단할 수 없어, F32 정답을 따라가며 KL과 top-1 일치율을 재는 `benchmarks/quality_eval.py`로 판정했습니다. 방법은 `benchmarks/README.md`에 있습니다.
+
+- **조건**: 36프롬프트(ko/en/code 각 12개) × 16자리 = 576자리, F32 프리필 KV 고정, linear `m=16` verify.
+
+| 모드 | KL(F32‖mode), 평균 ± 표본 표준편차 | top-1 일치 |
+|---|---:|---:|
+| IU8 (QKVG 끔) | `0.00098 ± 0.00149` | `99.65%` (2자리 불일치) |
+| IU8 (QKVG 켬, 기본) | `0.00091 ± 0.00133` | `99.48%` (3자리 불일치) |
+
+- **판정**: top-1 차이는 1자리이고 KL은 36개 중 23개에서 QKVG 쪽이 더 낮아, 품질 차이가 없다고 보고 기본으로 켰습니다. `SWIK_VERIFY_QKVG=0`으로 끌 수 있습니다.
+- **속도** (같은 36프롬프트, 256토큰, EOS 중단 없음, 프롬프트당 1회): verify `31.46 → 30.06 ms/r`. 36개 모두에서 짧아졌습니다(평균 -1.41 ms). tok/s(`91.6 → 96.2`, 표본 표준편차 `18~23`)는 생성 내용에 따라 크게 흔들려 판단 기준으로 쓰지 않았습니다.
+- **한계**: 한 프롬프트의 16자리는 서로 상관되어 있어 독립 표본은 36개에 가깝습니다. 답변의 첫 16토큰만 봤고, tree verify 경로는 직접 재지 않았습니다.
