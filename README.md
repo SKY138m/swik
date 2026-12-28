@@ -18,7 +18,7 @@
 
 ## Speed
 
-Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB)**:
+Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, 2800MHz, 269W)**:
 
 | | tokens/s |
 | --- | ---: |
