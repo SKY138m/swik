@@ -3413,11 +3413,11 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
     auto load_x_sb = [&](int buf, int sb) {
         const int t = threadIdx.x >> 4;
         const int col16 = (threadIdx.x & 15) * 16;
-        uint4 v = {0, 0, 0, 0};
+        u32x4_t v = {0, 0, 0, 0};
         if (t < m) {
-            v = *reinterpret_cast<const uint4*>(&x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
+            v = *reinterpret_cast<const u32x4_t*>(&x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
         }
-        *reinterpret_cast<uint4*>(&s_x[buf][t * 272 + col16]) = v;
+        *reinterpret_cast<u32x4_t*>(&s_x[buf][t * 272 + col16]) = v;
         if (threadIdx.x < 16) {
             s_sx[buf][threadIdx.x] = (threadIdx.x < m)
                 ? x_scales[static_cast<size_t>(threadIdx.x) * n_sb256 + sb] : 0.0f;
@@ -3527,12 +3527,12 @@ __device__ __forceinline__ void il_i8_nsk1_body(
     auto load_x_sb = [&](int buf, int sb) {
         const int t = static_cast<int>(threadIdx.x) >> 4;
         const int col16 = (static_cast<int>(threadIdx.x) & 15) * 16;
-        uint4 v = {0, 0, 0, 0};
+        u32x4_t v = {0, 0, 0, 0};
         if (t < m) {
-            v = *reinterpret_cast<const uint4*>(
+            v = *reinterpret_cast<const u32x4_t*>(
                 &x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
         }
-        *reinterpret_cast<uint4*>(&s_x[buf][t * 272 + col16]) = v;
+        *reinterpret_cast<u32x4_t*>(&s_x[buf][t * 272 + col16]) = v;
         if (threadIdx.x < 16) {
             s_sx[buf][threadIdx.x] = (threadIdx.x < m)
                 ? x_scales[static_cast<size_t>(threadIdx.x) * n_sb256 + sb] : 0.0f;
