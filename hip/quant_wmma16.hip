@@ -3440,7 +3440,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
     };
 
     load_x_sb(0, sb_start);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int c       = lane & 15;
@@ -3487,7 +3487,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
         }
 
         if (sb + 1 < sb_end) {
-            __syncthreads();
+            LDS_BARRIER();
         }
     }
 
@@ -3555,7 +3555,7 @@ __device__ __forceinline__ void il_i8_nsk1_body(
     };
 
     load_x_sb(0, 0);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = static_cast<int>(threadIdx.x) & 31;
     const int c       = lane & 15;
@@ -3603,7 +3603,7 @@ __device__ __forceinline__ void il_i8_nsk1_body(
         }
 
         if (sb + 1 < n_sb256) {
-            __syncthreads();
+            LDS_BARRIER();
         }
     }
 
@@ -3819,7 +3819,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     };
 
     stage_x(0, sb_begin);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane = tid & 31;
     const int c    = lane & 15;
@@ -3850,7 +3850,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
             );
         }
 
-        if (more) __syncthreads();
+        if (more) LDS_BARRIER();
     }
 
     if (active && row < n) {
