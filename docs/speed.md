@@ -253,3 +253,20 @@ README의 숫자는 이 표입니다. 위의 기록은 Abliterated 파일과 예
 - **전체 개선**: Tile16 대비 verify `−2.9~3.1 ms/r`, tok/s `+7.7~8.2%`. 최종 `mtp`는 ko `2.07`, en `2.95`, code `3.54`(기준선과 동일).
 - **폐기한 tree attention 변형**: prefix KV를 토큰 그룹(T=2/4)에서 공유(`4.04`/`4.52 ms`), head-group H=16(`3.82 ms`), 16-lane/query(`3.93 ms`), exp2 1회 분기(`3.76 ms`), 2-position prefetch(`3.62 ms`), `KCHUNK=64`(`6.80 ms`). WMMA linear attention으로 대체하면 code 53번째 토큰에서 parity가 깨져 채택하지 않음.
 - **참고**: Strata는 tree speculation/tree attention, IL 레이아웃, 융합 dispatch의 MIT 라이선스 설계 참고이며 구현은 독립 작성(Strata 소스 복사 없음). `THIRD_PARTY.md` 참조. `v_permlane*`은 AMD RDNA/LLVM 컴파일러 intrinsic.
+
+## PR #1 검증 커널 수정 반영 (2026-12-28)
+
+공식 new+new, greedy 256토큰, `--stop-eos`. tok/s는 3회 평균(spec prof 없이), verify는 `SWIK_SPEC_PROF=1` 3회 평균. 최종 브랜치 `perf/strata-gap`의 코드 커밋은 `2fbd507`, `434a659`, `8dbe426`, `27272ab`이며 PR #1의 세 번째 커밋은 제외했습니다.
+
+| 항목 | 기준선 `e82320d` | PR #1 반영 후 |
+|---|---|---|
+| tok/s ko / en / code | 53.42 / 76.64 / 91.51 | **54.87 / 78.16 / 93.69** |
+| verify ms/r (tree) ko / en / code | 32.15 / 31.92 / 32.21 | **31.26 / 31.14 / 31.40** |
+| verify ms/r (linear) ko / en / code | — | 31.44 / 31.03 / 31.41 |
+| tree/linear parity | exact | **exact** |
+
+- **적용**: PR #1 커밋 1 `2fbd507`(Tile16 IU8 `load_x_sb`의 `uint4` 임시변수를 `ext_vector_type(4)`로) + 같은 수정을 새 IL IU8 single/fused loader에 적용 `434a659`; PR #1 커밋 2 `8dbe426`(LDS 전용 `LDS_BARRIER`) + IL 커널 6개 배리어에 같은 적용 `27272ab`.
+- **IQ2_S**: IL-on profile 총 `36.40 → 35.37 ms`, IQ2S `4.74 → 4.62 ms`(pos=161). IL-off profile 총 `37.96 → 36.99 ms`, IQ2S `5.12 → 4.95 ms`. 커밋 1 단독으로는 IL-on IQ2S가 `4.74 → 4.74 ms`로 변하지 않았고(IL-off만 `5.12 → 4.98 ms`), 새 IL 커널에 같은 임시변수 수정을 넣은 `434a659`에서 production 이득이 나왔습니다.
+- **배리어**: tree/linear 출력은 exact로 변하지 않았습니다. IL fused 커널의 `global_inv` 24→0, single/F16 IL 커널 2→0. tree verify 시간은 noise 범위, linear는 소폭/neutral. 같은 `u32x4_t`를 F16 stage_x에 시도했으나 일부 F16 IL 타입의 VGPR이 급증(예: 47→136)해 원복.
+- **제외**: PR #1 커밋 3(clang 23 WMMA cast)은 clang 21.1.8에서 `quant_wmma16.hip`·`matmul.hip` device object가 적용 전후 바이트 단위로 동일해 성능 이득이 없으므로 남기지 않았습니다(출력 parity는 exact).
+- **검증**: `test_il` 12종 통과, tree/linear `ko`/`en`/`code` 256토큰 exact, `SWIK_VERIFY_IL=0` tree 3종도 exact.
