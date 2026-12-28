@@ -958,7 +958,6 @@ impl<'a> GlimmerGpuModel<'a> {
         let n_layer = self.cfg.n_layer;
         let use_iu8 = std::env::var_os("SWIK_VERIFY_FP16").is_none();
         let prof_fused = std::env::var_os("SWIK_VERIFY_PROF_FUSED").is_some();
-        let ffn_splitk = std::env::var("SWIK_VERIFY_FFN_SPLITK").is_ok_and(|v| v != "0");
 
         let e0 = gpu::GpuEvent::new()?;
         let e1 = gpu::GpuEvent::new()?;
@@ -1156,7 +1155,7 @@ impl<'a> GlimmerGpuModel<'a> {
                                 &state.verify_x_scales,
                                 &state.verify_x_sum16,
                                 dst,
-                                if ffn_splitk { Some(&mut state.verify_splitk) } else { None },
+                                None,
                                 m,
                                 n_ff,
                                 n_embd,
@@ -1783,8 +1782,6 @@ impl<'a> GlimmerGpuModel<'a> {
             let key = (model_id, taps_ptr);
             if state.verify_graph.is_none() || state.verify_graph_key != key {
                 let use_iu8_verify = std::env::var_os("SWIK_VERIFY_FP16").is_none();
-                let ffn_fuse = std::env::var("SWIK_VERIFY_FFN_FUSE").map_or(true, |v| v != "0");
-                let ffn_splitk = std::env::var("SWIK_VERIFY_FFN_SPLITK").is_ok_and(|v| v != "0");
                 stream.sync()?;
                 stream.begin_capture()?;
 
@@ -1884,7 +1881,7 @@ impl<'a> GlimmerGpuModel<'a> {
                             m, n_embd, post_eps, eps, s,
                         )?;
 
-                        if ffn_fuse && layer.ffn_gate.is_interleaved && layer.ffn_up.is_interleaved {
+                        if layer.ffn_gate.is_interleaved && layer.ffn_up.is_interleaved {
                             let ops = [
                                 gpu::FusedIlOp {
                                     w: layer.ffn_gate.data.as_ptr(),
@@ -1909,8 +1906,8 @@ impl<'a> GlimmerGpuModel<'a> {
                                 Some(stream),
                             )?;
                         } else {
-                            verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, if ffn_splitk { Some(&mut state.verify_splitk) } else { None }, m, n_ff, n_embd, stream)?;
-                            verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, if ffn_splitk { Some(&mut state.verify_splitk) } else { None }, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, None, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, None, m, n_ff, n_embd, stream)?;
                         }
                         gpu::swiglu_to_i8_blk256(&state.ffn_gate, &state.ffn_up, &mut state.verify_x_i8, &mut state.verify_x_scales, Some(&mut state.verify_x_sum16), m * n_ff, s)?;
                         verify_i8_matmul(&layer.ffn_down, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.op_out, Some(&mut state.verify_splitk), m, n_embd, n_ff, stream)?;

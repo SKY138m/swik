@@ -28,7 +28,6 @@
 #include "quant_tables.h"
 
 #include <hip/hip_fp16.h>
-#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -3382,17 +3381,17 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
     __shared__ int8_t   s_x[2][16 * 272];
     __shared__ float    s_sx[2][16];
     __shared__ float    s_xsum[2][kNeedsSum ? (16 * 16) : 1];
-    __shared__ uint32_t s_xor[kNeedsSign ? 32 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 32 : 1];
+    __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
+    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
     __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
-        if (threadIdx.x < 32) {
-            s_xor[threadIdx.x] = kSignXor4T16[threadIdx.x & 15];
-            s_add[threadIdx.x] = kSignAdd4T16[threadIdx.x & 15];
+        if (threadIdx.x < 16) {
+            s_xor[threadIdx.x] = kSignXor4T16[threadIdx.x];
+            s_add[threadIdx.x] = kSignAdd4T16[threadIdx.x];
         }
     }
     if constexpr (QT == SQ_IQ3_XXS) {
@@ -3477,7 +3476,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
 
             il_eval_i8<QT>(
                 lane_chunk, side_base, c, h, s_x_row, xsum,
-                s_xor + (h << 4), s_add + (h << 4), s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
                 facc_sb, acc
             );
 
@@ -3600,7 +3599,7 @@ __device__ __forceinline__ void il_i8_nsk1_body(
 
             il_eval_i8<QT>(
                 lane_chunk, side_base, c, h, s_x_row, xsum,
-                s_xor + (h << 4), s_add + (h << 4), s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
                 facc_sb, acc
             );
 
@@ -3639,9 +3638,9 @@ __device__ __forceinline__ void il_init_tables_dyn(
     const int nt = static_cast<int>(blockDim.x);
     const bool needs_sign =
         (qt == SQ_IQ2_XXS || qt == SQ_IQ2_XS || qt == SQ_IQ2_S || qt == SQ_IQ3_XXS || qt == SQ_IQ3_S);
-    if (needs_sign && tid < 32) {
-        s_xor[tid] = kSignXor4T16[tid & 15];
-        s_add[tid] = kSignAdd4T16[tid & 15];
+    if (needs_sign && tid < 16) {
+        s_xor[tid] = kSignXor4T16[tid];
+        s_add[tid] = kSignAdd4T16[tid];
     }
     if (qt == SQ_IQ3_XXS) {
         for (int i = tid; i < 256; i += nt) s_u32_lut[i] = iq3xxs_grid[i];
@@ -3676,8 +3675,8 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_fused_kernel
     __shared__ int8_t   s_x[2][16 * 272];
     __shared__ float    s_sx[2][16];
     __shared__ float    s_xsum[2][16 * 16];
-    __shared__ uint32_t s_xor[32];
-    __shared__ uint32_t s_add[32];
+    __shared__ uint32_t s_xor[16];
+    __shared__ uint32_t s_add[16];
     __shared__ uint32_t s_u32_lut[512];
     __shared__ uint64_t s_u64_lut[1024];
     __shared__ uint8_t  s_ksigns[128];
@@ -3916,16 +3915,11 @@ int32_t my_hip_matmul_quant_wmma16_i8(
     }
     const int n_sb256 = k >> 8;
     const int n_wg_x  = ((n >> 4) + 7) >> 3;
-    int target_wgs = (n_wg_x >= 40 && n_wg_x < 112) ? 416 : 112;
-    if (const char* env = std::getenv("SWIK_IL_TARGET_WGS")) {
-        const int v = std::atoi(env);
-        if (v > 0) target_wgs = v;
-    }
     int nsk = 1;
-    if (splitk_scratch != nullptr && n_wg_x < target_wgs && n_sb256 >= 4) {
+    if (splitk_scratch != nullptr && n_wg_x < 112 && n_sb256 >= 4) {
         const int max_nsk_buf = static_cast<int>((8 * 16 * 8192) / (static_cast<int64_t>(m) * n));
         const int max_nsk = (max_nsk_buf < n_sb256) ? max_nsk_buf : n_sb256;
-        nsk = (target_wgs + n_wg_x - 1) / n_wg_x;
+        nsk = (112 + n_wg_x - 1) / n_wg_x;
         if (nsk > max_nsk) nsk = max_nsk;
         if (nsk < 1) nsk = 1;
     }
@@ -4084,11 +4078,7 @@ int32_t my_hip_matmul_quant_wmma16_i8_il(
     }
     const int n_sb256 = k >> 8;
     const int n_wg_x  = ((n >> 4) + 7) >> 3;
-    int target_wgs = (n_wg_x >= 40 && n_wg_x < 112) ? 416 : 112;
-    if (const char* env = std::getenv("SWIK_IL_TARGET_WGS")) {
-        const int v = std::atoi(env);
-        if (v > 0) target_wgs = v;
-    }
+    const int target_wgs = (n_wg_x >= 40 && n_wg_x < 112 && n_sb256 >= 64) ? 416 : 112;
     int nsk = 1;
     if (splitk_scratch != nullptr && n_wg_x < target_wgs && n_sb256 >= 4) {
         const int max_nsk_buf = static_cast<int>((8 * 16 * 8192) / (static_cast<int64_t>(m) * n));
@@ -4161,16 +4151,9 @@ int32_t my_hip_matmul_quant_wmma16_i8_il_fused(
     float* Y[4] = {y0, y1, y2, y3};
     int32_t N[4] = {n0, n1, n2, n3};
     int32_t QT[4] = {qt0, qt1, qt2, qt3};
-    int nw = 0;
-    if (const char* env = std::getenv("SWIK_IL_FUSED_WAVES")) {
-        const int v = std::atoi(env);
-        if (v == 4 || v == 8) nw = v;
-    }
-    if (nw == 0) {
-        int wgs8 = 0;
-        for (int i = 0; i < n_ops; ++i) wgs8 += (N[i] + 127) >> 7;
-        nw = (wgs8 < 112) ? 4 : 8;
-    }
+    int wgs8 = 0;
+    for (int i = 0; i < n_ops; ++i) wgs8 += (N[i] + 127) >> 7;
+    const int nw = (wgs8 < 112) ? 4 : 8;
     const int rowtile = nw * 16;
     int32_t total_blocks = 0;
     IlFusedOp ops[4]{};

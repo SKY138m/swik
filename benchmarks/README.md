@@ -81,10 +81,9 @@ repacked `RP2_IQ1` type used by IQ1_S/IQ1_M weights.
 
 The fused IL verify kernel chooses 4 waves/128 threads when an 8-wave launch
 would produce fewer than 112 workgroups (the small QKVG dispatch), and 8
-waves/256 threads otherwise (FFN gate/up). Single-matrix IL dispatches with
-`40 <= n_wg_x < 112` (for example FFN down) use a 416-workgroup split-K target.
-These choices are overridable for experiments with `SWIK_IL_FUSED_WAVES=4|8` and
-`SWIK_IL_TARGET_WGS=<n>`. The FFN experiments also retain
-`SWIK_VERIFY_FFN_FUSE=0` and `SWIK_VERIFY_FFN_SPLITK=1`. With `--profile`,
+waves/256 threads otherwise (FFN gate/up). Single-matrix IL dispatches that are
+both large-N and long-K (`40 <= n_wg_x < 112` and `n_sb256 >= 64`, i.e. FFN
+down for this model) use a 416-workgroup split-K target. This keeps the
+attention-output path on the default split-K target. With `--profile`,
 `SWIK_VERIFY_PROF_FUSED=1` profiles the fused QKVG and FFN gate/up kernels
 instead of the split single-kernel path.
