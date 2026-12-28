@@ -31,6 +31,16 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+// Workgroup barrier for data exchanged through LDS (__shared__) only.
+// __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
+// in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+#define LDS_BARRIER()                                               \
+    do {                                                            \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_barrier();                               \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+
 namespace {
 
 typedef _Float16 fp16x8_t __attribute__((ext_vector_type(8)));
@@ -841,7 +851,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
     };
 
     stage_x(0, sb_begin);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane = tid & 31;
     const int c    = lane & 15;
@@ -874,7 +884,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
         }
 
         // Publishes the staged step and releases the buffer just consumed.
-        if (more) __syncthreads();
+        if (more) LDS_BARRIER();
     }
 
     if (active) {
@@ -947,7 +957,7 @@ __global__ __launch_bounds__(256, 2) void dequantize_tile16_row_f16_kernel(
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsSign || QT == SQ_IQ4_XS) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int n_tiles = rows >> 4;
@@ -1021,7 +1031,7 @@ __global__ __launch_bounds__(128, 2) void dequantize_tile16_row_i8_blk256_kernel
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsSign || QT == SQ_IQ4_XS) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int n_tiles = rows >> 4;
@@ -1470,7 +1480,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
     };
 
     load_x_sb(0, sb_start);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int c       = lane & 15;
@@ -1948,7 +1958,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
         }
 
         if (sb + 1 < sb_end) {
-            __syncthreads();
+            LDS_BARRIER();
         }
     }
 

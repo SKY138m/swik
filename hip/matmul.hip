@@ -16,6 +16,16 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+// Workgroup barrier for data exchanged through LDS (__shared__) only.
+// __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
+// in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+#define LDS_BARRIER()                                               \
+    do {                                                            \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_barrier();                               \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+
 namespace {
 
 constexpr int kWavesPerBlock = 8; // 8 waves * 32 lanes = 256 threads/block on RDNA4
@@ -1287,7 +1297,7 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
     } else if (tid < 128 + BN) {
         s_sw[tid - 128] = sw_ptr ? sw_ptr[0] : 0.0f;
     }
-    __syncthreads();
+    LDS_BARRIER();
 
     auto run_bk128 = [&](i32x8_t (&iacc)[2][2], int nk, bool has_next, uint4 (&pa)[4], uint4 (&pb)[2]) {
         #pragma unroll
@@ -1330,7 +1340,7 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
 
         // First half: [k0, k0 + 128), prefetch [k0 + 128, k0 + 256)
         run_bk128(iacc, k0 + 128, true, pa, pb);
-        __syncthreads();
+        LDS_BARRIER();
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int r = l_r0 + p * 32;
@@ -1341,7 +1351,7 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
             const int r = l_r0 + p * 32;
             *reinterpret_cast<uint4*>(&s_b[r][l_col]) = pb[p];
         }
-        __syncthreads();
+        LDS_BARRIER();
 
         // Second half: [k0 + 128, k0 + 256), prefetch next blk's first half
         const bool has_next = (blk + 1 < n_blk);
@@ -1367,7 +1377,7 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
         }
 
         if (has_next) {
-            __syncthreads();
+            LDS_BARRIER();
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const int r = l_r0 + p * 32;
@@ -1383,7 +1393,7 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
             } else if (tid < 128 + BN) {
                 s_sw[tid - 128] = sw_ptr ? sw_ptr[blk + 1] : 0.0f;
             }
-            __syncthreads();
+            LDS_BARRIER();
         }
     }
 
@@ -1515,7 +1525,7 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
     } else {
         s_sw[tid - 128] = sw_ptr ? sw_ptr[0] : 0.0f;
     }
-    __syncthreads();
+    LDS_BARRIER();
 
     for (int blk = 0; blk < n_blk; ++blk) {
         i32x8_t iacc[2][4];
@@ -1557,14 +1567,14 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
             (void)af0; (void)af1; (void)bf0; (void)bf1; (void)bf2; (void)bf3;
 #endif
         }
-        __syncthreads();
+        LDS_BARRIER();
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int r = l_r0 + p * 32;
             *reinterpret_cast<uint4*>(&s_a[r][l_col]) = pa[p];
             *reinterpret_cast<uint4*>(&s_b[r][l_col]) = pb[p];
         }
-        __syncthreads();
+        LDS_BARRIER();
 
         const bool has_next = (blk + 1 < n_blk);
         if (has_next) {
@@ -1614,7 +1624,7 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
         }
 
         if (has_next) {
-            __syncthreads();
+            LDS_BARRIER();
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const int r = l_r0 + p * 32;
@@ -1626,7 +1636,7 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
             } else {
                 s_sw[tid - 128] = sw_ptr ? sw_ptr[blk + 1] : 0.0f;
             }
-            __syncthreads();
+            LDS_BARRIER();
         }
     }
 
