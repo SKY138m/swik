@@ -243,12 +243,12 @@ README의 숫자는 이 표입니다. 위의 기록은 Abliterated 파일과 예
 |---|---|---:|---:|---:|---:|---:|---:|
 | Tile16 기준선 | — | 49.39 | 71.08 | 84.96 | 35.21 | 34.80 | 35.18 |
 | IL verify 레이아웃 | `65d24a7` | 51.36 | 73.40 | 88.06 | 33.65 | 33.51 | 33.74 |
-| + QKVG/gate-up 융합 (416개 전부 IL) | `fb16782` | 52.36 | 75.10 | 90.01 | 32.87 | 32.62 | 32.85 |
+| + FFN gate/up 융합 (416개 전부 IL) | `fb16782` | 52.36 | 75.10 | 90.01 | 32.87 | 32.62 | 32.85 |
 | + tree attention permlane | `8c57d01` | **53.42** | **76.64** | **91.51** | **32.15** | **31.92** | **32.21** |
 
 - **일치**: tree/linear `ko`/`en`/`code` 256토큰 모두 기준선과 100% 일치. IL/융합 단계에서 짧은 프롬프트(`m<16` tail)와 old 모델의 IL on/off 토큰도 exact 확인. `test_il`은 12개 exec type의 IL↔Tile16 왕복과 IU8/FP16 WMMA `max_abs=0`을 통과.
 - **IL**: 16행×256열 lane-contiguous 레이아웃으로 52층 416개 레이어 행렬을 같은 바이트 수로 재배치(상주 VRAM +0). `output.weight`와 드래프트는 Tile16 유지. 짧은 prefill(`m<16`)에서만 최대 54.5 MiB의 일시적 unpack scratch 사용.
-- **융합**: `m=16` graph verify의 QKVG(최대 4행렬)와 ffn gate/up을 한 커널에서 실행해 split-K/reduce를 제거.
+- **융합**: `m=16` graph verify에서 **FFN gate/up**을 한 커널에서 실행해 두 번의 런치를 하나로 묶었습니다(두 경로 모두 split-K를 쓰지 않았습니다). QKVG 융합 코드도 있었지만, 이 모델은 `q_dim=4096`, `kv_dim=256`으로 `qkvg_blocks=68`인데 당시 가드가 `>=112`라서 실제로는 q/k/v/gate가 4개 따로 split-K로 실행됐습니다. 아래 `fb16782`의 개선은 IL 레이아웃과 FFN gate/up 융합에서 나온 것입니다. (2026-12-28 확인: 가드를 낮춰 QKVG를 실제로 묶으면 verify는 29.8ms까지 줄지만 split-K가 사라져 토큰이 달라지므로 채택하지 않았습니다.)
 - **tree attention**: dot reduction을 `ds_bpermute` 5단계에서 RDNA VALU `v_permlane16`/`v_permlanex16` 5단계로 교체. xor-16/8/4/2/1 합산 순서는 그대로라 bit-exact. `pos=288` profile 기준 tree attention `3.52 → 2.69 ms`(−24%), linear batch(`1.90 ms`)와의 격차 `1.62 → 0.79 ms`.
 - **전체 개선**: Tile16 대비 verify `−2.9~3.1 ms/r`, tok/s `+7.7~8.2%`. 최종 `mtp`는 ko `2.07`, en `2.95`, code `3.54`(기준선과 동일).
 - **폐기한 tree attention 변형**: prefix KV를 토큰 그룹(T=2/4)에서 공유(`4.04`/`4.52 ms`), head-group H=16(`3.82 ms`), 16-lane/query(`3.93 ms`), exp2 1회 분기(`3.76 ms`), 2-position prefetch(`3.62 ms`), `KCHUNK=64`(`6.80 ms`). WMMA linear attention으로 대체하면 code 53번째 토큰에서 parity가 깨져 채택하지 않음.
