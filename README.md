@@ -22,9 +22,9 @@ Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB)**:
 
 | | tokens/s |
 | --- | ---: |
-| **Writes code** | **84** |
-| **Writes English** | **71** |
-| **Writes Korean** | **49** |
+| **Writes code** | **94** |
+| **Writes English** | **78** |
+| **Writes Korean** | **55** |
 | **Reads your prompt** | **2,150** |
 
 <sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off. [How it got here](docs/speed.md).</sub>
