@@ -27,6 +27,11 @@ path = "src/bin/test_quant13.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "test_il"
+path = "src/bin/test_il.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "test_hip_matmul"
 path = "src/bin/test_hip_matmul.rs"
 required-features = ["kernel-tests"]

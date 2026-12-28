@@ -12,6 +12,16 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 
+// Workgroup barrier for data exchanged through LDS (__shared__) only.
+// __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
+// in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+#define LDS_BARRIER()                                               \
+    do {                                                            \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_barrier();                               \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+
 namespace {
 
 __global__ void kv_cache_write_f32_kernel(
@@ -39,6 +49,29 @@ __device__ __forceinline__ float wave32_allreduce_sum(float v) {
     v += __shfl_xor(v, 4);
     v += __shfl_xor(v, 2);
     v += __shfl_xor(v, 1);
+    return v;
+}
+
+// RDNA VALU permlane reduction for calls where all 32 lanes are active.
+// Same xor-16/8/4/2/1 sum order as wave32_allreduce_sum, but avoids the
+// ds_bpermute LDS round trips.
+__device__ __forceinline__ float permlane16_xor(float v, int lo, int hi) {
+    int r = __builtin_amdgcn_permlane16(0, __float_as_int(v), lo, hi, true, true);
+    return __int_as_float(r);
+}
+
+__device__ __forceinline__ float permlane_xor16(float v) {
+    int r = __builtin_amdgcn_permlanex16(
+        0, __float_as_int(v), 0x76543210, static_cast<int>(0xfedcba98), true, true);
+    return __int_as_float(r);
+}
+
+__device__ __forceinline__ float wave32_allreduce_sum_permlane(float v) {
+    v += permlane_xor16(v);
+    v += permlane16_xor(v, static_cast<int>(0xfedcba98), 0x76543210);
+    v += permlane16_xor(v, 0x32107654, static_cast<int>(0xba98fedc));
+    v += permlane16_xor(v, 0x54761032, static_cast<int>(0xdcfe98ba));
+    v += permlane16_xor(v, 0x67452301, static_cast<int>(0xefcdab89));
     return v;
 }
 
@@ -370,7 +403,7 @@ __global__ __launch_bounds__(128, 2) void attention_batch_wmma_d128_gfx12_kernel
                 s_vt[kv_col_t + c][kv_row_t] = static_cast<_Float16>(0.0f);
             }
         }
-        __syncthreads();
+        LDS_BARRIER();
 
         // 1. S = Q @ K^T -> [16, 32] (two 16x16 tiles)
         attn_fp32x8_t s0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -432,7 +465,7 @@ __global__ __launch_bounds__(128, 2) void attention_batch_wmma_d128_gfx12_kernel
             }
         }
 
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     // Epilogue: normalize by 1 / l_sum and store Out[m, n_heads, 128]
@@ -527,7 +560,7 @@ __global__ void attention_decode_splitk_d128_kernel(
         s_l[wave_id] = l_sum;
     }
     s_acc[wave_id][lane] = acc;
-    __syncthreads();
+    LDS_BARRIER();
 
     if (wave_id == 0) {
         float g_m = -FLT_MAX;
@@ -650,7 +683,7 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
         s_l[wave_id] = l_sum;
     }
     s_acc[wave_id][lane] = acc;
-    __syncthreads();
+    LDS_BARRIER();
 
     if (wave_id == 0) {
         float g_m = -FLT_MAX;
@@ -680,7 +713,7 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
         s_out[base + 2] = (g_acc.z * factor) * (1.0f / (1.0f + expf(-g4.z)));
         s_out[base + 3] = (g_acc.w * factor) * (1.0f / (1.0f + expf(-g4.w)));
     }
-    __syncthreads();
+    LDS_BARRIER();
 
     const float v = s_out[wave_id * 32 + lane];
     const float amax = attn_wave32_max(fabsf(v));
@@ -1378,14 +1411,14 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     __shared__ float s_v[KCHUNK][128];
 
     auto process_chunk = [&](int n_valid) {
-        __syncthreads();
+        LDS_BARRIER();
         if (valid_h) {
             #pragma unroll
             for (int c = 0; c < KCHUNK; ++c) {
                 if (c >= n_valid) break;
                 const float4 k4 = *reinterpret_cast<const float4*>(&s_k[c][lane * 4]);
                 float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-                dot = wave32_allreduce_sum(dot);
+                dot = wave32_allreduce_sum_permlane(dot);
                 const float score = dot * scale_log2;
                 const float m_new = fmaxf(m_max, score);
                 const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
@@ -1399,7 +1432,7 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
                 m_max = m_new;
             }
         }
-        __syncthreads();
+        LDS_BARRIER();
     };
 
     // 1. Prefix KV [start_pos .. pos_start) in tiles of KCHUNK

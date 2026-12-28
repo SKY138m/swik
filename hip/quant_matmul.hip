@@ -23,6 +23,16 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+// Workgroup barrier for data exchanged through LDS (__shared__) only.
+// __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
+// in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+#define LDS_BARRIER()                                               \
+    do {                                                            \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_barrier();                               \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+
 namespace {
 
 enum GgmlQuantType : int32_t {
@@ -804,7 +814,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_gemv256_4sb_kernel(
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsLds) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int lane    = threadIdx.x & 31;
@@ -869,7 +879,7 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S || QT == QT_IQ4_XS) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int lane    = threadIdx.x & 31;
@@ -1217,7 +1227,7 @@ __global__ __launch_bounds__(128) void matmul_quant_q8_1_gemv_q8_0_splitk_kernel
     acc = wave32_reduce_sum_q(acc);
     __shared__ float s_wave[4];
     if (lane == 0) s_wave[wave_id] = acc;
-    __syncthreads();
+    LDS_BARRIER();
     if (threadIdx.x == 0) {
         y[row] = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
     }
@@ -1238,7 +1248,7 @@ __global__ __launch_bounds__(256) void matmul_quant_q8_1_gemv_q2_0_kernel(
         ((threadIdx.x >> 4) & 3) - 1,
         ((threadIdx.x >> 6) & 3) - 1
     );
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
@@ -2063,7 +2073,7 @@ __global__ __launch_bounds__(128) void matmul_quant_q8_1_kv_q8_0_kernel(
     acc = wave32_reduce_sum_q(acc);
     __shared__ float s_wave[4];
     if (lane == 0) s_wave[wave_id] = acc;
-    __syncthreads();
+    LDS_BARRIER();
     if (threadIdx.x == 0) {
         y[row] = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
     }
@@ -2110,7 +2120,7 @@ __global__ __launch_bounds__(64) void glimmer_qk_norm_rope_kv_dev_kernel(
     ss = wave32_reduce_sum_q(ss);
     __shared__ float s_w[2];
     if (lane == 0) s_w[wave_id] = ss;
-    __syncthreads();
+    LDS_BARRIER();
     const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);
 
     const float* nw = is_q ? q_norm : k_norm;
@@ -2607,7 +2617,7 @@ __global__ __launch_bounds__(256, 4) void glimmer_gemv_qkvg_q8_1_kernel(
     }
 
     load_lut_for_qt_256(qt, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
@@ -2853,7 +2863,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_homo_swiglu_kern
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsLds) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int lane    = threadIdx.x & 31;
@@ -2971,7 +2981,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_up_swiglu_kernel
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsLds) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int lane    = threadIdx.x & 31;
@@ -3520,7 +3530,7 @@ __global__ __launch_bounds__(256, 4) void dequantize_256_f16_kernel(
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
     if constexpr (kNeedsLds) {
-        __syncthreads();
+        LDS_BARRIER();
     }
 
     const int lane    = threadIdx.x & 31;
@@ -3860,7 +3870,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch_q2_0_kernel(
     s_q2_lut[threadIdx.x] = pack_i8x4(
         ((threadIdx.x >> 0) & 3) - 1, ((threadIdx.x >> 2) & 3) - 1,
         ((threadIdx.x >> 4) & 3) - 1, ((threadIdx.x >> 6) & 3) - 1);
-    __syncthreads();
+    LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
@@ -3947,7 +3957,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch256_kernel(
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
-    if constexpr (kNeedsLds) __syncthreads();
+    if constexpr (kNeedsLds) LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
