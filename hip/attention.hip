@@ -42,6 +42,29 @@ __device__ __forceinline__ float wave32_allreduce_sum(float v) {
     return v;
 }
 
+// RDNA VALU permlane reduction for calls where all 32 lanes are active.
+// Same xor-16/8/4/2/1 sum order as wave32_allreduce_sum, but avoids the
+// ds_bpermute LDS round trips.
+__device__ __forceinline__ float permlane16_xor(float v, int lo, int hi) {
+    int r = __builtin_amdgcn_permlane16(0, __float_as_int(v), lo, hi, true, true);
+    return __int_as_float(r);
+}
+
+__device__ __forceinline__ float permlane_xor16(float v) {
+    int r = __builtin_amdgcn_permlanex16(
+        0, __float_as_int(v), 0x76543210, static_cast<int>(0xfedcba98), true, true);
+    return __int_as_float(r);
+}
+
+__device__ __forceinline__ float wave32_allreduce_sum_permlane(float v) {
+    v += permlane_xor16(v);
+    v += permlane16_xor(v, static_cast<int>(0xfedcba98), 0x76543210);
+    v += permlane16_xor(v, 0x32107654, static_cast<int>(0xba98fedc));
+    v += permlane16_xor(v, 0x54761032, static_cast<int>(0xdcfe98ba));
+    v += permlane16_xor(v, 0x67452301, static_cast<int>(0xefcdab89));
+    return v;
+}
+
 // Fast wave32 float4 attention for head_dim == 128 (32 lanes x 4 floats = 128).
 // Zero shared memory and zero __syncthreads() per KV step.
 // 4 waves (128 threads) per block -> 4 heads processed per block.
@@ -1385,7 +1408,7 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
                 if (c >= n_valid) break;
                 const float4 k4 = *reinterpret_cast<const float4*>(&s_k[c][lane * 4]);
                 float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-                dot = wave32_allreduce_sum(dot);
+                dot = wave32_allreduce_sum_permlane(dot);
                 const float score = dot * scale_log2;
                 const float m_new = fmaxf(m_max, score);
                 const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
