@@ -47,7 +47,7 @@ Linux, ROCm(`hipcc` 포함), Rust 1.85 이상이 필요합니다.
 ```sh
 git clone https://github.com/SKY138m/swik
 cd swik
-cargo build --release --features hip
+cargo build --release
 ```
 
 **2. 모델 받기**

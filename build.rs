@@ -1,7 +1,7 @@
 // Build script for compiling HIP C++ kernels (`hip/*.hip`) into a static library
-// when Cargo is invoked with `--features hip`.
+// when the `hip` feature is enabled (it is on by default; swik is Radeon-only).
 //
-// Pure CPU builds (`cargo build --release`) skip this completely.
+// `cargo build --release --no-default-features` skips this completely.
 
 fn main() {
     #[cfg(feature = "hip")]
@@ -66,9 +66,16 @@ fn build_hip_target(sources: &[&str]) {
         cmd.args(["-x", "hip", "-O3", "-fPIC", "-std=c++17"]);
         cmd.args(&arch_flags);
         cmd.args(["-Ihip", "-c", src, "-o"]).arg(&obj);
-        let status = cmd
-            .status()
-            .unwrap_or_else(|e| panic!("failed to invoke {hipcc}: {e}"));
+        let status = cmd.status().unwrap_or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                panic!(
+                    "`{hipcc}` was not found. swik needs ROCm's HIP compiler to build. \
+                     Install ROCm and make sure `hipcc` is on PATH (or set HIPCC=/path/to/hipcc): \
+                     https://rocm.docs.amd.com/projects/install-on-linux/en/latest/"
+                );
+            }
+            panic!("failed to invoke {hipcc}: {e}");
+        });
 
         if !status.success() {
             panic!("{hipcc} failed compiling {src} for {hip_archs_raw}");

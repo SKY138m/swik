@@ -2,7 +2,6 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use swik::chat::{Channel, ChatFilter};
 use swik::gguf::GgufFile;
 use swik::tokenizer::Tokenizer;
 
@@ -239,6 +238,7 @@ fn maybe_greet() {
 
 #[cfg(feature = "hip")]
 fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), String> {
+    use swik::chat::{Channel, ChatFilter};
     use swik::dflash::{DFlashModel, DFlashState, SuffixDrafter};
     use swik::glimmer_gpu::{GlimmerConfig, GlimmerGpuModel, GlimmerGpuState};
     use swik::gpu::{self, DeviceBuf, GpuStream};
@@ -671,7 +671,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
         return Ok(());
     }
     let _ = gguf;
-    Err("Glimmer 1.5 requires GPU support; rebuild with `cargo build --release --features hip`".into())
+    Err("Glimmer 1.5 requires GPU support; build with `cargo build --release` (the `hip` feature is enabled by default)".into())
 }
 
 fn flush_valid_utf8(pending: &mut Vec<u8>, stdout: &mut io::Stdout) {

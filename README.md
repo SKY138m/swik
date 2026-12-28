@@ -47,7 +47,7 @@ You need Linux, ROCm (with `hipcc`) and Rust 1.85 or newer.
 ```sh
 git clone https://github.com/SKY138m/swik
 cd swik
-cargo build --release --features hip
+cargo build --release
 ```
 
 **2. Get the model**

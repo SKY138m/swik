@@ -1,5 +1,6 @@
 #[cfg(feature = "hip")]
 pub mod chat;
+#[cfg(feature = "hip")]
 pub mod dflash;
 pub mod gguf;
 #[cfg(feature = "hip")]

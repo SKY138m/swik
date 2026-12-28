@@ -6,7 +6,7 @@ license = "MIT"
 description = "Clean, readable RDNA4 (HIP C++ / Rust) inference engine for Glimmer 1.5 30B"
 
 [features]
-default = []
+default = ["hip"]
 hip = []
 # Developer-only kernel tests and benchmarks (they use a small reference model).
 kernel-tests = ["hip"]
