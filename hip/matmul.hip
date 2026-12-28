@@ -1153,6 +1153,13 @@ int32_t my_hip_matmul_wmma_f16_f32(
 typedef int8_t  i8x8_t  __attribute__((ext_vector_type(8)));
 typedef int32_t i32x8_t __attribute__((ext_vector_type(8)));
 
+// clang 23+ no longer converts int8 vectors to the int2 operands of this builtin.
+typedef int32_t wmma_i32x2_t __attribute__((ext_vector_type(2)));
+#define WMMA_IU8(sa, a, sb, b, acc)                               \
+    __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(             \
+        sa, __builtin_bit_cast(wmma_i32x2_t, a),                  \
+        sb, __builtin_bit_cast(wmma_i32x2_t, b), acc, false)
+
 __global__ __launch_bounds__(256, 4) void quantize_f16_to_i8_blk256_kernel(
     const uint16_t* __restrict__ src_f16,
     int8_t* __restrict__         dst_i8,
@@ -1315,10 +1322,10 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_i8_blk256_f32_128x64_gfx12
             const i8x8_t bf0 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 32 + idx16][koff]);
             const i8x8_t bf1 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 32 + 16 + idx16][koff]);
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            iacc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf0, iacc[0][0], false);
-            iacc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf1, iacc[0][1], false);
-            iacc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf0, iacc[1][0], false);
-            iacc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf1, iacc[1][1], false);
+            iacc[0][0] = WMMA_IU8(true, af0, true, bf0, iacc[0][0]);
+            iacc[0][1] = WMMA_IU8(true, af0, true, bf1, iacc[0][1]);
+            iacc[1][0] = WMMA_IU8(true, af1, true, bf0, iacc[1][0]);
+            iacc[1][1] = WMMA_IU8(true, af1, true, bf1, iacc[1][1]);
 #else
             (void)af0; (void)af1; (void)bf0; (void)bf1; (void)iacc;
 #endif
@@ -1555,14 +1562,14 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
             const i8x8_t bf2 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 64 + 32 + idx16][koff]);
             const i8x8_t bf3 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 64 + 48 + idx16][koff]);
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            iacc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf0, iacc[0][0], false);
-            iacc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf1, iacc[0][1], false);
-            iacc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf2, iacc[0][2], false);
-            iacc[0][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf3, iacc[0][3], false);
-            iacc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf0, iacc[1][0], false);
-            iacc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf1, iacc[1][1], false);
-            iacc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf2, iacc[1][2], false);
-            iacc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf3, iacc[1][3], false);
+            iacc[0][0] = WMMA_IU8(true, af0, true, bf0, iacc[0][0]);
+            iacc[0][1] = WMMA_IU8(true, af0, true, bf1, iacc[0][1]);
+            iacc[0][2] = WMMA_IU8(true, af0, true, bf2, iacc[0][2]);
+            iacc[0][3] = WMMA_IU8(true, af0, true, bf3, iacc[0][3]);
+            iacc[1][0] = WMMA_IU8(true, af1, true, bf0, iacc[1][0]);
+            iacc[1][1] = WMMA_IU8(true, af1, true, bf1, iacc[1][1]);
+            iacc[1][2] = WMMA_IU8(true, af1, true, bf2, iacc[1][2]);
+            iacc[1][3] = WMMA_IU8(true, af1, true, bf3, iacc[1][3]);
 #else
             (void)af0; (void)af1; (void)bf0; (void)bf1; (void)bf2; (void)bf3;
 #endif
@@ -1594,14 +1601,14 @@ __global__ __launch_bounds__(256, 1) void matmul_wmma_i8_blk256_f32_128x128_gfx1
             const i8x8_t bf2 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 64 + 32 + idx16][koff]);
             const i8x8_t bf3 = *reinterpret_cast<const i8x8_t*>(&s_b[wn_id * 64 + 48 + idx16][koff]);
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            iacc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf0, iacc[0][0], false);
-            iacc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf1, iacc[0][1], false);
-            iacc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf2, iacc[0][2], false);
-            iacc[0][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf3, iacc[0][3], false);
-            iacc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf0, iacc[1][0], false);
-            iacc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf1, iacc[1][1], false);
-            iacc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf2, iacc[1][2], false);
-            iacc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf3, iacc[1][3], false);
+            iacc[0][0] = WMMA_IU8(true, af0, true, bf0, iacc[0][0]);
+            iacc[0][1] = WMMA_IU8(true, af0, true, bf1, iacc[0][1]);
+            iacc[0][2] = WMMA_IU8(true, af0, true, bf2, iacc[0][2]);
+            iacc[0][3] = WMMA_IU8(true, af0, true, bf3, iacc[0][3]);
+            iacc[1][0] = WMMA_IU8(true, af1, true, bf0, iacc[1][0]);
+            iacc[1][1] = WMMA_IU8(true, af1, true, bf1, iacc[1][1]);
+            iacc[1][2] = WMMA_IU8(true, af1, true, bf2, iacc[1][2]);
+            iacc[1][3] = WMMA_IU8(true, af1, true, bf3, iacc[1][3]);
 #else
             (void)af0; (void)af1; (void)bf0; (void)bf1; (void)bf2; (void)bf3;
 #endif

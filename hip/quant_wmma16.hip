@@ -1315,6 +1315,13 @@ int32_t my_hip_dequantize_tile16_row_i8_blk256(
 typedef int8_t  i8x8_t  __attribute__((ext_vector_type(8)));
 typedef int32_t i32x8_t __attribute__((ext_vector_type(8)));
 
+// clang 23+ no longer converts int8 vectors to the int2 operands of this builtin.
+typedef int32_t wmma_i32x2_t __attribute__((ext_vector_type(2)));
+#define WMMA_IU8(sa, a, sb, b, acc)                               \
+    __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(             \
+        sa, __builtin_bit_cast(wmma_i32x2_t, a),                  \
+        sb, __builtin_bit_cast(wmma_i32x2_t, b), acc, false)
+
 __device__ __forceinline__ i8x8_t pair_u32_to_i8x8(uint32_t u0, uint32_t u1) {
     uint2 pk = {u0, u1};
     i8x8_t out;
@@ -1340,7 +1347,7 @@ __device__ __forceinline__ i32x8_t wmma_i8_step(
 ) {
     const i8x8_t xf = *reinterpret_cast<const i8x8_t*>(s_x_row + u * 16 + h * 8);
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xf, kSignedW, w8, iacc, false);
+    return WMMA_IU8(true, xf, kSignedW, w8, iacc);
 #else
     (void)xf; (void)w8;
     return iacc;
