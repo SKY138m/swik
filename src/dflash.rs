@@ -142,7 +142,7 @@ impl DFlashModel {
         // The extra IQ-repack budget belongs to the target model. The draft keeps
         // its existing lossless RP2_IQ1 layout so its VRAM stays predictable.
         let mut no_extra_budget = 0usize;
-        let fc_weight = GpuQuantMatrix::upload_with_layout(gguf, "fc.weight", true, &mut no_extra_budget, stream)?;
+        let fc_weight = GpuQuantMatrix::upload_with_layout(gguf, "fc.weight", true, false, &mut no_extra_budget, stream)?;
         let enc_output_norm = upload_f32(gguf, "enc.output_norm.weight", stream)?;
         let output_norm = upload_f32(gguf, "output_norm.weight", stream)?;
 
@@ -152,19 +152,19 @@ impl DFlashModel {
             layers.push(DFlashLayer {
                 attn_norm: upload_f32(gguf, &format!("{p}.attn_norm.weight"), stream)?,
                 attn_conv_base: upload_f32(gguf, &format!("{p}.attn_conv_base"), stream)?,
-                attn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_conv_proj.weight"), true, &mut no_extra_budget, stream)?,
-                attn_q: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_q.weight"), true, &mut no_extra_budget, stream)?,
-                attn_k: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_k.weight"), true, &mut no_extra_budget, stream)?,
-                attn_v: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_v.weight"), true, &mut no_extra_budget, stream)?,
+                attn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_conv_proj.weight"), true, false, &mut no_extra_budget, stream)?,
+                attn_q: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_q.weight"), true, false, &mut no_extra_budget, stream)?,
+                attn_k: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_k.weight"), true, false, &mut no_extra_budget, stream)?,
+                attn_v: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_v.weight"), true, false, &mut no_extra_budget, stream)?,
                 attn_q_norm: upload_f32(gguf, &format!("{p}.attn_q_norm.weight"), stream)?,
                 attn_k_norm: upload_f32(gguf, &format!("{p}.attn_k_norm.weight"), stream)?,
-                attn_output: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_output.weight"), true, &mut no_extra_budget, stream)?,
+                attn_output: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_output.weight"), true, false, &mut no_extra_budget, stream)?,
                 ffn_norm: upload_f32(gguf, &format!("{p}.ffn_norm.weight"), stream)?,
                 ffn_conv_base: upload_f32(gguf, &format!("{p}.ffn_conv_base"), stream)?,
-                ffn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_conv_proj.weight"), true, &mut no_extra_budget, stream)?,
-                ffn_gate: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_gate.weight"), true, &mut no_extra_budget, stream)?,
-                ffn_up: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_up.weight"), true, &mut no_extra_budget, stream)?,
-                ffn_down: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_down.weight"), true, &mut no_extra_budget, stream)?,
+                ffn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_conv_proj.weight"), true, false, &mut no_extra_budget, stream)?,
+                ffn_gate: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_gate.weight"), true, false, &mut no_extra_budget, stream)?,
+                ffn_up: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_up.weight"), true, false, &mut no_extra_budget, stream)?,
+                ffn_down: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_down.weight"), true, false, &mut no_extra_budget, stream)?,
             });
         }
 

@@ -799,6 +799,24 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_repack_il(
+        src: *const u8,
+        dst: *mut u8,
+        quant_type: i32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_unpack_il_tile16(
+        src_il: *const u8,
+        dst_t16: *mut u16,
+        quant_type: i32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_matmul_quant_wmma16_f16(
         x_f16: *const u16,
         w_t16: *const u8,
@@ -844,6 +862,32 @@ unsafe extern "C" {
         x_scales: *const f32,
         x_sum16: *const f32,
         w_t16: *const u8,
+        y: *mut f32,
+        splitk_scratch: *mut f32,
+        quant_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_wmma16_i8_il(
+        x_i8: *const i8,
+        x_scales: *const f32,
+        x_sum16: *const f32,
+        w_il: *const u8,
+        y: *mut f32,
+        splitk_scratch: *mut f32,
+        quant_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_matmul_quant_wmma16_f16_il(
+        x_f16: *const u16,
+        w_il: *const u8,
         y: *mut f32,
         splitk_scratch: *mut f32,
         quant_type: i32,

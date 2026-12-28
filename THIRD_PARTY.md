@@ -82,6 +82,12 @@ SOFTWARE.
 - Idea of decoding IQ codes without a lookup table after repacking them at load
   time (`RP4_*`, off by default) → `hip/quant_matmul.hip` and
   `hip/quant_wmma16.hip`.
+- Design of the interleaved 16-row x 256-column verify weight layout
+  (lane-contiguous 128-bit weight loads with side metadata) →
+  `hip/quant_wmma16.hip` (`il_*` helpers, IL repack/unpack and the IL
+  IU8/FP16 WMMA kernels) and load-time upload in `src/glimmer_gpu.rs`. The
+  implementation is independent code written for swik; no Strata source was
+  copied.
 
 ```text
 MIT License

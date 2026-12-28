@@ -2800,6 +2800,86 @@ pub fn repack_tile16(
     )
 }
 
+/// Repack row-major quantized weights into the lane-contiguous IL layout
+/// (same byte size as row-major).
+pub fn repack_il(
+    src: &DeviceBuf<u8>,
+    dst: &mut DeviceBuf<u8>,
+    quant_type: u32,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if src.len() != dst.len() {
+        return Err("repack_il length mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_repack_il(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                quant_type as i32,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "repack_il",
+    )
+}
+
+/// Unpack IL weights back to the Tile16 layout (same byte size).
+pub fn unpack_il_tile16(
+    src: &DeviceBuf<u8>,
+    dst: &mut DeviceBuf<u16>,
+    quant_type: u32,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if dst.len() < src.len() / 2 {
+        return Err("unpack_il_tile16 dst too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_unpack_il_tile16(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                quant_type as i32,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "unpack_il_tile16",
+    )
+}
+
+/// Unpack IL weights to a raw Tile16 destination pointer (crate-internal scratch use).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_il_tile16_ptr(
+    src: &DeviceBuf<u8>,
+    dst_t16: *mut u16,
+    quant_type: u32,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_unpack_il_tile16(
+                src.as_ptr(),
+                dst_t16,
+                quant_type as i32,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "unpack_il_tile16",
+    )
+}
+
 /// RDNA4 FP16 WMMA quantized GEMM for M = 1..16 tokens over Tile16 weights.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_quant_wmma16_f16(
@@ -2842,6 +2922,50 @@ pub fn matmul_quant_wmma16_f16(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma16_f16_il(
+    x_f16: &DeviceBuf<u16>,
+    w_il: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    splitk_scratch: Option<&mut DeviceBuf<f32>>,
+    quant_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || m > 16 || n == 0 || n % 16 != 0 || k == 0 || k % 256 != 0 {
+        return Err("matmul_quant_wmma16_f16_il invalid dims".into());
+    }
+    if x_f16.len() < m * k || y.len() < m * n {
+        return Err(format!(
+            "matmul_quant_wmma16_f16_il buffer too small: x={} y={} m={m} n={n} k={k}",
+            x_f16.len(),
+            y.len()
+        ));
+    }
+    let sk_ptr = match splitk_scratch {
+        Some(buf) => buf.as_mut_ptr(),
+        None => std::ptr::null_mut(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma16_f16_il(
+                x_f16.as_ptr(),
+                w_il.as_ptr(),
+                y.as_mut_ptr(),
+                sk_ptr,
+                quant_type as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma16_f16_il",
+    )
+}
+
 /// Dequantize Tile16 weights to row-major F16 (for Prefill WMMA in Tile16 mode).
 pub fn dequantize_tile16_row_f16(
     w_t16: &DeviceBuf<u8>,
@@ -2858,6 +2982,33 @@ pub fn dequantize_tile16_row_f16(
         unsafe {
             ffi::my_hip_dequantize_tile16_row_f16(
                 w_t16.as_ptr(),
+                dst_f16.as_mut_ptr(),
+                quant_type as i32,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "dequantize_tile16_row_f16",
+    )
+}
+
+/// Dequantize Tile16 weights from a raw pointer into the F16 scratch buffer.
+pub(crate) fn dequantize_tile16_row_f16_ptr(
+    w_t16: *const u8,
+    dst_f16: &mut DeviceBuf<u16>,
+    quant_type: u32,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if dst_f16.len() < rows * cols {
+        return Err("dequantize_tile16_row_f16_ptr buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_dequantize_tile16_row_f16(
+                w_t16,
                 dst_f16.as_mut_ptr(),
                 quant_type as i32,
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
@@ -2892,6 +3043,40 @@ pub fn dequantize_tile16_row_i8_blk256_scratch(
         unsafe {
             ffi::my_hip_dequantize_tile16_row_i8_blk256(
                 w_t16.as_ptr(),
+                dst_scratch_u16.as_mut_ptr() as *mut i8,
+                dst_scales.as_mut_ptr(),
+                quant_type as i32,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "dequantize_tile16_row_i8_blk256",
+    )
+}
+
+/// Dequantize Tile16 weights from a raw pointer into the int8 scratch buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequantize_tile16_row_i8_blk256_ptr(
+    w_t16: *const u8,
+    dst_scratch_u16: &mut DeviceBuf<u16>,
+    dst_scales: &mut DeviceBuf<f32>,
+    quant_type: u32,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0 || rows % 16 != 0 || cols == 0 || cols % 256 != 0 {
+        return Err("dequantize_tile16_row_i8_blk256 invalid dims".into());
+    }
+    let n_elems = rows * cols;
+    if dst_scratch_u16.len() * 2 < n_elems || dst_scales.len() < n_elems / 256 {
+        return Err("dequantize_tile16_row_i8_blk256 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_dequantize_tile16_row_i8_blk256(
+                w_t16,
                 dst_scratch_u16.as_mut_ptr() as *mut i8,
                 dst_scales.as_mut_ptr(),
                 quant_type as i32,
@@ -2981,6 +3166,52 @@ pub fn matmul_quant_wmma16_i8(
             )
         },
         "matmul_quant_wmma16_i8",
+    )
+}
+
+/// RDNA4 IU8 WMMA Verify-16 kernel over the lane-contiguous IL layout.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma16_i8_il(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    w_il: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    splitk_scratch: Option<&mut DeviceBuf<f32>>,
+    quant_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || m > 16 || n == 0 || n % 16 != 0 || k == 0 || k % 256 != 0 {
+        return Err("matmul_quant_wmma16_i8_il invalid dims".into());
+    }
+    if x_i8.len() < m * k
+        || x_scales.len() < m * (k / 256)
+        || x_sum16.len() < m * (k / 16)
+        || y.len() < m * n
+    {
+        return Err("matmul_quant_wmma16_i8_il buffer too small".into());
+    }
+    let sk_ptr = splitk_scratch.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma16_i8_il(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w_il.as_ptr(),
+                y.as_mut_ptr(),
+                sk_ptr,
+                quant_type as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma16_i8_il",
     )
 }
 
