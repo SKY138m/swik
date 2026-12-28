@@ -234,3 +234,22 @@ README의 숫자는 이 표입니다. 위의 기록은 Abliterated 파일과 예
 
 - **프리필**: 2,638토큰, 초안 끔, 기본 설정: `2,152.82 ± 48.70 tok/s`
 - 새 초안 파일은 `attn_conv_proj`, `ffn_conv_proj`가 BF16이라 올릴 때 Q8_0으로 바꿉니다. 같은 초안의 Q8_0 판과 채택률이 사실상 같았습니다.
+
+## Strata gap 최적화 (2026-12-28, 브랜치 `perf/strata-gap`)
+
+공식 new+new(`Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`), 같은 토큰 ID, greedy 256토큰, `--stop-eos`, 3회 평균. 위 공식 파일 표(5회 평균) 이후의 커밋별 결과입니다.
+
+| 단계 | 커밋 | tok/s ko | en | code | verify ms/r ko | en | code |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Tile16 기준선 | — | 49.39 | 71.08 | 84.96 | 35.21 | 34.80 | 35.18 |
+| IL verify 레이아웃 | `65d24a7` | 51.36 | 73.40 | 88.06 | 33.65 | 33.51 | 33.74 |
+| + QKVG/gate-up 융합 (416개 전부 IL) | `fb16782` | 52.36 | 75.10 | 90.01 | 32.87 | 32.62 | 32.85 |
+| + tree attention permlane | `8c57d01` | **53.42** | **76.64** | **91.51** | **32.15** | **31.92** | **32.21** |
+
+- **일치**: tree/linear `ko`/`en`/`code` 256토큰 모두 기준선과 100% 일치. IL/융합 단계에서 짧은 프롬프트(`m<16` tail)와 old 모델의 IL on/off 토큰도 exact 확인. `test_il`은 12개 exec type의 IL↔Tile16 왕복과 IU8/FP16 WMMA `max_abs=0`을 통과.
+- **IL**: 16행×256열 lane-contiguous 레이아웃으로 52층 416개 레이어 행렬을 같은 바이트 수로 재배치(상주 VRAM +0). `output.weight`와 드래프트는 Tile16 유지. 짧은 prefill(`m<16`)에서만 최대 54.5 MiB의 일시적 unpack scratch 사용.
+- **융합**: `m=16` graph verify의 QKVG(최대 4행렬)와 ffn gate/up을 한 커널에서 실행해 split-K/reduce를 제거.
+- **tree attention**: dot reduction을 `ds_bpermute` 5단계에서 RDNA VALU `v_permlane16`/`v_permlanex16` 5단계로 교체. xor-16/8/4/2/1 합산 순서는 그대로라 bit-exact. `pos=288` profile 기준 tree attention `3.52 → 2.69 ms`(−24%), linear batch(`1.90 ms`)와의 격차 `1.62 → 0.79 ms`.
+- **전체 개선**: Tile16 대비 verify `−2.9~3.1 ms/r`, tok/s `+7.7~8.2%`. 최종 `mtp`는 ko `2.07`, en `2.95`, code `3.54`(기준선과 동일).
+- **폐기한 tree attention 변형**: prefix KV를 토큰 그룹(T=2/4)에서 공유(`4.04`/`4.52 ms`), head-group H=16(`3.82 ms`), 16-lane/query(`3.93 ms`), exp2 1회 분기(`3.76 ms`), 2-position prefetch(`3.62 ms`), `KCHUNK=64`(`6.80 ms`). WMMA linear attention으로 대체하면 code 53번째 토큰에서 parity가 깨져 채택하지 않음.
+- **참고**: Strata는 tree speculation/tree attention, IL 레이아웃, 융합 dispatch의 MIT 라이선스 설계 참고이며 구현은 독립 작성(Strata 소스 복사 없음). `THIRD_PARTY.md` 참조. `v_permlane*`은 AMD RDNA/LLVM 컴파일러 intrinsic.
