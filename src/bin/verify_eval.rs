@@ -184,7 +184,7 @@ fn configure_mode(mode: &str) -> Result<bool, String> {
     let (mode, use_tile16) = mode_from_name(mode)?;
     clear_mode_env();
     match mode {
-        "iu8" => {}
+        "iu8" => set_env("SWIK_VERIFY_QKVG", "0"),
         "qkvg" => set_env("SWIK_VERIFY_QKVG", "1"),
         "fp16" => set_env("SWIK_VERIFY_FP16", "1"),
         "q8_1" => set_env("SWIK_VERIFY_Q8_1", "1"),

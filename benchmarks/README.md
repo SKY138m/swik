@@ -46,10 +46,11 @@ python3 benchmarks/bench_suite.py --modes iu8,qkvg,fp16,q8_1 \
   --out /tmp/bench.json
 ```
 
-Modes are selected with environment switches inside the script: `qkvg` sets
+Modes are selected with environment switches inside the script: `iu8` forces
+`SWIK_VERIFY_QKVG=0` (the unfused baseline), `qkvg` sets
 `SWIK_VERIFY_QKVG=1`, `fp16` sets `SWIK_VERIFY_FP16=1`, and `q8_1` sets
-`SWIK_VERIFY_Q8_1=1`. A `SWIK_VERIFY_QKVG=1` run is only meaningful on a build
-that contains the fused-QKVG kernel.
+`SWIK_VERIFY_Q8_1=1`. QKVG fusion is the default for the 68-workgroup guard used
+by this model; setting `SWIK_VERIFY_QKVG=0` remains available for A/B runs.
 
 ## F32-reference quality check
 
@@ -75,3 +76,15 @@ python3 benchmarks/quality_eval.py --modes iu8,qkvg,fp16,q8_1 \
 relatively expensive, so a quality run over all 36 prompts takes several minutes.
 The F32 matmul path uses `matmul_quant_f32`; the m=1 GEMV switch supports the
 repacked `RP2_IQ1` type used by IQ1_S/IQ1_M weights.
+
+## IL verify tuning
+
+The fused IL verify kernel chooses 4 waves/128 threads when an 8-wave launch
+would produce fewer than 112 workgroups (the small QKVG dispatch), and 8
+waves/256 threads otherwise (FFN gate/up). Single-matrix IL dispatches with
+`40 <= n_wg_x < 112` (for example FFN down) use a 416-workgroup split-K target.
+These choices are overridable for experiments with `SWIK_IL_FUSED_WAVES=4|8` and
+`SWIK_IL_TARGET_WGS=<n>`. The FFN experiments also retain
+`SWIK_VERIFY_FFN_FUSE=0` and `SWIK_VERIFY_FFN_SPLITK=1`. With `--profile`,
+`SWIK_VERIFY_PROF_FUSED=1` profiles the fused QKVG and FFN gate/up kernels
+instead of the split single-kernel path.

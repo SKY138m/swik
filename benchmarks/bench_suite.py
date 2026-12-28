@@ -40,7 +40,7 @@ PROF_RE = re.compile(
 )
 
 MODE_ENV = {
-    "iu8": {},
+    "iu8": {"SWIK_VERIFY_QKVG": "0"},
     "qkvg": {"SWIK_VERIFY_QKVG": "1"},
     "fp16": {"SWIK_VERIFY_FP16": "1"},
     "q8_1": {"SWIK_VERIFY_Q8_1": "1"},

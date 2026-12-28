@@ -957,6 +957,8 @@ impl<'a> GlimmerGpuModel<'a> {
         let s = Some(stream);
         let n_layer = self.cfg.n_layer;
         let use_iu8 = std::env::var_os("SWIK_VERIFY_FP16").is_none();
+        let prof_fused = std::env::var_os("SWIK_VERIFY_PROF_FUSED").is_some();
+        let ffn_splitk = std::env::var("SWIK_VERIFY_FFN_SPLITK").is_ok_and(|v| v != "0");
 
         let e0 = gpu::GpuEvent::new()?;
         let e1 = gpu::GpuEvent::new()?;
@@ -985,22 +987,83 @@ impl<'a> GlimmerGpuModel<'a> {
 
         for il in 0..n_layer {
             let layer = &self.layers[il];
-            for (op_name, mat, dst, n_out) in [
-                ("attn_q", &layer.attn_q, &mut state.q, q_dim),
-                ("attn_k", &layer.attn_k, &mut state.k, kv_dim),
-                ("attn_v", &layer.attn_v, &mut state.v, kv_dim),
-                ("attn_gate", &layer.attn_gate, &mut state.attn_gate, q_dim),
-            ] {
+            let qkvg_all_il = layer.attn_q.is_interleaved
+                && layer.attn_k.is_interleaved
+                && layer.attn_v.is_interleaved
+                && layer.attn_gate.is_interleaved;
+            let qkvg_blocks = 2 * ((q_dim + 127) / 128) + 2 * ((kv_dim + 127) / 128);
+            if prof_fused && use_iu8 && qkvg_all_il && qkvg_blocks >= 64 {
                 let ms = time_op(&mut || {
-                    if use_iu8 {
-                        verify_i8_matmul(mat, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, dst, Some(&mut state.verify_splitk), m, n_out, n_embd, stream)
-                    } else {
-                        gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &mat.data, dst, Some(&mut state.verify_splitk), mat.exec_type, m, n_out, n_embd, s)
-                    }
+                    let ops = [
+                        gpu::FusedIlOp {
+                            w: layer.attn_q.data.as_ptr(),
+                            y: state.q.as_mut_ptr(),
+                            n: q_dim,
+                            qt: layer.attn_q.exec_type,
+                        },
+                        gpu::FusedIlOp {
+                            w: layer.attn_k.data.as_ptr(),
+                            y: state.k.as_mut_ptr(),
+                            n: kv_dim,
+                            qt: layer.attn_k.exec_type,
+                        },
+                        gpu::FusedIlOp {
+                            w: layer.attn_v.data.as_ptr(),
+                            y: state.v.as_mut_ptr(),
+                            n: kv_dim,
+                            qt: layer.attn_v.exec_type,
+                        },
+                        gpu::FusedIlOp {
+                            w: layer.attn_gate.data.as_ptr(),
+                            y: state.attn_gate.as_mut_ptr(),
+                            n: q_dim,
+                            qt: layer.attn_gate.exec_type,
+                        },
+                    ];
+                    gpu::matmul_quant_wmma16_i8_il_fused(
+                        &state.verify_x_i8,
+                        &state.verify_x_scales,
+                        &state.verify_x_sum16,
+                        &ops,
+                        m,
+                        n_embd,
+                        s,
+                    )
                 })? as f64;
-                *by_op.entry(op_name).or_default() += ms;
-                let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
-                e.0 += ms; e.1 += mat.data.len(); e.2 += 1;
+                *by_op.entry("qkvg_fused").or_default() += ms;
+                let bytes_total = layer.attn_q.data.len()
+                    + layer.attn_k.data.len()
+                    + layer.attn_v.data.len()
+                    + layer.attn_gate.data.len();
+                for mat in [
+                    &layer.attn_q,
+                    &layer.attn_k,
+                    &layer.attn_v,
+                    &layer.attn_gate,
+                ] {
+                    let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
+                    e.0 += ms * mat.data.len() as f64 / bytes_total as f64;
+                    e.1 += mat.data.len();
+                    e.2 += 1;
+                }
+            } else {
+                for (op_name, mat, dst, n_out) in [
+                    ("attn_q", &layer.attn_q, &mut state.q, q_dim),
+                    ("attn_k", &layer.attn_k, &mut state.k, kv_dim),
+                    ("attn_v", &layer.attn_v, &mut state.v, kv_dim),
+                    ("attn_gate", &layer.attn_gate, &mut state.attn_gate, q_dim),
+                ] {
+                    let ms = time_op(&mut || {
+                        if use_iu8 {
+                            verify_i8_matmul(mat, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, dst, Some(&mut state.verify_splitk), m, n_out, n_embd, stream)
+                        } else {
+                            gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &mat.data, dst, Some(&mut state.verify_splitk), mat.exec_type, m, n_out, n_embd, s)
+                        }
+                    })? as f64;
+                    *by_op.entry(op_name).or_default() += ms;
+                    let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
+                    e.0 += ms; e.1 += mat.data.len(); e.2 += 1;
+                }
             }
             let (k_cache, v_cache) = (&mut state.k_caches[il], &mut state.v_caches[il]);
             let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
@@ -1042,20 +1105,71 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::post_norm_add_rms_norm_eps_to_f16(&mut state.x, &state.op_out, &layer.attn_post_norm, Some(&layer.ffn_norm), Some(&mut state.verify_x_f16), m, n_embd, post_eps, eps, s)
                 }
             })? as f64;
-            for (op_name, mat, dst) in [
-                ("ffn_gate", &layer.ffn_gate, &mut state.ffn_gate),
-                ("ffn_up", &layer.ffn_up, &mut state.ffn_up),
-            ] {
+            if prof_fused
+                && use_iu8
+                && layer.ffn_gate.is_interleaved
+                && layer.ffn_up.is_interleaved
+            {
                 let ms = time_op(&mut || {
-                    if use_iu8 {
-                        verify_i8_matmul(mat, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, dst, None, m, n_ff, n_embd, stream)
-                    } else {
-                        gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &mat.data, dst, None, mat.exec_type, m, n_ff, n_embd, s)
-                    }
+                    let ops = [
+                        gpu::FusedIlOp {
+                            w: layer.ffn_gate.data.as_ptr(),
+                            y: state.ffn_gate.as_mut_ptr(),
+                            n: n_ff,
+                            qt: layer.ffn_gate.exec_type,
+                        },
+                        gpu::FusedIlOp {
+                            w: layer.ffn_up.data.as_ptr(),
+                            y: state.ffn_up.as_mut_ptr(),
+                            n: n_ff,
+                            qt: layer.ffn_up.exec_type,
+                        },
+                    ];
+                    gpu::matmul_quant_wmma16_i8_il_fused(
+                        &state.verify_x_i8,
+                        &state.verify_x_scales,
+                        &state.verify_x_sum16,
+                        &ops,
+                        m,
+                        n_embd,
+                        s,
+                    )
                 })? as f64;
-                *by_op.entry(op_name).or_default() += ms;
-                let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
-                e.0 += ms; e.1 += mat.data.len(); e.2 += 1;
+                *by_op.entry("ffn_gu_fused").or_default() += ms;
+                let bytes_total = layer.ffn_gate.data.len() + layer.ffn_up.data.len();
+                for mat in [&layer.ffn_gate, &layer.ffn_up] {
+                    let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
+                    e.0 += ms * mat.data.len() as f64 / bytes_total as f64;
+                    e.1 += mat.data.len();
+                    e.2 += 1;
+                }
+            } else {
+                for (op_name, mat, dst) in [
+                    ("ffn_gate", &layer.ffn_gate, &mut state.ffn_gate),
+                    ("ffn_up", &layer.ffn_up, &mut state.ffn_up),
+                ] {
+                    let ms = time_op(&mut || {
+                        if use_iu8 {
+                            verify_i8_matmul(
+                                mat,
+                                &state.verify_x_i8,
+                                &state.verify_x_scales,
+                                &state.verify_x_sum16,
+                                dst,
+                                if ffn_splitk { Some(&mut state.verify_splitk) } else { None },
+                                m,
+                                n_ff,
+                                n_embd,
+                                stream,
+                            )
+                        } else {
+                            gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &mat.data, dst, None, mat.exec_type, m, n_ff, n_embd, s)
+                        }
+                    })? as f64;
+                    *by_op.entry(op_name).or_default() += ms;
+                    let e = by_qt.entry(format!("{:?}", mat.dtype)).or_default();
+                    e.0 += ms; e.1 += mat.data.len(); e.2 += 1;
+                }
             }
             *by_op.entry("swiglu_qx").or_default() += time_op(&mut || {
                 if use_iu8 {
@@ -1670,6 +1784,7 @@ impl<'a> GlimmerGpuModel<'a> {
             if state.verify_graph.is_none() || state.verify_graph_key != key {
                 let use_iu8_verify = std::env::var_os("SWIK_VERIFY_FP16").is_none();
                 let ffn_fuse = std::env::var("SWIK_VERIFY_FFN_FUSE").map_or(true, |v| v != "0");
+                let ffn_splitk = std::env::var("SWIK_VERIFY_FFN_SPLITK").is_ok_and(|v| v != "0");
                 stream.sync()?;
                 stream.begin_capture()?;
 
@@ -1695,8 +1810,10 @@ impl<'a> GlimmerGpuModel<'a> {
                             && layer.attn_v.is_interleaved
                             && layer.attn_gate.is_interleaved;
                         let qkvg_blocks = 2 * ((q_dim + 127) / 128) + 2 * ((kv_dim + 127) / 128);
-                        let qkvg_force = std::env::var("SWIK_VERIFY_QKVG").ok().as_deref() == Some("1");
-                        if qkvg_all_il && (qkvg_blocks >= 112 || qkvg_force) {
+                        let qkvg_setting = std::env::var("SWIK_VERIFY_QKVG").ok();
+                        let qkvg_enabled = qkvg_setting.as_deref() != Some("0")
+                            && (qkvg_blocks >= 64 || qkvg_setting.as_deref() == Some("1"));
+                        if qkvg_all_il && qkvg_enabled {
                             let ops = [
                                 gpu::FusedIlOp {
                                     w: layer.attn_q.data.as_ptr(),
@@ -1792,8 +1909,8 @@ impl<'a> GlimmerGpuModel<'a> {
                                 Some(stream),
                             )?;
                         } else {
-                            verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, None, m, n_ff, n_embd, stream)?;
-                            verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, None, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, if ffn_splitk { Some(&mut state.verify_splitk) } else { None }, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, if ffn_splitk { Some(&mut state.verify_splitk) } else { None }, m, n_ff, n_embd, stream)?;
                         }
                         gpu::swiglu_to_i8_blk256(&state.ffn_gate, &state.ffn_up, &mut state.verify_x_i8, &mut state.verify_x_scales, Some(&mut state.verify_x_sum16), m * n_ff, s)?;
                         verify_i8_matmul(&layer.ffn_down, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.op_out, Some(&mut state.verify_splitk), m, n_embd, n_ff, stream)?;
