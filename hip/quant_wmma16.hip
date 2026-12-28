@@ -35,6 +35,9 @@ namespace {
 
 typedef _Float16 fp16x8_t __attribute__((ext_vector_type(8)));
 typedef float    fp32x8_t __attribute__((ext_vector_type(8)));
+// HIP's uint4 is a struct: clang 21/22 can leave a conditionally written uint4 in
+// scratch or LDS instead of a register. A plain vector type stays in registers.
+typedef uint32_t u32x4_t  __attribute__((ext_vector_type(4)));
 
 enum SwikQuantType : int32_t {
     SQ_Q8_0    = 8,
@@ -1450,11 +1453,11 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
     auto load_x_sb = [&](int buf, int sb) {
         const int t = threadIdx.x >> 4;
         const int col16 = (threadIdx.x & 15) * 16;
-        uint4 v = {0, 0, 0, 0};
+        u32x4_t v = {0, 0, 0, 0};
         if (t < m) {
-            v = *reinterpret_cast<const uint4*>(&x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
+            v = *reinterpret_cast<const u32x4_t*>(&x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
         }
-        *reinterpret_cast<uint4*>(&s_x[buf][t * 272 + col16]) = v;
+        *reinterpret_cast<u32x4_t*>(&s_x[buf][t * 272 + col16]) = v;
         if (threadIdx.x < 16) {
             s_sx[buf][threadIdx.x] = (threadIdx.x < m)
                 ? x_scales[static_cast<size_t>(threadIdx.x) * n_sb256 + sb] : 0.0f;
