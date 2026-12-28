@@ -32,6 +32,11 @@ path = "src/bin/test_il.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "verify_eval"
+path = "src/bin/verify_eval.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "test_hip_matmul"
 path = "src/bin/test_hip_matmul.rs"
 required-features = ["kernel-tests"]

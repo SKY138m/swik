@@ -1771,6 +1771,7 @@ int32_t my_hip_matmul_quant_f32(
             case QT_IQ3_XXS: hipLaunchKernelGGL((matmul_quant_gemv256_2row_kernel<QT_IQ3_XXS, 98>), grid, block, 0, s, x, w, y, n, k); break;
             case QT_IQ3_S:   hipLaunchKernelGGL((matmul_quant_gemv256_2row_kernel<QT_IQ3_S, 110>), grid, block, 0, s, x, w, y, n, k); break;
             case QT_IQ4_XS:  hipLaunchKernelGGL((matmul_quant_gemv256_2row_kernel<QT_IQ4_XS, 136>), grid, block, 0, s, x, w, y, n, k); break;
+            case QT_RP2_IQ1: hipLaunchKernelGGL((matmul_quant_gemv256_2row_kernel<QT_RP2_IQ1, 100>), grid, block, 0, s, x, w, y, n, k); break;
             default:         return static_cast<int32_t>(hipErrorInvalidValue);
         }
         return static_cast<int32_t>(hipGetLastError());
