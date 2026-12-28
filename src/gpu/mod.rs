@@ -3215,6 +3215,67 @@ pub fn matmul_quant_wmma16_i8_il(
     )
 }
 
+/// One matrix in a fused IL IU8 projection dispatch.
+#[derive(Clone, Copy)]
+pub struct FusedIlOp {
+    pub w: *const u8,
+    pub y: *mut f32,
+    pub n: usize,
+    pub qt: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma16_i8_il_fused(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    ops: &[FusedIlOp],
+    m: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if ops.is_empty() || ops.len() > 4 || m == 0 || m > 16 || k == 0 || k % 256 != 0 {
+        return Err("matmul_quant_wmma16_i8_il_fused invalid args".into());
+    }
+    if x_i8.len() < m * k
+        || x_scales.len() < m * (k / 256)
+        || x_sum16.len() < m * (k / 16)
+    {
+        return Err("matmul_quant_wmma16_i8_il_fused activation buffer too small".into());
+    }
+    let mut w = [std::ptr::null::<u8>(); 4];
+    let mut y = [std::ptr::null_mut::<f32>(); 4];
+    let mut n = [0i32; 4];
+    let mut qt = [0i32; 4];
+    for (i, op) in ops.iter().enumerate() {
+        if op.w.is_null() || op.y.is_null() {
+            return Err("matmul_quant_wmma16_i8_il_fused null op".into());
+        }
+        w[i] = op.w;
+        y[i] = op.y;
+        n[i] = i32::try_from(op.n).map_err(|_| "n overflow")?;
+        qt[i] = i32::try_from(op.qt).map_err(|_| "qt overflow")?;
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma16_i8_il_fused(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w[0], y[0], n[0], qt[0],
+                w[1], y[1], n[1], qt[1],
+                w[2], y[2], n[2], qt[2],
+                w[3], y[3], n[3], qt[3],
+                ops.len() as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma16_i8_il_fused",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn rope_norm_tree_dev_f32(
     x: &mut DeviceBuf<f32>,

@@ -3,12 +3,117 @@
 //! For every supported quantization type:
 //!   1. repack a real tensor slice into Tile16 and into IL,
 //!   2. unpack IL back to Tile16 and require byte-exact equality,
-//!   3. compare the IU8 verify matmul over Tile16 vs IL.
+//!   3. compare the IU8 and FP16 verify matmuls over Tile16 vs IL.
+//!
+//! RP2_IQ1 is an exec-time repack of IQ1_S/IQ1_M, so it is converted first and
+//! then checked the same way.
 
 use std::collections::HashMap;
 
 use swik::gguf::{GgmlType, GgufFile};
 use swik::gpu::{self, DeviceBuf, GpuStream};
+
+fn check_il(
+    tag: &str,
+    name: &str,
+    d_raw: &DeviceBuf<u8>,
+    n_rows: usize,
+    cols: usize,
+    m: usize,
+    exec_type: u32,
+    stream: &GpuStream,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let src_bytes = d_raw.len();
+    let mut d_t16 = DeviceBuf::<u8>::alloc(src_bytes)?;
+    gpu::repack_tile16(d_raw, &mut d_t16, exec_type, n_rows, cols, Some(stream))?;
+    let mut d_il = DeviceBuf::<u8>::alloc(src_bytes)?;
+    gpu::repack_il(d_raw, &mut d_il, exec_type, n_rows, cols, Some(stream))?;
+
+    // IL -> Tile16 must reproduce the direct Tile16 repack byte for byte.
+    let mut d_back = DeviceBuf::<u16>::alloc(src_bytes / 2)?;
+    gpu::unpack_il_tile16(&d_il, &mut d_back, exec_type, n_rows, cols, Some(stream))?;
+    let h_t16 = d_t16.to_vec(Some(stream))?;
+    let h_back = d_back.to_vec(Some(stream))?;
+    let mut bad_bytes = 0usize;
+    let mut first_bad = None;
+    for i in 0..h_t16.len() {
+        let w = h_back[i / 2];
+        let b = if i % 2 == 0 { (w & 0xFF) as u8 } else { (w >> 8) as u8 };
+        if h_t16[i] != b {
+            bad_bytes += 1;
+            if first_bad.is_none() {
+                first_bad = Some(i);
+            }
+        }
+    }
+
+    // Random activations -> per-256-block int8.
+    let mut x_host = vec![0.0f32; m * cols];
+    for (i, v) in x_host.iter_mut().enumerate() {
+        let r = ((i as u64).wrapping_mul(2654435761) & 0xFFFF) as f32 / 32768.0;
+        *v = r * 2.0 - 1.0;
+    }
+    let d_x = DeviceBuf::from_slice(&x_host, Some(stream))?;
+    let mut d_xi8 = DeviceBuf::<i8>::alloc(m * cols)?;
+    let mut d_xsc = DeviceBuf::<f32>::alloc(m * cols / 256)?;
+    let mut d_xsum = DeviceBuf::<f32>::alloc(m * cols / 16)?;
+    gpu::quantize_f32_to_i8_blk256_sum16(
+        &d_x, &mut d_xi8, &mut d_xsc, &mut d_xsum, m * cols, Some(stream),
+    )?;
+
+    let mut y_t16 = DeviceBuf::<f32>::alloc(m * n_rows)?;
+    let mut y_il = DeviceBuf::<f32>::alloc(m * n_rows)?;
+    let mut sk1 = DeviceBuf::<f32>::alloc(8 * 16 * 8192)?;
+    let mut sk2 = DeviceBuf::<f32>::alloc(8 * 16 * 8192)?;
+    gpu::matmul_quant_wmma16_i8(
+        &d_xi8, &d_xsc, &d_xsum, &d_t16, &mut y_t16, Some(&mut sk1),
+        exec_type, m, n_rows, cols, Some(stream),
+    )?;
+    gpu::matmul_quant_wmma16_i8_il(
+        &d_xi8, &d_xsc, &d_xsum, &d_il, &mut y_il, Some(&mut sk2),
+        exec_type, m, n_rows, cols, Some(stream),
+    )?;
+    let h_y16 = y_t16.to_vec(Some(stream))?;
+    let h_yil = y_il.to_vec(Some(stream))?;
+    let mut max_abs = 0.0f32;
+    let mut rel_num = 0.0f64;
+    let mut rel_den = 0.0f64;
+    for (a, b) in h_y16.iter().zip(h_yil.iter()) {
+        max_abs = max_abs.max((a - b).abs());
+        rel_num += ((a - b) as f64).powi(2);
+        rel_den += (*a as f64).powi(2);
+    }
+    let rel = (rel_num / rel_den.max(1e-30)).sqrt();
+    println!(
+        "  {tag:8} {name:<28} rows={n_rows} cols={cols} | unpack_bad_bytes={bad_bytes} first_bad={first_bad:?} | matmul max_abs={max_abs:.3e} rel_l2={rel:.3e}"
+    );
+    assert_eq!(bad_bytes, 0, "{tag}: IL round-trip mismatch");
+    assert!(rel < 1e-5, "{tag}: IL matmul differs: rel_l2={rel}");
+
+    // FP16 verify path: Tile16 f16 WMMA vs IL f16 WMMA.
+    let mut d_xf16 = DeviceBuf::<u16>::alloc(m * cols)?;
+    gpu::f32_to_f16(&d_x, &mut d_xf16, m * cols, Some(stream))?;
+    let mut yf_t16 = DeviceBuf::<f32>::alloc(m * n_rows)?;
+    let mut yf_il = DeviceBuf::<f32>::alloc(m * n_rows)?;
+    gpu::matmul_quant_wmma16_f16(
+        &d_xf16, &d_t16, &mut yf_t16, Some(&mut sk1), exec_type,
+        m, n_rows, cols, Some(stream),
+    )?;
+    gpu::matmul_quant_wmma16_f16_il(
+        &d_xf16, &d_il, &mut yf_il, Some(&mut sk2), exec_type,
+        m, n_rows, cols, Some(stream),
+    )?;
+    let h_yf16 = yf_t16.to_vec(Some(stream))?;
+    let h_yfil = yf_il.to_vec(Some(stream))?;
+    let f16_max_abs = h_yf16
+        .iter()
+        .zip(h_yfil.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("           f16_tile16_vs_f16_il max_abs={f16_max_abs:.3e}");
+    assert!(f16_max_abs < 1e-4, "{tag}: IL f16 matmul differs: max_abs={f16_max_abs}");
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -24,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         GgmlType::Q2K,
         GgmlType::Q3K,
         GgmlType::Q4K,
+        GgmlType::IQ2XXS,
         GgmlType::IQ2XS,
         GgmlType::IQ2S,
         GgmlType::IQ3XXS,
@@ -62,119 +168,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let row_bytes = (cols / blk_elems) * blk_bytes;
         let raw_all = gguf.tensor_bytes(info);
         let slice = &raw_all[..n_rows * row_bytes];
-
         let d_raw = DeviceBuf::from_slice(slice, Some(&stream))?;
-        let mut d_t16 = DeviceBuf::<u8>::alloc(slice.len())?;
-        gpu::repack_tile16(&d_raw, &mut d_t16, qt.to_u32(), n_rows, cols, Some(&stream))?;
-        let mut d_il = DeviceBuf::<u8>::alloc(slice.len())?;
-        gpu::repack_il(&d_raw, &mut d_il, qt.to_u32(), n_rows, cols, Some(&stream))?;
+        check_il(&tag, name, &d_raw, n_rows, cols, m, qt.to_u32(), &stream)?;
+    }
 
-        // IL -> Tile16 must reproduce the direct Tile16 repack byte for byte.
-        let mut d_back = DeviceBuf::<u16>::alloc(slice.len() / 2)?;
-        gpu::unpack_il_tile16(&d_il, &mut d_back, qt.to_u32(), n_rows, cols, Some(&stream))?;
-        let h_t16 = d_t16.to_vec(Some(&stream))?;
-        let h_back = d_back.to_vec(Some(&stream))?;
-        let mut bad_bytes = 0usize;
-        let mut first_bad = None;
-        for i in 0..h_t16.len() {
-            let w = h_back[i / 2];
-            let b = if i % 2 == 0 { (w & 0xFF) as u8 } else { (w >> 8) as u8 };
-            if h_t16[i] != b {
-                bad_bytes += 1;
-                if first_bad.is_none() {
-                    first_bad = Some(i);
-                }
+    // RP2_IQ1: convert a 16-row IQ1_S slice and check exec type 50 the same way.
+    let mut iq1s: Option<(usize, String)> = None;
+    for (name, info) in &gguf.tensors {
+        if info.dtype == GgmlType::IQ1S && info.dims[0] % 256 == 0 && info.dims[1] >= 16 {
+            let cols = info.dims[0] as usize;
+            if iq1s.as_ref().map_or(true, |(c, _)| cols > *c) {
+                iq1s = Some((cols, name.clone()));
             }
         }
-
-        // Random activations -> per-256-block int8.
-        let mut x_host = vec![0.0f32; m * cols];
-        for (i, v) in x_host.iter_mut().enumerate() {
-            let r = ((i as u64).wrapping_mul(2654435761) & 0xFFFF) as f32 / 32768.0;
-            *v = r * 2.0 - 1.0;
-        }
-        let d_x = DeviceBuf::from_slice(&x_host, Some(&stream))?;
-        let mut d_xi8 = DeviceBuf::<i8>::alloc(m * cols)?;
-        let mut d_xsc = DeviceBuf::<f32>::alloc(m * cols / 256)?;
-        let mut d_xsum = DeviceBuf::<f32>::alloc(m * cols / 16)?;
-        gpu::quantize_f32_to_i8_blk256_sum16(
-            &d_x,
-            &mut d_xi8,
-            &mut d_xsc,
-            &mut d_xsum,
-            m * cols,
-            Some(&stream),
+    }
+    if let Some((cols, name)) = iq1s {
+        let info = gguf.tensor_info(&name)?;
+        let raw_all = gguf.tensor_bytes(info);
+        let src_row_bytes =
+            (cols / GgmlType::IQ1S.block_size()) * GgmlType::IQ1S.type_size_bytes();
+        let d_src = DeviceBuf::from_slice(&raw_all[..n_rows * src_row_bytes], Some(&stream))?;
+        let dst_row_bytes = (cols / 256) * 100;
+        let mut d_rp = DeviceBuf::<u8>::alloc(n_rows * dst_row_bytes)?;
+        gpu::repack_quant(
+            &d_src, &mut d_rp, GgmlType::IQ1S.to_u32(), 50, n_rows, cols, Some(&stream),
         )?;
-
-        let mut y_t16 = DeviceBuf::<f32>::alloc(m * n_rows)?;
-        let mut y_il = DeviceBuf::<f32>::alloc(m * n_rows)?;
-        let mut sk1 = DeviceBuf::<f32>::alloc(8 * 16 * 8192)?;
-        let mut sk2 = DeviceBuf::<f32>::alloc(8 * 16 * 8192)?;
-        gpu::matmul_quant_wmma16_i8(
-            &d_xi8,
-            &d_xsc,
-            &d_xsum,
-            &d_t16,
-            &mut y_t16,
-            Some(&mut sk1),
-            qt.to_u32(),
-            m,
-            n_rows,
-            cols,
-            Some(&stream),
-        )?;
-        gpu::matmul_quant_wmma16_i8_il(
-            &d_xi8,
-            &d_xsc,
-            &d_xsum,
-            &d_il,
-            &mut y_il,
-            Some(&mut sk2),
-            qt.to_u32(),
-            m,
-            n_rows,
-            cols,
-            Some(&stream),
-        )?;
-        let h_y16 = y_t16.to_vec(Some(&stream))?;
-        let h_yil = y_il.to_vec(Some(&stream))?;
-        let mut max_abs = 0.0f32;
-        let mut rel_num = 0.0f64;
-        let mut rel_den = 0.0f64;
-        for (a, b) in h_y16.iter().zip(h_yil.iter()) {
-            max_abs = max_abs.max((a - b).abs());
-            rel_num += ((a - b) as f64).powi(2);
-            rel_den += (*a as f64).powi(2);
-        }
-        let rel = (rel_num / rel_den.max(1e-30)).sqrt();
-        println!(
-            "  {tag:8} {name:<28} rows={n_rows} cols={cols} | unpack_bad_bytes={bad_bytes} first_bad={first_bad:?} | matmul max_abs={max_abs:.3e} rel_l2={rel:.3e}"
-        );
-        assert_eq!(bad_bytes, 0, "{tag}: IL round-trip mismatch");
-        assert!(rel < 1e-5, "{tag}: IL matmul differs: rel_l2={rel}");
-
-        // FP16 verify path: Tile16 f16 WMMA vs IL f16 WMMA.
-        let mut d_xf16 = DeviceBuf::<u16>::alloc(m * cols)?;
-        gpu::f32_to_f16(&d_x, &mut d_xf16, m * cols, Some(&stream))?;
-        let mut yf_t16 = DeviceBuf::<f32>::alloc(m * n_rows)?;
-        let mut yf_il = DeviceBuf::<f32>::alloc(m * n_rows)?;
-        gpu::matmul_quant_wmma16_f16(
-            &d_xf16, &d_t16, &mut yf_t16, Some(&mut sk1), qt.to_u32(),
-            m, n_rows, cols, Some(&stream),
-        )?;
-        gpu::matmul_quant_wmma16_f16_il(
-            &d_xf16, &d_il, &mut yf_il, Some(&mut sk2), qt.to_u32(),
-            m, n_rows, cols, Some(&stream),
-        )?;
-        let h_yf16 = yf_t16.to_vec(Some(&stream))?;
-        let h_yfil = yf_il.to_vec(Some(&stream))?;
-        let f16_max_abs = h_yf16
-            .iter()
-            .zip(h_yfil.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        println!("           f16_tile16_vs_f16_il max_abs={f16_max_abs:.3e}");
-        assert!(f16_max_abs < 1e-4, "{tag}: IL f16 matmul differs: max_abs={f16_max_abs}");
+        stream.sync()?;
+        check_il("RP2_IQ1", &name, &d_rp, n_rows, cols, m, 50, &stream)?;
+    } else {
+        println!("  RP2_IQ1  (no IQ1_S tensor in model; skipped)");
     }
 
     if bench {

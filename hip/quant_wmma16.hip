@@ -1982,7 +1982,8 @@ namespace {
 __host__ __device__ constexpr bool il_supports(int qt) {
     return qt == SQ_Q8_0 || qt == SQ_Q2_0 || qt == SQ_Q2_K || qt == SQ_Q3_K ||
            qt == SQ_Q4_K || qt == SQ_IQ2_XS || qt == SQ_IQ2_S ||
-           qt == SQ_IQ3_XXS || qt == SQ_IQ3_S || qt == SQ_IQ4_XS;
+           qt == SQ_IQ3_XXS || qt == SQ_IQ3_S || qt == SQ_IQ4_XS ||
+           qt == SQ_IQ2_XXS || qt == SQ_RP2_IQ1;
 }
 
 // 16-byte chunks per lane in one 16-row x 256-column tile.
@@ -1998,6 +1999,8 @@ __host__ __device__ constexpr int il_nv(int qt) {
         case SQ_IQ3_XXS: return 2;
         case SQ_IQ3_S:   return 3;
         case SQ_IQ4_XS:  return 4;
+        case SQ_IQ2_XXS: return 2;
+        case SQ_RP2_IQ1: return 2;
         default:         return 0;
     }
 }
@@ -2015,6 +2018,8 @@ __host__ __device__ constexpr int il_side_words(int qt) {
         case SQ_IQ3_XXS: return 17;
         case SQ_IQ3_S:   return 7;
         case SQ_IQ4_XS:  return 4;
+        case SQ_IQ2_XXS: return 1;
+        case SQ_RP2_IQ1: return 18;
         default:         return 0;
     }
 }
@@ -2032,6 +2037,8 @@ __host__ __device__ constexpr int il_row_bytes(int qt) {
         case SQ_IQ3_XXS: return 98;
         case SQ_IQ3_S:   return 110;
         case SQ_IQ4_XS:  return 136;
+        case SQ_IQ2_XXS: return 66;
+        case SQ_RP2_IQ1: return 100;
         default:         return 0;
     }
 }
@@ -2138,6 +2145,22 @@ __device__ __forceinline__ void il_pack_lane(const uint8_t* row, int h, uint16_t
             #pragma unroll
             for (int k = 0; k < 4; ++k) w[ib * 4 + k] = il_g16(q + 2 * k);
         }
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            w[ib] = static_cast<uint16_t>(row[2 + 8 * ib + h]) |
+                    (static_cast<uint16_t>(row[2 + 8 * ib + 2 + h]) << 8);
+            const uint32_t aux1 =
+                static_cast<uint32_t>(il_g16(row + 6 + 8 * ib)) |
+                (static_cast<uint32_t>(il_g16(row + 8 + 8 * ib)) << 16);
+            const uint32_t sg_h  = (aux1 >> (7 * h)) & 127u;
+            const uint32_t sg_2h = (aux1 >> (7 * (2 + h))) & 127u;
+            const uint32_t db2   = ((aux1 >> 28) >> (2 * h)) & 3u;
+            w[8 + ib] = static_cast<uint16_t>(sg_h | (sg_2h << 7) | (db2 << 14));
+        }
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) w[u] = il_g16(row + 4 * u + 2 * h);
     }
 }
 
@@ -2188,6 +2211,13 @@ __device__ __forceinline__ void il_pack_side(const uint8_t* row, uint16_t* sw) {
         sw[1] = il_g16(row + 2);
         sw[2] = il_g16(row + 4);
         sw[3] = il_g16(row + 6);
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        sw[0] = il_g16(row + 0);
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) sw[u] = il_g16(row + 64 + 2 * u);
+        sw[16] = il_g16(row + 96);
+        sw[17] = il_g16(row + 98);
     }
 }
 
@@ -2286,6 +2316,9 @@ __device__ __forceinline__ void il_unpack_lane(const uint16_t* w, int h, uint16_
             #pragma unroll
             for (int k = 0; k < 4; ++k) ST(8 + 16 * ib + 8 * h + 2 * k, w[ib * 4 + k]);
         }
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) ST(4 * u + 2 * h, w[u]);
     }
 }
 
@@ -2341,6 +2374,48 @@ __device__ __forceinline__ void il_unpack_side(const uint16_t* sw, uint16_t* til
         ST(2, sw[1]);
         ST(4, sw[2]);
         ST(6, sw[3]);
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        ST(0, sw[0]);
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) ST(64 + 2 * u, sw[u]);
+        ST(96, sw[16]);
+        ST(98, sw[17]);
+    }
+}
+
+// IQ2_XXS stores the two 7-bit signs of each row half in separate lanes; the
+// unpack kernel combines the pair so the original aux words are restored.
+__device__ __forceinline__ void il_unpack_iq2xxs(
+    const uint16_t* w,
+    int h,
+    uint16_t* tile,
+    int c
+) {
+    auto ST = [&](int off, uint16_t v) { tile[(off >> 1) * 16 + c] = v; };
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint32_t own_idx  = w[ib];
+        const uint32_t own_meta = w[8 + ib];
+        const uint32_t oth_idx  = __shfl_xor_sync(0x00000000ffffffffull, own_idx, 16);
+        const uint32_t oth_meta = __shfl_xor_sync(0x00000000ffffffffull, own_meta, 16);
+        if (h == 0) {
+            const uint32_t idx0 = own_idx & 0xFFu;
+            const uint32_t idx2 = (own_idx >> 8) & 0xFFu;
+            const uint32_t idx1 = oth_idx & 0xFFu;
+            const uint32_t idx3 = (oth_idx >> 8) & 0xFFu;
+            const uint32_t aux0 = idx0 | (idx1 << 8) | (idx2 << 16) | (idx3 << 24);
+            const uint32_t sg0 = own_meta & 0x7Fu;
+            const uint32_t sg2 = (own_meta >> 7) & 0x7Fu;
+            const uint32_t sg1 = oth_meta & 0x7Fu;
+            const uint32_t sg3 = (oth_meta >> 7) & 0x7Fu;
+            const uint32_t db  = ((own_meta >> 14) & 3u) | (((oth_meta >> 14) & 3u) << 2);
+            const uint32_t aux1 = sg0 | (sg1 << 7) | (sg2 << 14) | (sg3 << 21) | (db << 28);
+            ST(2 + 8 * ib, static_cast<uint16_t>(aux0));
+            ST(4 + 8 * ib, static_cast<uint16_t>(aux0 >> 16));
+            ST(6 + 8 * ib, static_cast<uint16_t>(aux1));
+            ST(8 + 8 * ib, static_cast<uint16_t>(aux1 >> 16));
+        }
     }
 }
 
@@ -2416,7 +2491,11 @@ __global__ void il_unpack_tile16_kernel(
     }
     uint16_t* tile_chunk = dst +
         static_cast<size_t>(tile * n_blk + jb) * (16 * (ROW_BYTES / 2));
-    il_unpack_lane<QT>(lw, h, tile_chunk, c);
+    if constexpr (QT == SQ_IQ2_XXS) {
+        il_unpack_iq2xxs(lw, h, tile_chunk, c);
+    } else {
+        il_unpack_lane<QT>(lw, h, tile_chunk, c);
+    }
     if (h == 0) {
         const uint16_t* side = reinterpret_cast<const uint16_t*>(src_chunk + NV * 512);
         uint16_t sw[SIDE];
@@ -2771,6 +2850,52 @@ __device__ __forceinline__ void il_eval_i8(
             );
             i32x8_t iacc = wmma_i8_step<true>(s_x_row, ib * 2 + 0, h, lo, izero);
             iacc         = wmma_i8_step<true>(s_x_row, ib * 2 + 1, h, hi, iacc);
+            flush_iacc_scaled(facc_sb, iacc, dl);
+        }
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        const float d = SF(0) * 0.25f;
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t idx_rec = W(ib);
+            const uint16_t meta = W(8 + ib);
+            const uint32_t oth_meta = __shfl_xor_sync(0x00000000ffffffffull, static_cast<uint32_t>(meta), 16);
+            const uint32_t db2 = (meta >> 14) & 3u;
+            const uint32_t odb2 = (oth_meta >> 14) & 3u;
+            const uint32_t db = (h == 0) ? (db2 | (odb2 << 2)) : (odb2 | (db2 << 2));
+            const float db_scale = d * (0.5f + static_cast<float>(db));
+            const uint32_t qs[2] = {idx_rec & 0xFFu, (idx_rec >> 8) & 0xFFu};
+            const uint32_t sg[2] = {meta & 0x7Fu, (meta >> 7) & 0x7Fu};
+            i32x8_t iacc = izero;
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint64_t g64 = s_u64_lut[qs[p]];
+                const uint32_t sv = s_ksigns[sg[p]];
+                const i8x8_t w8 = pair_u32_to_i8x8(
+                    (static_cast<uint32_t>(g64) ^ s_xor[sv & 15u]) + s_add[sv & 15u],
+                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sv >> 4]) + s_add[sv >> 4]
+                );
+                iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, iacc);
+            }
+            flush_iacc_scaled(facc_sb, iacc, db_scale);
+        }
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        const uint32_t dbits = SU(16);
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const uint16_t q16 = W(u);
+            const float dl = SF(u) * 0.125f;
+            const int dm = ((dbits >> (u * 2 + h)) & 1u) ? -9 : -7;
+            const i8x8_t w8 = pack_i8x8(
+                static_cast<int8_t>(static_cast<int>((q16 >>  0) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >>  2) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >>  4) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >>  6) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >>  8) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >> 10) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >> 12) & 3u) * 8 + dm),
+                static_cast<int8_t>(static_cast<int>((q16 >> 14) & 3u) * 8 + dm)
+            );
+            const i32x8_t iacc = wmma_i8_step<true>(s_x_row, u, h, w8, izero);
             flush_iacc_scaled(facc_sb, iacc, dl);
         }
     }
@@ -3169,6 +3294,59 @@ __device__ __forceinline__ void il_eval_f16_chunked(
                 ));
             }
         }
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        const float d = SF(0) * 0.25f;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(lane_chunk + 0 * 512);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(lane_chunk + 1 * 512);
+        const uint32_t a[4] = {w0.x, w0.y, w0.z, w0.w};
+        const uint32_t b[4] = {w1.x, w1.y, w1.z, w1.w};
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t idx_rec = static_cast<uint16_t>(
+                a[ib >> 1] >> (16 * (ib & 1)));
+            const uint16_t meta = static_cast<uint16_t>(
+                b[ib >> 1] >> (16 * (ib & 1)));
+            const uint32_t oth_meta = __shfl_xor_sync(0x00000000ffffffffull, static_cast<uint32_t>(meta), 16);
+            const uint32_t db2 = (meta >> 14) & 3u;
+            const uint32_t odb2 = (oth_meta >> 14) & 3u;
+            const uint32_t db = (h == 0) ? (db2 | (odb2 << 2)) : (odb2 | (db2 << 2));
+            const float db_scale = d * (0.5f + static_cast<float>(db));
+            const uint32_t qs[2] = {idx_rec & 0xFFu, (idx_rec >> 8) & 0xFFu};
+            const uint32_t sg[2] = {meta & 0x7Fu, (meta >> 7) & 0x7Fu};
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint64_t g64 = s_u64_lut[qs[p]];
+                const uint32_t sv = s_ksigns[sg[p]];
+                emit(ib * 2 + p, signed_pair_to_fp16x8(
+                    (static_cast<uint32_t>(g64) ^ s_xor[sv & 15u]) + s_add[sv & 15u],
+                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sv >> 4]) + s_add[sv >> 4], db_scale
+                ));
+            }
+        }
+    } else if constexpr (QT == SQ_RP2_IQ1) {
+        const uint4 w0 = *reinterpret_cast<const uint4*>(lane_chunk + 0 * 512);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(lane_chunk + 1 * 512);
+        const uint32_t a[4] = {w0.x, w0.y, w0.z, w0.w};
+        const uint32_t b[4] = {w1.x, w1.y, w1.z, w1.w};
+        const uint32_t dbits = SU(16);
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const uint16_t q16 = static_cast<uint16_t>(
+                (u < 8 ? a[u >> 1] : b[(u - 8) >> 1]) >> (16 * (u & 1)));
+            const float dl = SF(u);
+            const float dm1 = ((dbits >> (u * 2 + h)) & 1u)
+                ? (-SWIK_IQ1S_DELTA - 1.0f) : (SWIK_IQ1S_DELTA - 1.0f);
+            emit(u, floats_to_fp16x8(
+                dl * (static_cast<float>((q16 >>  0) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >>  2) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >>  4) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >>  6) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >>  8) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >> 10) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >> 12) & 3u) + dm1),
+                dl * (static_cast<float>((q16 >> 14) & 3u) + dm1)
+            ));
+        }
     }
 }
 
@@ -3312,6 +3490,252 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
     }
 }
 
+struct IlFusedOp {
+    const uint8_t* W;
+    float*         Y;
+    int32_t        N;
+    int32_t        qt;
+};
+
+template <int QT>
+__device__ __forceinline__ void il_i8_nsk1_body(
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__  x_scales,
+    const float* __restrict__  x_sum16,
+    const uint8_t* __restrict__ w_il,
+    float* __restrict__        y_out,
+    int                        m,
+    int                        n,
+    int                        k,
+    int                        local_wg,
+    int8_t  (*s_x)[16 * 272],
+    float   (*s_sx)[16],
+    float   (*s_xsum)[16 * 16],
+    uint32_t* s_xor,
+    uint32_t* s_add,
+    uint32_t* s_u32_lut,
+    uint64_t* s_u64_lut,
+    uint8_t*  s_ksigns,
+    int8_t*   s_iq4nl
+) {
+    constexpr bool kNeedsSum = (QT == SQ_Q4_K || QT == SQ_Q2_K);
+    const int n_sb256 = k >> 8;
+
+    auto load_x_sb = [&](int buf, int sb) {
+        const int t = static_cast<int>(threadIdx.x) >> 4;
+        const int col16 = (static_cast<int>(threadIdx.x) & 15) * 16;
+        uint4 v = {0, 0, 0, 0};
+        if (t < m) {
+            v = *reinterpret_cast<const uint4*>(
+                &x_i8[static_cast<size_t>(t) * k + sb * 256 + col16]);
+        }
+        *reinterpret_cast<uint4*>(&s_x[buf][t * 272 + col16]) = v;
+        if (threadIdx.x < 16) {
+            s_sx[buf][threadIdx.x] = (threadIdx.x < m)
+                ? x_scales[static_cast<size_t>(threadIdx.x) * n_sb256 + sb] : 0.0f;
+        }
+        if constexpr (kNeedsSum) {
+            const int u = static_cast<int>(threadIdx.x) & 15;
+            s_xsum[buf][threadIdx.x] = (t < m)
+                ? x_sum16[static_cast<size_t>(t) * (n_sb256 * 16) + sb * 16 + u] : 0.0f;
+        }
+    };
+
+    load_x_sb(0, 0);
+    __syncthreads();
+
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int c       = lane & 15;
+    const int h       = lane >> 4;
+    const int wave_id = static_cast<int>(threadIdx.x) >> 5;
+    const int tile    = local_wg * 8 + wave_id;
+    const int row     = tile * 16 + c;
+    const bool valid_tile = (tile * 16 < n);
+
+    constexpr int ROW_BYTES = il_row_bytes(QT);
+    constexpr int NV = il_nv(QT);
+    const uint8_t* tile_base = valid_tile
+        ? w_il + static_cast<size_t>(tile) * n_sb256 * static_cast<size_t>(16 * ROW_BYTES)
+        : w_il;
+
+    fp32x8_t acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb = 0; sb < n_sb256; ++sb) {
+        const int cur_buf = sb & 1;
+        const int nxt_buf = cur_buf ^ 1;
+
+        if (sb + 1 < n_sb256) {
+            load_x_sb(nxt_buf, sb + 1);
+        }
+
+        if (valid_tile) {
+            const uint8_t* chunk = tile_base +
+                static_cast<size_t>(sb) * static_cast<size_t>(16 * ROW_BYTES);
+            const uint8_t* lane_chunk = chunk + lane * 16;
+            const uint16_t* side_base = reinterpret_cast<const uint16_t*>(chunk + NV * 512);
+            const int8_t* s_x_row = &s_x[cur_buf][c * 272];
+            fp32x8_t facc_sb = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const float* xsum = kNeedsSum ? &s_xsum[cur_buf][0] : nullptr;
+
+            il_eval_i8<QT>(
+                lane_chunk, side_base, c, h, s_x_row, xsum,
+                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                facc_sb, acc
+            );
+
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                acc[e] = fmaf(facc_sb[e], s_sx[cur_buf][h * 8 + e], acc[e]);
+            }
+        }
+
+        if (sb + 1 < n_sb256) {
+            __syncthreads();
+        }
+    }
+
+    if (valid_tile && row < n) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int t = h * 8 + e;
+            if (t < m) {
+                y_out[static_cast<size_t>(t) * n + row] = acc[e];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void il_init_tables_dyn(
+    int qt,
+    uint32_t* s_xor,
+    uint32_t* s_add,
+    uint32_t* s_u32_lut,
+    uint64_t* s_u64_lut,
+    uint8_t*  s_ksigns,
+    int8_t*   s_iq4nl
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool needs_sign =
+        (qt == SQ_IQ2_XXS || qt == SQ_IQ2_XS || qt == SQ_IQ2_S || qt == SQ_IQ3_XXS || qt == SQ_IQ3_S);
+    if (needs_sign && tid < 16) {
+        s_xor[tid] = kSignXor4T16[tid];
+        s_add[tid] = kSignAdd4T16[tid];
+    }
+    if (qt == SQ_IQ3_XXS) {
+        if (tid < 256) s_u32_lut[tid] = iq3xxs_grid[tid];
+    } else if (qt == SQ_IQ3_S) {
+        for (int i = tid; i < 512; i += 256) s_u32_lut[i] = iq3s_grid[i];
+    } else if (qt == SQ_IQ2_XS) {
+        for (int i = tid; i < 512; i += 256) s_u64_lut[i] = iq2xs_grid[i];
+    } else if (qt == SQ_IQ2_S) {
+        for (int i = tid; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
+    } else if (qt == SQ_IQ2_XXS) {
+        for (int i = tid; i < 256; i += 256) s_u64_lut[i] = iq2xxs_grid[i];
+    }
+    if ((qt == SQ_IQ2_XXS || qt == SQ_IQ2_XS || qt == SQ_IQ3_XXS) && tid < 128) {
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    }
+    if (qt == SQ_IQ4_XS && tid < 16) {
+        s_iq4nl[tid] = kvalues_iq4nl[tid];
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_fused_kernel(
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__  x_scales,
+    const float* __restrict__  x_sum16,
+    IlFusedOp op0,
+    IlFusedOp op1,
+    IlFusedOp op2,
+    IlFusedOp op3,
+    int32_t                    m,
+    int32_t                    k
+) {
+    __shared__ int8_t   s_x[2][16 * 272];
+    __shared__ float    s_sx[2][16];
+    __shared__ float    s_xsum[2][16 * 16];
+    __shared__ uint32_t s_xor[16];
+    __shared__ uint32_t s_add[16];
+    __shared__ uint32_t s_u32_lut[512];
+    __shared__ uint64_t s_u64_lut[1024];
+    __shared__ uint8_t  s_ksigns[128];
+    __shared__ int8_t   s_iq4nl[16];
+
+    const int wg = static_cast<int>(blockIdx.x);
+    const int b0 = (op0.N + 127) >> 7;
+    const int b1 = (op1.N + 127) >> 7;
+    const int b2 = (op2.N + 127) >> 7;
+    const uint8_t* W;
+    float* Y;
+    int N;
+    int qt;
+    int local_wg;
+    if (wg < b0) {
+        W = op0.W; Y = op0.Y; N = op0.N; qt = op0.qt; local_wg = wg;
+    } else if (wg < b0 + b1) {
+        W = op1.W; Y = op1.Y; N = op1.N; qt = op1.qt; local_wg = wg - b0;
+    } else if (wg < b0 + b1 + b2) {
+        W = op2.W; Y = op2.Y; N = op2.N; qt = op2.qt; local_wg = wg - b0 - b1;
+    } else {
+        W = op3.W; Y = op3.Y; N = op3.N; qt = op3.qt; local_wg = wg - b0 - b1 - b2;
+    }
+
+    il_init_tables_dyn(qt, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+
+    switch (qt) {
+        case SQ_Q8_0:
+            il_i8_nsk1_body<SQ_Q8_0>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_Q2_0:
+            il_i8_nsk1_body<SQ_Q2_0>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_Q2_K:
+            il_i8_nsk1_body<SQ_Q2_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_Q3_K:
+            il_i8_nsk1_body<SQ_Q3_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_Q4_K:
+            il_i8_nsk1_body<SQ_Q4_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ2_XS:
+            il_i8_nsk1_body<SQ_IQ2_XS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ2_S:
+            il_i8_nsk1_body<SQ_IQ2_S>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ3_XXS:
+            il_i8_nsk1_body<SQ_IQ3_XXS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ3_S:
+            il_i8_nsk1_body<SQ_IQ3_S>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ4_XS:
+            il_i8_nsk1_body<SQ_IQ4_XS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_IQ2_XXS:
+            il_i8_nsk1_body<SQ_IQ2_XXS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        case SQ_RP2_IQ1:
+            il_i8_nsk1_body<SQ_RP2_IQ1>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
+                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+            break;
+        default:
+            break;
+    }
+}
+
 template <int QT>
 __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     const _Float16* __restrict__ x,
@@ -3322,7 +3746,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     int32_t                      k,
     int32_t                      nsk
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
     constexpr int kXStride = 264;
     constexpr int kRowBytes = il_row_bytes(QT);
     constexpr int kNV = il_nv(QT);
@@ -3332,8 +3756,8 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
-    __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1)];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
+    __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
+    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -3351,8 +3775,10 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
         for (int i = tid; i < 512; i += 256) s_u64_lut[i] = iq2xs_grid[i];
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = tid; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
+    } else if constexpr (QT == SQ_IQ2_XXS) {
+        for (int i = tid; i < 256; i += 256) s_u64_lut[i] = iq2xxs_grid[i];
     }
-    if constexpr (QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
+    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
         if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
     }
     if constexpr (QT == SQ_IQ4_XS) {
@@ -3561,6 +3987,8 @@ int32_t my_hip_repack_il(
         case SQ_IQ3_XXS: LAUNCH_IL_REPACK(SQ_IQ3_XXS); break;
         case SQ_IQ3_S:   LAUNCH_IL_REPACK(SQ_IQ3_S);   break;
         case SQ_IQ4_XS:  LAUNCH_IL_REPACK(SQ_IQ4_XS);  break;
+        case SQ_IQ2_XXS: LAUNCH_IL_REPACK(SQ_IQ2_XXS); break;
+        case SQ_RP2_IQ1: LAUNCH_IL_REPACK(SQ_RP2_IQ1); break;
         default: return static_cast<int32_t>(hipErrorInvalidValue);
     }
 #undef LAUNCH_IL_REPACK
@@ -3601,6 +4029,8 @@ int32_t my_hip_unpack_il_tile16(
         case SQ_IQ3_XXS: LAUNCH_IL_UNPACK(SQ_IQ3_XXS); break;
         case SQ_IQ3_S:   LAUNCH_IL_UNPACK(SQ_IQ3_S);   break;
         case SQ_IQ4_XS:  LAUNCH_IL_UNPACK(SQ_IQ4_XS);  break;
+        case SQ_IQ2_XXS: LAUNCH_IL_UNPACK(SQ_IQ2_XXS); break;
+        case SQ_RP2_IQ1: LAUNCH_IL_UNPACK(SQ_RP2_IQ1); break;
         default: return static_cast<int32_t>(hipErrorInvalidValue);
     }
 #undef LAUNCH_IL_UNPACK
@@ -3656,6 +4086,8 @@ int32_t my_hip_matmul_quant_wmma16_i8_il(
         case SQ_IQ3_XXS: LAUNCH_WMMA16_I8_IL(SQ_IQ3_XXS); break;
         case SQ_IQ3_S:   LAUNCH_WMMA16_I8_IL(SQ_IQ3_S);   break;
         case SQ_IQ4_XS:  LAUNCH_WMMA16_I8_IL(SQ_IQ4_XS);  break;
+        case SQ_IQ2_XXS: LAUNCH_WMMA16_I8_IL(SQ_IQ2_XXS); break;
+        case SQ_RP2_IQ1: LAUNCH_WMMA16_I8_IL(SQ_RP2_IQ1); break;
         default: return static_cast<int32_t>(hipErrorInvalidValue);
     }
 #undef LAUNCH_WMMA16_I8_IL
@@ -3673,6 +4105,53 @@ int32_t my_hip_matmul_quant_wmma16_i8_il(
         err = hipGetLastError();
     }
     return static_cast<int32_t>(err);
+}
+
+int32_t my_hip_matmul_quant_wmma16_i8_il_fused(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w0, float* y0, int32_t n0, int32_t qt0,
+    const uint8_t* w1, float* y1, int32_t n1, int32_t qt1,
+    const uint8_t* w2, float* y2, int32_t n2, int32_t qt2,
+    const uint8_t* w3, float* y3, int32_t n3, int32_t qt3,
+    int32_t        n_ops,
+    int32_t        m,
+    int32_t        k,
+    void*          stream
+) {
+    if (m <= 0 || m > 16 || k <= 0 || (k & 255) != 0 || n_ops < 1 || n_ops > 4) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const uint8_t* W[4] = {w0, w1, w2, w3};
+    float* Y[4] = {y0, y1, y2, y3};
+    int32_t N[4] = {n0, n1, n2, n3};
+    int32_t QT[4] = {qt0, qt1, qt2, qt3};
+    int32_t total_blocks = 0;
+    IlFusedOp ops[4]{};
+    for (int i = 0; i < 4; ++i) {
+        if (i >= n_ops) {
+            ops[i] = {nullptr, nullptr, 0, 0};
+            continue;
+        }
+        if (W[i] == nullptr || Y[i] == nullptr || N[i] <= 0 || (N[i] & 15) != 0 || !il_supports(QT[i])) {
+            return static_cast<int32_t>(hipErrorInvalidValue);
+        }
+        total_blocks += (N[i] + 127) >> 7;
+        ops[i] = {W[i], Y[i], N[i], QT[i]};
+    }
+    if (total_blocks <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        matmul_quant_wmma16_i8_il_fused_kernel,
+        dim3(static_cast<unsigned int>(total_blocks)),
+        dim3(256),
+        0,
+        static_cast<hipStream_t>(stream),
+        x_i8, x_scales, x_sum16,
+        ops[0], ops[1], ops[2], ops[3],
+        m, k
+    );
+    return static_cast<int32_t>(hipGetLastError());
 }
 
 int32_t my_hip_matmul_quant_wmma16_f16_il(
@@ -3727,6 +4206,8 @@ int32_t my_hip_matmul_quant_wmma16_f16_il(
         case SQ_IQ3_XXS: LAUNCH_WMMA16_F16_IL(SQ_IQ3_XXS); break;
         case SQ_IQ3_S:   LAUNCH_WMMA16_F16_IL(SQ_IQ3_S);   break;
         case SQ_IQ4_XS:  LAUNCH_WMMA16_F16_IL(SQ_IQ4_XS);  break;
+        case SQ_IQ2_XXS: LAUNCH_WMMA16_F16_IL(SQ_IQ2_XXS); break;
+        case SQ_RP2_IQ1: LAUNCH_WMMA16_F16_IL(SQ_RP2_IQ1); break;
         default: return static_cast<int32_t>(hipErrorInvalidValue);
     }
 #undef LAUNCH_WMMA16_F16_IL

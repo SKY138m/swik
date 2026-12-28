@@ -885,6 +885,32 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_matmul_quant_wmma16_i8_il_fused(
+        x_i8: *const i8,
+        x_scales: *const f32,
+        x_sum16: *const f32,
+        w0: *const u8,
+        y0: *mut f32,
+        n0: i32,
+        qt0: i32,
+        w1: *const u8,
+        y1: *mut f32,
+        n1: i32,
+        qt1: i32,
+        w2: *const u8,
+        y2: *mut f32,
+        n2: i32,
+        qt2: i32,
+        w3: *const u8,
+        y3: *mut f32,
+        n3: i32,
+        qt3: i32,
+        n_ops: i32,
+        m: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_matmul_quant_wmma16_f16_il(
         x_f16: *const u16,
         w_il: *const u8,

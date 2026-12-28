@@ -115,7 +115,7 @@ pub struct GpuQuantMatrix {
 
 /// Exec types supported by the lane-contiguous IL verify layout.
 fn il_supported_exec(exec_type: u32) -> bool {
-    matches!(exec_type, 8 | 10 | 11 | 12 | 17 | 18 | 21 | 22 | 23 | 42)
+    matches!(exec_type, 8 | 10 | 11 | 12 | 16 | 17 | 18 | 21 | 22 | 23 | 42 | 50)
 }
 
 fn repack_target_type(
@@ -1689,10 +1689,53 @@ impl<'a> GlimmerGpuModel<'a> {
                     };
 
                     if use_iu8_verify {
-                        verify_i8_matmul(&layer.attn_q, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.q, Some(&mut state.verify_splitk), m, q_dim, n_embd, stream)?;
-                        verify_i8_matmul(&layer.attn_k, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.k, Some(&mut state.verify_splitk), m, kv_dim, n_embd, stream)?;
-                        verify_i8_matmul(&layer.attn_v, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.v, Some(&mut state.verify_splitk), m, kv_dim, n_embd, stream)?;
-                        verify_i8_matmul(&layer.attn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.attn_gate, Some(&mut state.verify_splitk), m, q_dim, n_embd, stream)?;
+                        let qkvg_all_il = layer.attn_q.is_interleaved
+                            && layer.attn_k.is_interleaved
+                            && layer.attn_v.is_interleaved
+                            && layer.attn_gate.is_interleaved;
+                        let qkvg_blocks = 2 * ((q_dim + 127) / 128) + 2 * ((kv_dim + 127) / 128);
+                        if qkvg_all_il && qkvg_blocks >= 112 {
+                            let ops = [
+                                gpu::FusedIlOp {
+                                    w: layer.attn_q.data.as_ptr(),
+                                    y: state.q.as_mut_ptr(),
+                                    n: q_dim,
+                                    qt: layer.attn_q.exec_type,
+                                },
+                                gpu::FusedIlOp {
+                                    w: layer.attn_k.data.as_ptr(),
+                                    y: state.k.as_mut_ptr(),
+                                    n: kv_dim,
+                                    qt: layer.attn_k.exec_type,
+                                },
+                                gpu::FusedIlOp {
+                                    w: layer.attn_v.data.as_ptr(),
+                                    y: state.v.as_mut_ptr(),
+                                    n: kv_dim,
+                                    qt: layer.attn_v.exec_type,
+                                },
+                                gpu::FusedIlOp {
+                                    w: layer.attn_gate.data.as_ptr(),
+                                    y: state.attn_gate.as_mut_ptr(),
+                                    n: q_dim,
+                                    qt: layer.attn_gate.exec_type,
+                                },
+                            ];
+                            gpu::matmul_quant_wmma16_i8_il_fused(
+                                &state.verify_x_i8,
+                                &state.verify_x_scales,
+                                &state.verify_x_sum16,
+                                &ops,
+                                m,
+                                n_embd,
+                                Some(stream),
+                            )?;
+                        } else {
+                            verify_i8_matmul(&layer.attn_q, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.q, Some(&mut state.verify_splitk), m, q_dim, n_embd, stream)?;
+                            verify_i8_matmul(&layer.attn_k, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.k, Some(&mut state.verify_splitk), m, kv_dim, n_embd, stream)?;
+                            verify_i8_matmul(&layer.attn_v, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.v, Some(&mut state.verify_splitk), m, kv_dim, n_embd, stream)?;
+                            verify_i8_matmul(&layer.attn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.attn_gate, Some(&mut state.verify_splitk), m, q_dim, n_embd, stream)?;
+                        }
                     } else {
                         gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &layer.attn_q.data, &mut state.q, Some(&mut state.verify_splitk), layer.attn_q.exec_type, m, q_dim, n_embd, s)?;
                         gpu::matmul_quant_wmma16_f16(&state.verify_x_f16, &layer.attn_k.data, &mut state.k, Some(&mut state.verify_splitk), layer.attn_k.exec_type, m, kv_dim, n_embd, s)?;
@@ -1722,8 +1765,34 @@ impl<'a> GlimmerGpuModel<'a> {
                             m, n_embd, post_eps, eps, s,
                         )?;
 
-                        verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, None, m, n_ff, n_embd, stream)?;
-                        verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, None, m, n_ff, n_embd, stream)?;
+                        if layer.ffn_gate.is_interleaved && layer.ffn_up.is_interleaved {
+                            let ops = [
+                                gpu::FusedIlOp {
+                                    w: layer.ffn_gate.data.as_ptr(),
+                                    y: state.ffn_gate.as_mut_ptr(),
+                                    n: n_ff,
+                                    qt: layer.ffn_gate.exec_type,
+                                },
+                                gpu::FusedIlOp {
+                                    w: layer.ffn_up.data.as_ptr(),
+                                    y: state.ffn_up.as_mut_ptr(),
+                                    n: n_ff,
+                                    qt: layer.ffn_up.exec_type,
+                                },
+                            ];
+                            gpu::matmul_quant_wmma16_i8_il_fused(
+                                &state.verify_x_i8,
+                                &state.verify_x_scales,
+                                &state.verify_x_sum16,
+                                &ops,
+                                m,
+                                n_embd,
+                                Some(stream),
+                            )?;
+                        } else {
+                            verify_i8_matmul(&layer.ffn_gate, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_gate, None, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul(&layer.ffn_up, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.ffn_up, None, m, n_ff, n_embd, stream)?;
+                        }
                         gpu::swiglu_to_i8_blk256(&state.ffn_gate, &state.ffn_up, &mut state.verify_x_i8, &mut state.verify_x_scales, Some(&mut state.verify_x_sum16), m * n_ff, s)?;
                         verify_i8_matmul(&layer.ffn_down, &state.verify_x_i8, &state.verify_x_scales, &state.verify_x_sum16, &mut state.op_out, Some(&mut state.verify_splitk), m, n_embd, n_ff, stream)?;
 

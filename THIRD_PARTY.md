@@ -88,6 +88,11 @@ SOFTWARE.
   IU8/FP16 WMMA kernels) and load-time upload in `src/glimmer_gpu.rs`. The
   implementation is independent code written for swik; no Strata source was
   copied.
+- Design of the fused verify projection dispatch (one launch over up to four
+  matrices that share one activation, with each workgroup assigned to an op)
+  → `matmul_quant_wmma16_i8_il_fused_kernel` in `hip/quant_wmma16.hip` and the
+  QKVG / gate+up dispatch in `src/glimmer_gpu.rs`. Independently implemented;
+  no Strata source was copied.
 
 ```text
 MIT License
