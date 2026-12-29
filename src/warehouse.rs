@@ -1838,6 +1838,81 @@ impl ExpertWarehouse {
             .map(|&i| self.states[i].vram_slot.is_some())
     }
 
+    /// Replace every selected expert that is not currently in VRAM with a
+    /// distinct resident expert of the same layer.  This is the Task 17
+    /// 100%-hit upper-bound diagnostic: it deliberately skips eviction, RAM
+    /// reads, SSD reads and VRAM copies.  The returned count is the number of
+    /// replaced slots.  Answers intentionally differ from the real run.
+    pub fn replace_misses_with_resident(
+        &mut self,
+        layer: u32,
+        ids: &mut [u32],
+    ) -> Result<usize, String> {
+        let pos = self
+            .layer_pos
+            .get(&layer)
+            .copied()
+            .ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids.iter() {
+            let idx = *self
+                .lookup
+                .get(&(layer, id))
+                .ok_or_else(|| format!("layer {layer} has no expert {id}"))?;
+            if !seen.insert(idx) {
+                return Err(format!("layer {layer}: repeated expert {id} in selection"));
+            }
+        }
+        // Reserve all originally resident selections so a replacement cannot
+        // take an id that another slot in this same selection still needs.
+        let mut reserved: HashSet<u32> = HashSet::with_capacity(ids.len());
+        for &id in ids.iter() {
+            let idx = self.lookup[&(layer, id)];
+            if self.states[idx].vram_slot.is_some() {
+                reserved.insert(id);
+            }
+        }
+        let mut resident_ids: Vec<u32> = self.layers[pos]
+            .owner
+            .iter()
+            .filter_map(|o| *o)
+            .filter(|&idx| self.states[idx].vram_slot.is_some())
+            .map(|idx| self.specs[idx].expert)
+            .collect();
+        resident_ids.sort_unstable();
+        resident_ids.dedup();
+        let selection_len = ids.len();
+        let resident_len = resident_ids.len();
+        let mut misses = 0usize;
+        for id in ids.iter_mut() {
+            let idx = self.lookup[&(layer, *id)];
+            if self.states[idx].vram_slot.is_some() {
+                continue;
+            }
+            let replacement = resident_ids
+                .iter()
+                .copied()
+                .find(|candidate| !reserved.contains(candidate))
+                .ok_or_else(|| {
+                    format!(
+                        "layer {layer}: force-resident upper bound needs {} distinct resident experts, only {} are in VRAM",
+                        selection_len,
+                        resident_len
+                    )
+                })?;
+            reserved.insert(replacement);
+            *id = replacement;
+            misses += 1;
+        }
+        Ok(misses)
+    }
+
+    /// Discard accumulated warehouse counters.  `eval-tokens --warmup` uses
+    /// this so measured hit statistics describe the measured pass only.
+    pub fn reset_stats(&mut self) {
+        self.stats = WarehouseStats::default();
+    }
+
     pub fn is_ram_resident(&self, layer: u32, expert: u32) -> Option<bool> {
         self.lookup
             .get(&(layer, expert))

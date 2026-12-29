@@ -1054,6 +1054,16 @@ int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     void* stream
 );
 
+/// Fused routed activation: relu-square then Q8_K quantization of `n_blocks`
+/// 256-element blocks.  Bitwise identical to the separate F32 activation plus
+/// Q8_K quantization kernels.
+int32_t my_hip_nano_moe_relu_sqr_q8k_f32(
+    const float* x,
+    uint8_t* out,
+    int32_t n_blocks,
+    void* stream
+);
+
 /// Quantize F32 rows into Q8_K blocks (256 int8 values plus one f32 scale,
 /// stored as 260 bytes: scale at offset 0, signed codes at offset 4).
 int32_t my_hip_nano_moe_quantize_q8k_f32(
@@ -1113,6 +1123,30 @@ int32_t my_hip_nano_moe_router_f32(
     float* logits_out,
     float* probs_out,
     int32_t n_embd,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits,
+    void* stream
+);
+
+/// Split router stages: a multi-block F32 gate matvec and a deterministic
+/// top-k over the resulting logits/probabilities.
+int32_t my_hip_nano_moe_router_logits_f32(
+    const float* x,
+    const float* gate,
+    float* logits,
+    float* probs,
+    int32_t n_embd,
+    int32_t n_expert,
+    void* stream
+);
+
+int32_t my_hip_nano_moe_router_topk_f32(
+    const float* logits,
+    const float* probs,
+    const float* bias,
+    float* topk_probs,
+    uint32_t* topk_ids,
     int32_t n_expert,
     int32_t used,
     int32_t bias_on_logits,

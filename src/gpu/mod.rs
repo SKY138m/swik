@@ -73,6 +73,7 @@ fn device_cache_put(ptr: *mut c_void, bytes: usize) -> bool {
 /// Convert a HIP status code into `Result<(), String>`.
 fn check_hip(err: i32, ctx: &str) -> Result<(), String> {
     if err == 0 {
+        crate::nano_profile::note_kernel(ctx);
         return Ok(());
     }
     let msg = unsafe {
@@ -2939,6 +2940,36 @@ pub const NANO_MOE_Q8K_BLOCK_ELEMS: usize = 256;
 /// Byte size of the Q8_K block layout used by the expert kernels.
 pub const NANO_MOE_Q8K_BLOCK_BYTES: usize = 260;
 
+/// Fused routed activation: relu-square then Q8_K quantization.  The output is
+/// bitwise identical to `nano_relu_sqr_f32` followed by
+/// `nano_moe_quantize_q8k_f32`.
+pub fn nano_moe_relu_sqr_q8k_f32(
+    x: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    n_blocks: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_blocks == 0
+        || x.len() < n_blocks * NANO_MOE_Q8K_BLOCK_ELEMS
+        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_relu_sqr_q8k_f32 buffer size mismatch (n_blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_relu_sqr_q8k_f32(
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_relu_sqr_q8k_f32",
+    )
+}
+
 /// Quantize `n_blocks` rows of 256 F32 values into Q8_K blocks.
 pub fn nano_moe_quantize_q8k_f32(
     x: &DeviceBuf<f32>,
@@ -3178,6 +3209,87 @@ pub fn nano_moe_router_f32(
         },
         "nano_moe_router_f32",
     )
+}
+
+/// Split router for Task 17: multi-block gate matvec plus deterministic top-k.
+/// `logits` and `probs` are persistent scratch buffers of at least `n_expert`
+/// values.  The output is bitwise identical to [`nano_moe_router_f32`].
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_router_split_f32(
+    x: &DeviceBuf<f32>,
+    gate: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    logits: &mut DeviceBuf<f32>,
+    probs: &mut DeviceBuf<f32>,
+    topk_probs: &mut DeviceBuf<f32>,
+    topk_ids: &mut DeviceBuf<u32>,
+    n_embd: usize,
+    n_expert: usize,
+    used: usize,
+    bias_on_logits: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_embd == 0
+        || n_embd % 4 != 0
+        || n_expert == 0
+        || n_expert > 512
+        || used == 0
+        || used > n_expert
+        || x.len() < n_embd
+        || gate.len() < n_embd * n_expert
+        || bias.len() < n_expert
+        || logits.len() < n_expert
+        || probs.len() < n_expert
+        || topk_probs.len() < used
+        || topk_ids.len() < used
+    {
+        return Err(format!(
+            "nano_moe_router_split_f32 size mismatch (n_embd={n_embd}, n_expert={n_expert}, used={used})"
+        ));
+    }
+    if let Some(s) = stream {
+        crate::nano_profile::span_begin("router_logits", s);
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_router_logits_f32(
+                x.as_ptr(),
+                gate.as_ptr(),
+                logits.as_mut_ptr(),
+                probs.as_mut_ptr(),
+                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
+                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_router_logits_f32",
+    )?;
+    if let Some(s) = stream {
+        crate::nano_profile::span_end(s);
+    }
+    if let Some(s) = stream {
+        crate::nano_profile::span_begin("router_topk", s);
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_router_topk_f32(
+                logits.as_ptr(),
+                probs.as_ptr(),
+                bias.as_ptr(),
+                topk_probs.as_mut_ptr(),
+                topk_ids.as_mut_ptr(),
+                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                bias_on_logits as i32,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_router_topk_f32",
+    )?;
+    if let Some(s) = stream {
+        crate::nano_profile::span_end(s);
+    }
+    Ok(())
 }
 
 /// Combine top-k expert down outputs in top-k order.

@@ -25,6 +25,15 @@ constexpr int32_t kQ8K = 256;
 constexpr int32_t kQ8KBlockBytes = 260; // float d + int8 qs[256]
 constexpr int32_t kMaxExperts = 512;
 
+// Same formula as nano_relu_sqr in nano.hip.  The fused kernel below computes
+// the activation in registers/shared memory instead of writing a separate F32
+// activation tensor to VRAM and reading it back for Q8_K quantization.
+__device__ __forceinline__ float nano_moe_relu_sqr(float x) {
+    const float y = 16.0f * tanhf(x * 0.0625f);
+    const float r = y > 0.0f ? y : 0.0f;
+    return r * r;
+}
+
 // GGML type ids used by routed experts.
 constexpr int32_t kIQ2XXS = 16;
 constexpr int32_t kIQ2XS = 17;
@@ -372,6 +381,77 @@ __global__ void __launch_bounds__(256) nano_moe_quantize_q8k_kernel(
     }
 }
 
+// Task 17 routed fusion: relu-square then Q8_K quantization in one launch.
+// One 256-thread block owns one 256-element Q8_K block.  The absolute-max
+// reduction breaks ties by lower index, matching the serial scan's choice of
+// the first maximum-abs element, so the Q8_K bytes are bitwise identical to
+// the separate activation + quantization kernels.
+__global__ void __launch_bounds__(256) nano_moe_relu_sqr_q8k_kernel(
+    const float* __restrict__ x,
+    uint8_t* __restrict__ out,
+    int32_t n_blocks
+) {
+    const int32_t block = blockIdx.x;
+    if (block >= n_blocks) {
+        return;
+    }
+    const int32_t tid = threadIdx.x;
+    const float* xb = x + static_cast<size_t>(block) * kQ8K;
+    uint8_t* ob = out + static_cast<size_t>(block) * kQ8KBlockBytes;
+
+    __shared__ float s_act[kQ8K];
+    __shared__ float s_ax[kQ8K];
+    __shared__ float s_val[kQ8K];
+    __shared__ int32_t s_idx[kQ8K];
+    __shared__ float s_iscale;
+    __shared__ int32_t s_zero;
+
+    const float v = nano_moe_relu_sqr(xb[tid]);
+    s_act[tid] = v;
+    s_ax[tid] = fabsf(v);
+    s_val[tid] = v;
+    s_idx[tid] = tid;
+    __syncthreads();
+    for (int32_t stride = kQ8K >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const int32_t other = tid + stride;
+            const float ax_a = s_ax[tid];
+            const float ax_b = s_ax[other];
+            const int32_t idx_a = s_idx[tid];
+            const int32_t idx_b = s_idx[other];
+            if (ax_b > ax_a || (ax_b == ax_a && idx_b < idx_a)) {
+                s_ax[tid] = ax_b;
+                s_val[tid] = s_val[other];
+                s_idx[tid] = idx_b;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float amax = s_ax[0];
+        if (amax == 0.0f) {
+            s_zero = 1;
+            *reinterpret_cast<uint32_t*>(ob) = 0u;
+        } else {
+            s_zero = 0;
+            const float iscale = __fdiv_rn(-127.0f, s_val[0]);
+            s_iscale = iscale;
+            *reinterpret_cast<uint32_t*>(ob) =
+                __float_as_uint(__fdiv_rn(1.0f, iscale));
+        }
+    }
+    __syncthreads();
+    if (s_zero) {
+        ob[4 + tid] = 0;
+        return;
+    }
+    const float qv = __fmul_rn(s_iscale, s_act[tid]);
+    int32_t q = __float2int_rn(qv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    ob[4 + tid] = static_cast<uint8_t>(static_cast<int8_t>(q));
+}
+
 __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     const uint8_t* __restrict__ q8_blocks,
     const uint64_t* __restrict__ table,
@@ -512,6 +592,128 @@ __global__ void __launch_bounds__(512) nano_moe_router_kernel(
             topk_ids[t] = static_cast<uint32_t>(best);
             topk_probs[t] = s_prob[best];
         }
+    }
+}
+
+// Task 17 split router: one thread per expert across many blocks.  Each
+// thread still accumulates j=0..n_embd-1 in the original __fadd_rn order,
+// so logits and probabilities are bitwise identical to the single-block
+// router.  The second launch performs the same deterministic top-k scan.
+__global__ void __launch_bounds__(64) nano_moe_router_logits_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gate,
+    float* __restrict__ logits,
+    float* __restrict__ probs,
+    int32_t n_embd,
+    int32_t n_expert
+) {
+    extern __shared__ float s_x[];
+    const int32_t tid = threadIdx.x;
+    for (int32_t i = tid; i < n_embd; i += blockDim.x) {
+        s_x[i] = x[i];
+    }
+    __syncthreads();
+
+    const int32_t expert = blockIdx.x * blockDim.x + tid;
+    if (expert >= n_expert) {
+        return;
+    }
+    const float* row = gate + static_cast<size_t>(expert) * n_embd;
+    float acc = 0.0f;
+    // Load ahead in vectors while keeping the exact j=0..n_embd-1 FMA order.
+    // Scalar loads here are latency-bound and leave most of the GPU's memory
+    // bandwidth unused.
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    int32_t j = 0;
+    for (; j + 16 <= n_embd; j += 16) {
+        const int32_t q = j >> 2;
+        const float4 a = row4[q];
+        const float4 b = row4[q + 1];
+        const float4 c = row4[q + 2];
+        const float4 d = row4[q + 3];
+        acc = __fadd_rn(acc, __fmul_rn(a.x, s_x[j]));
+        acc = __fadd_rn(acc, __fmul_rn(a.y, s_x[j + 1]));
+        acc = __fadd_rn(acc, __fmul_rn(a.z, s_x[j + 2]));
+        acc = __fadd_rn(acc, __fmul_rn(a.w, s_x[j + 3]));
+        acc = __fadd_rn(acc, __fmul_rn(b.x, s_x[j + 4]));
+        acc = __fadd_rn(acc, __fmul_rn(b.y, s_x[j + 5]));
+        acc = __fadd_rn(acc, __fmul_rn(b.z, s_x[j + 6]));
+        acc = __fadd_rn(acc, __fmul_rn(b.w, s_x[j + 7]));
+        acc = __fadd_rn(acc, __fmul_rn(c.x, s_x[j + 8]));
+        acc = __fadd_rn(acc, __fmul_rn(c.y, s_x[j + 9]));
+        acc = __fadd_rn(acc, __fmul_rn(c.z, s_x[j + 10]));
+        acc = __fadd_rn(acc, __fmul_rn(c.w, s_x[j + 11]));
+        acc = __fadd_rn(acc, __fmul_rn(d.x, s_x[j + 12]));
+        acc = __fadd_rn(acc, __fmul_rn(d.y, s_x[j + 13]));
+        acc = __fadd_rn(acc, __fmul_rn(d.z, s_x[j + 14]));
+        acc = __fadd_rn(acc, __fmul_rn(d.w, s_x[j + 15]));
+    }
+    for (; j + 4 <= n_embd; j += 4) {
+        const float4 a = row4[j >> 2];
+        acc = __fadd_rn(acc, __fmul_rn(a.x, s_x[j]));
+        acc = __fadd_rn(acc, __fmul_rn(a.y, s_x[j + 1]));
+        acc = __fadd_rn(acc, __fmul_rn(a.z, s_x[j + 2]));
+        acc = __fadd_rn(acc, __fmul_rn(a.w, s_x[j + 3]));
+    }
+    for (; j < n_embd; ++j) {
+        acc = __fadd_rn(acc, __fmul_rn(row[j], s_x[j]));
+    }
+    const float e = expf(-acc);
+    logits[expert] = acc;
+    probs[expert] = __fdiv_rn(1.0f, __fadd_rn(1.0f, e));
+}
+
+__global__ void __launch_bounds__(512) nano_moe_router_topk_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ probs,
+    const float* __restrict__ bias,
+    float* __restrict__ topk_probs,
+    uint32_t* __restrict__ topk_ids,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits
+) {
+    __shared__ float s_probs[kMaxExperts];
+    __shared__ float s_sel[kMaxExperts];
+    __shared__ uint8_t s_used[kMaxExperts];
+    __shared__ float s_best_score[kMaxExperts];
+    __shared__ int32_t s_best_id[kMaxExperts];
+    const int32_t tid = threadIdx.x;
+    if (tid < n_expert) {
+        const float sel = bias_on_logits
+            ? __fadd_rn(logits[tid], bias[tid])
+            : __fadd_rn(probs[tid], bias[tid]);
+        s_sel[tid] = sel;
+        s_probs[tid] = probs[tid];
+        s_used[tid] = 0;
+    }
+    __syncthreads();
+    for (int32_t t = 0; t < used; ++t) {
+        const bool live = tid < n_expert && !s_used[tid];
+        s_best_score[tid] = live ? s_sel[tid] : -INFINITY;
+        s_best_id[tid] = live ? tid : 0x7fffffff;
+        __syncthreads();
+        for (int32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                const int32_t other = tid + stride;
+                const float os = s_best_score[other];
+                const float cs = s_best_score[tid];
+                const int32_t oi = s_best_id[other];
+                const int32_t ci = s_best_id[tid];
+                if (os > cs || (os == cs && oi < ci)) {
+                    s_best_score[tid] = os;
+                    s_best_id[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const int32_t best = s_best_id[0];
+            s_used[best] = 1;
+            topk_ids[t] = static_cast<uint32_t>(best);
+            topk_probs[t] = s_probs[best];
+        }
+        __syncthreads();
     }
 }
 
@@ -707,6 +909,23 @@ __global__ void __launch_bounds__(256) nano_moe_zero_f32_kernel(
 
 extern "C" {
 
+int32_t my_hip_nano_moe_relu_sqr_q8k_f32(
+    const float* x,
+    uint8_t* out,
+    int32_t n_blocks,
+    void* stream
+) {
+    if (n_blocks <= 0 || x == nullptr || out == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_moe_relu_sqr_q8k_kernel,
+        dim3(n_blocks), dim3(256), 0, static_cast<hipStream_t>(stream),
+        x, out, n_blocks
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
 int32_t my_hip_nano_moe_quantize_q8k_f32(
     const float* x,
     uint8_t* out,
@@ -840,6 +1059,66 @@ int32_t my_hip_nano_moe_router_f32(
         grid, block, shared_bytes, static_cast<hipStream_t>(stream),
         x, gate, bias, topk_probs, topk_ids, logits_out, probs_out,
         n_embd, n_expert, used, bias_on_logits
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_router_logits_f32(
+    const float* x,
+    const float* gate,
+    float* logits,
+    float* probs,
+    int32_t n_embd,
+    int32_t n_expert,
+    void* stream
+) {
+    if (x == nullptr || gate == nullptr || logits == nullptr ||
+        probs == nullptr || n_embd <= 0 || (n_embd % 4) != 0 ||
+        n_expert <= 0 ||
+        n_expert > kMaxExperts) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const size_t shared_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+    if (shared_bytes > 65536u) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const int32_t threads = 64;
+    const dim3 logits_grid((n_expert + threads - 1) / threads);
+    hipLaunchKernelGGL(
+        nano_moe_router_logits_kernel,
+        logits_grid, dim3(threads), shared_bytes,
+        static_cast<hipStream_t>(stream),
+        x, gate, logits, probs, n_embd, n_expert
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_router_topk_f32(
+    const float* logits,
+    const float* probs,
+    const float* bias,
+    float* topk_probs,
+    uint32_t* topk_ids,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits,
+    void* stream
+) {
+    if (logits == nullptr || probs == nullptr || bias == nullptr ||
+        topk_probs == nullptr || topk_ids == nullptr ||
+        n_expert <= 0 || n_expert > kMaxExperts ||
+        used <= 0 || used > n_expert) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    int32_t padded = 1;
+    while (padded < n_expert) {
+        padded <<= 1;
+    }
+    hipLaunchKernelGGL(
+        nano_moe_router_topk_kernel,
+        dim3(1), dim3(padded), 0, static_cast<hipStream_t>(stream),
+        logits, probs, bias, topk_probs, topk_ids, n_expert, used,
+        bias_on_logits
     );
     return static_cast<int32_t>(hipGetLastError());
 }

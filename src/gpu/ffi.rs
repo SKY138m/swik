@@ -805,6 +805,13 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_moe_relu_sqr_q8k_f32(
+        x: *const f32,
+        out: *mut u8,
+        n_blocks: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_expert_dot_f32(
         q8_blocks: *const u8,
         table: *const u64,
@@ -845,6 +852,28 @@ unsafe extern "C" {
         logits_out: *mut f32,
         probs_out: *mut f32,
         n_embd: i32,
+        n_expert: i32,
+        used: i32,
+        bias_on_logits: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_router_logits_f32(
+        x: *const f32,
+        gate: *const f32,
+        logits: *mut f32,
+        probs: *mut f32,
+        n_embd: i32,
+        n_expert: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_router_topk_f32(
+        logits: *const f32,
+        probs: *const f32,
+        bias: *const f32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
         n_expert: i32,
         used: i32,
         bias_on_logits: i32,

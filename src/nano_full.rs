@@ -25,6 +25,7 @@ use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
 use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
 use crate::nano_mtp::NanoMtpModel;
+use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
 
@@ -205,6 +206,14 @@ impl NanoFullModel {
         Ok(())
     }
 
+    /// Capture the per-layer MoE expert graphs on demand.  They are off by
+    /// default because the unprofiled A/B on this PC was slightly slower than
+    /// direct launches; the results are recorded in the Task 17 README.
+    pub fn enable_expert_graphs(&mut self, stream: &GpuStream) -> Result<(), String> {
+        let NanoFullModel { moe, gpu, .. } = self;
+        moe.init_expert_graphs(gpu, stream)
+    }
+
     /// Run one token through the whole trunk.
     ///
     /// `want_logits` copies the vocabulary logits to the host; `want_next`
@@ -286,6 +295,7 @@ impl NanoFullModel {
             stream.sync()?;
         }
         let token_start = Instant::now();
+        nano_profile::begin_token();
         moe.begin_token();
         let mut timings = FullTimings::default();
         let overlap = moe.overlap_enabled();
@@ -311,7 +321,9 @@ impl NanoFullModel {
             // The router and latent input use the streams before attention.
             let shortcut = if cfg.is_moe(il) {
                 let t0 = Instant::now();
+                nano_profile::span_begin("read_shortcut", stream);
                 let shortcut = gpu.read_moe_shortcut(il, &streams, 1, false, stream)?;
+                nano_profile::span_end(stream);
                 if overlap {
                     moe.launch_overlap_router(
                         il,
@@ -334,7 +346,15 @@ impl NanoFullModel {
                 moe.overlap_attention_start(stream)?;
             }
             let attn_start = Instant::now();
+            nano_profile::span_begin("read_attn", stream);
             let attn_x = gpu.read_attn(il, &streams, 1, false, stream)?;
+            nano_profile::span_end(stream);
+            let attn_group = if cfg.is_gdp(il) {
+                "gdp_attention"
+            } else {
+                "sparse_attention"
+            };
+            nano_profile::span_begin(attn_group, stream);
             let update = if cfg.is_gdp(il) {
                 let gdp_state = state
                     .gdp
@@ -350,6 +370,7 @@ impl NanoFullModel {
                 sparse.forward(il, &attn_x, 1, cache, stream)?
             };
             streams = gpu.write_attn(il, &streams, &update, 1, stream)?;
+            nano_profile::span_end(stream);
             if timing && !overlap {
                 stream.sync()?;
                 let dt = attn_start.elapsed().as_secs_f64();
@@ -366,7 +387,9 @@ impl NanoFullModel {
                         .as_ref()
                         .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
                     let t0 = Instant::now();
+                    nano_profile::span_begin("read_ffn", stream);
                     let ffn_x = gpu.read_ffn(il, &streams, 1, false, stream)?;
+                    nano_profile::span_end(stream);
                     if overlap {
                         moe.overlap_attention_end(stream)?;
                     }
@@ -407,16 +430,24 @@ impl NanoFullModel {
                         timings.add_moe(moe_timings);
                     }
                     let t0 = Instant::now();
+                    nano_profile::span_begin("write_ffn", stream);
                     streams = gpu.write_ffn(il, &streams, &ffn_update, 1, stream)?;
+                    nano_profile::span_end(stream);
                     if timing && !overlap {
                         stream.sync()?;
                         timings.experts_s += t0.elapsed().as_secs_f64();
                     }
                 } else {
                     let t0 = Instant::now();
+                    nano_profile::span_begin("read_ffn", stream);
                     let ffn_x = gpu.read_ffn(il, &streams, 1, false, stream)?;
+                    nano_profile::span_end(stream);
+                    nano_profile::span_begin("dense_ffn", stream);
                     let ffn_update = gpu.dense_ffn(il, &ffn_x, 1, true, stream)?;
+                    nano_profile::span_end(stream);
+                    nano_profile::span_begin("write_ffn", stream);
                     streams = gpu.write_ffn(il, &streams, &ffn_update, 1, stream)?;
+                    nano_profile::span_end(stream);
                     if timing {
                         stream.sync()?;
                         timings.other_s += t0.elapsed().as_secs_f64();
@@ -430,14 +461,20 @@ impl NanoFullModel {
         let mut hidden = None;
         if want_next || want_logits || want_hidden {
             let t0 = Instant::now();
+            nano_profile::span_begin("head_norm", stream);
             let result_norm = gpu.read_head(&streams, 1, false, stream)?;
+            nano_profile::span_end(stream);
             if want_hidden {
                 hidden = Some(result_norm.to_vec(Some(stream))?);
             }
             if want_next || want_logits {
+                nano_profile::span_begin("head_logits", stream);
                 let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
                 if want_next {
                     gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
+                }
+                nano_profile::span_end(stream);
+                if want_next {
                     let ids = next_idx_dev.to_vec(Some(stream))?;
                     next_token = Some(ids[0] as u32);
                 }
@@ -482,6 +519,7 @@ impl NanoFullModel {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
         moe.end_token();
+        nano_profile::end_token(stream);
         Ok(FullStep {
             next_token,
             logits,
