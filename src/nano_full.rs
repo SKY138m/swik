@@ -208,7 +208,7 @@ impl NanoFullModel {
 
     /// Capture the per-layer MoE expert graphs on demand.  They are off by
     /// default because the unprofiled A/B on this PC was slightly slower than
-    /// direct launches; the results are recorded in the Task 17 README.
+    /// direct launches; the results are recorded in benchmarks/nano_cpu/README.md.
     pub fn enable_expert_graphs(&mut self, stream: &GpuStream) -> Result<(), String> {
         let NanoFullModel { moe, gpu, .. } = self;
         moe.init_expert_graphs(gpu, stream)

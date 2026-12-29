@@ -446,11 +446,11 @@ pub struct NanoMoeModel {
     /// needed for the router result itself.
     router_stream: GpuStream,
     router_start_event: GpuEvent,
-    /// Task 17 diagnostic: replace post-router misses with resident experts.
+    /// Diagnostic: replace post-router misses with resident experts.
     force_resident: bool,
     /// Number of selected slots replaced by the force-resident diagnostic.
     force_resident_misses: u64,
-    /// Task 17 per-layer expert-compute HIP graphs.  `None` until
+    /// Per-layer expert-compute HIP graphs.  `None` until
     /// [`Self::init_expert_graphs`] is called, or for a layer that is not MoE.
     expert_graphs: Vec<Option<ExpertGraph>>,
     /// Host buffer for CPU expert down outputs.  It is reused but must stay

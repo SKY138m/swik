@@ -1,5 +1,3 @@
-This is the development branch. For the stable version, use main.
-
 <h1 align="center">swik</h1>
 
 <h3 align="center">A 30B model on one Radeon. Fast.</h3>

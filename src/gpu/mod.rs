@@ -3211,7 +3211,7 @@ pub fn nano_moe_router_f32(
     )
 }
 
-/// Split router for Task 17: multi-block gate matvec plus deterministic top-k.
+/// Split router: multi-block gate matvec plus deterministic top-k.
 /// `logits` and `probs` are persistent scratch buffers of at least `n_expert`
 /// values.  The output is bitwise identical to [`nano_moe_router_f32`].
 #[allow(clippy::too_many_arguments)]

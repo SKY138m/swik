@@ -421,7 +421,7 @@ __global__ void __launch_bounds__(256) nano_moe_quantize_q8k_kernel(
     }
 }
 
-// Task 17 routed fusion: relu-square then Q8_K quantization in one launch.
+// Routed fusion: relu-square then Q8_K quantization in one launch.
 // One 256-thread block owns one 256-element Q8_K block.  The absolute-max
 // reduction breaks ties by lower index, matching the serial scan's choice of
 // the first maximum-abs element, so the Q8_K bytes are bitwise identical to
@@ -771,7 +771,7 @@ __global__ void __launch_bounds__(512) nano_moe_router_kernel(
     }
 }
 
-// Task 17 split router: one thread per expert across many blocks.  Each
+// Split router: one thread per expert across many blocks.  Each
 // thread still accumulates j=0..n_embd-1 in the original __fadd_rn order,
 // so logits and probabilities are bitwise identical to the single-block
 // router.  The second launch performs the same deterministic top-k scan.

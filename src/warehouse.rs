@@ -1839,7 +1839,7 @@ impl ExpertWarehouse {
     }
 
     /// Replace every selected expert that is not currently in VRAM with a
-    /// distinct resident expert of the same layer.  This is the Task 17
+    /// distinct resident expert of the same layer.  This is the
     /// 100%-hit upper-bound diagnostic: it deliberately skips eviction, RAM
     /// reads, SSD reads and VRAM copies.  The returned count is the number of
     /// replaced slots.  Answers intentionally differ from the real run.
