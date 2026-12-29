@@ -73,7 +73,6 @@ pub struct NanoChatBackend {
     stream: GpuStream,
     prefill_chunk: usize,
     no_prefill_batch: bool,
-    cpu_experts: bool,
     mtp_width: usize,
     mtp_prefill: usize,
     mtp_suffix: bool,
@@ -160,7 +159,6 @@ impl NanoChatBackend {
             stream,
             prefill_chunk: cfg.prefill_chunk,
             no_prefill_batch: cfg.no_prefill_batch,
-            cpu_experts: cfg.cpu_experts,
             mtp_width: if cfg.mtp_model.is_some() {
                 cfg.mtp_draft
             } else {
@@ -201,6 +199,7 @@ impl ChatBackend for NanoChatBackend {
             });
         }
 
+        self.stream.sync()?;
         self.model.reset_state(&self.stream)?;
         if let Some(mtp) = self.model.mtp.as_mut() {
             mtp.reset_cache(&self.stream)?;
@@ -216,8 +215,10 @@ impl ChatBackend for NanoChatBackend {
         let mut first_token: Option<u32> = None;
         let mut last_hidden: Option<Vec<f32>> = None;
         let mut prompt_hidden_rows: Vec<f32> = Vec::new();
-        let batch_prompt =
-            req.prompt_tokens.len() > 100 && !self.cpu_experts && !self.no_prefill_batch;
+        // Batched prompt chunks use the GPU-only grouped MoE path and bypass
+        // the overlap ring safely even when `--cpu-experts` is enabled for
+        // decode, keeping multi-thousand-token agent prompts fast.
+        let batch_prompt = req.prompt_tokens.len() > 100 && !self.no_prefill_batch;
 
         if batch_prompt {
             let n_chunks = req.prompt_tokens.len().div_ceil(self.prefill_chunk);
