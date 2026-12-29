@@ -3239,9 +3239,7 @@ impl ExpertWarehouse {
         let vram_protected: HashSet<usize> = selected
             .iter()
             .enumerate()
-            .filter(|(choice, idx)| {
-                (gpu_mask >> choice) & 1u64 != 0 && self.states[**idx].vram_slot.is_some()
-            })
+            .filter(|(choice, _)| (gpu_mask >> choice) & 1u64 != 0)
             .map(|(_, idx)| *idx)
             .collect();
         let stream_ref = stream;
