@@ -1580,3 +1580,150 @@ last-32-token window was much worse.
 | First token and second-token pause at 1K and 32K, before and after | **Met:** 1K 15.083 -> 7.818 s first token and 0.616 -> 0.078 s second gap; 32K 41.042 -> 36.661 s first token and 0.852 -> 0.214 s second gap (after is median of three). |
 | 256 tokens after 32K: hit rate and tok/s | **Met as a measurement, with a tradeoff:** 50.84% -> 50.76% answer-window VRAM hit and 14.68 -> 11.86 decode tok/s at 1,000 slots; the 1K hit went 90.25% -> 88.64% and 31.59 -> 26.38 tok/s.  All four values are medians of three runs.  Answers were identical, but the post-prompt total rose from 22.6 to 28.8 s median at 32K and from 15.4 to 15.6 s at 1K.  The simulator comparison is in the table above. |
 | Answers stay the same | **Met on the checked prompts:** 1K and 32K 256-token runs matched all token IDs and generated text before and after, and the `--n-gen 2` runs also matched; the 305-token Korean `ko-06` and 345-token English `en-05` prompts matched the before binary token for token. |
+
+## Learning PCIe share per missed-expert count
+
+### Result
+
+An experimental `--pcie-miss` mode was added to the CPU/GPU expert overlap
+path.  It learns one of four PCIe shares (0, 1/3, 2/3 and all) for each
+number of missed experts instead of adapting one global share.  It was not
+made the default.  The ordinary `--cpu-experts` path still uses the single
+adaptive share.
+
+The experiment made the 76-token `code-01` replay 5.95% faster at 3,000 slots
+and 4.41% faster at 5,000 slots, but it did not meet the answer requirement.
+At 3,000 slots the old and new logits disagree at argmax position 47, and the
+256-token Korean `ko-06` answer changes (the old answer says `... 상징적인
+음식이다`, the new one says `... 상징이다`).  The current engine already has
+this share-dependent difference with fixed shares: fixed 0% and fixed 100%
+also produce different logits at 3,000 slots, and small differences at 5,000
+slots.  Repeating the same fixed share gives byte-identical logits, so this is
+not run-to-run nondeterminism; it is a share-dependent numerical difference
+whose exact source was not isolated.  Because answers must stay the same, the
+per-miss mode is opt-in and experimental and the default is unchanged.
+
+The gain is also about what the fixed 0% share already gives.  At 3,000 slots
+the new mode's median replay time was 2.452 s against 2.434 s for fixed 0%,
+and at 5,000 slots it was 1.654 s against 1.665 s.  The old adaptive method
+settled at 100% PCIe and was slower.  With another program using half the CPU,
+both modes were forced to the all-PCIe override and the difference disappeared.
+
+### Tok/s
+
+All replay measurements used the 76-token `code-01` token list, `--warmup`,
+`--cpu-experts --cpu-threads 11 --cpu-kernel avx2 --ram-experts-gib 16`, no
+`--timing`, and the same model.  Old is the default adaptive controller; new
+is `--pcie-miss`.  The seconds are the binary's measured replay time (model
+load and warm-up are outside it); values are medians of three runs, with the
+range in parentheses.
+
+| Case | Old adaptive | New per-miss | Change |
+| --- | ---: | ---: | ---: |
+| 3,000 slots | 29.25 tok/s (2.598 s, 2.596-2.615) | 31.00 tok/s (2.452 s, 2.451-2.523) | +5.95% |
+| 5,000 slots | 44.01 tok/s (1.727 s, 1.726-1.744) | 45.95 tok/s (1.654 s, 1.652-1.661) | +4.41% |
+| 5,000 slots, half CPU busy | 42.79 tok/s (1.776 s, 1.764-1.786) | 42.72 tok/s (1.779 s, 1.765-1.784) | -0.17% |
+
+The half-CPU case kept 12 of the machine's 24 logical CPUs busy (CPU 0-11,
+the same CPUs used by the 11-worker pool).  Every run reported CPU contention
+and used the all-PCIe override.  Fixed-share baselines, measured once each:
+
+| Slots | Fixed 0% | Fixed 100% | New per-miss | Old adaptive |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 31.22 tok/s (2.434 s) | 29.42 tok/s (2.583 s) | 31.00 tok/s (2.452 s) | 29.25 tok/s (2.598 s) |
+| 5,000 | 45.65 tok/s (1.665 s) | 44.06 tok/s (1.725 s) | 45.95 tok/s (1.654 s) | 44.01 tok/s (1.727 s) |
+
+### Learned share table
+
+One 3,000-slot run is shown.  Times are the mean milliseconds between two
+successive existing router-wait meeting points; `n` is the number of timed
+samples for that candidate.  Misses 9 and 10 did not reach four samples per
+candidate, so their chosen 33.3% is only the initial value, not a learned
+choice.  There were also 512 layer occurrences with zero misses; they have no
+share decision and are not in the table.
+
+| Missed | Layers | Chosen | Chosen mean | 0% mean (n) | 33% mean (n) | 67% mean (n) | 100% mean (n) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 460 | 100.0% | 0.749 ms | 1.364 ms (8) | 1.421 ms (6) | 1.205 ms (9) | 0.749 ms (425) |
+| 2 | 345 | 100.0% | 1.031 ms | 1.644 ms (7) | 1.419 ms (7) | 1.362 ms (8) | 1.031 ms (308) |
+| 3 | 243 | 100.0% | 1.287 ms | 1.562 ms (6) | 1.745 ms (6) | 1.426 ms (13) | 1.287 ms (203) |
+| 4 | 187 | 100.0% | 1.522 ms | 1.750 ms (6) | 1.744 ms (5) | 1.508 ms (6) | 1.522 ms (163) |
+| 5 | 135 | 33.3% | 1.612 ms | 1.745 ms (5) | 1.612 ms (110) | 1.663 ms (6) | 1.736 ms (5) |
+| 6 | 102 | 33.3% | 1.602 ms | 1.610 ms (5) | 1.602 ms (36) | 1.607 ms (53) | 2.009 ms (5) |
+| 7 | 85 | 0.0% | 1.667 ms | 1.667 ms (66) | 1.749 ms (4) | 1.862 ms (5) | 1.997 ms (5) |
+| 8 | 45 | 0.0% | 1.724 ms | 1.724 ms (20) | 1.722 ms (13) | 1.725 ms (5) | 2.335 ms (4) |
+| 9 | 12 | 33.3% (initial) | 1.707 ms | 1.452 ms (3) | 1.707 ms (3) | 1.865 ms (3) | 2.341 ms (3) |
+| 10 | 2 | 33.3% (initial) | 1.756 ms | 1.742 ms (1) | 1.756 ms (1) | - | - |
+
+The table is representative, not stable.  The three 3,000-slot runs ended at
+layer-weighted chosen shares of 81.6%, 87.9% and 94.8%.  Non-chosen candidates
+receive only the initial screening and occasional exploration samples (4-13
+in the table), while the chosen candidate receives hundreds, so the 3% switch
+can react to early noise.
+
+### How the experiment works
+
+- `src/nano/expert/pcie.rs`: `PcieShareController::new_per_miss` keeps one
+  bucket per missed-expert count.  Each bucket tries the four candidates
+  interleaved for four samples each, then keeps the current choice and tries
+  one other candidate every 32 eligible bucket layers.  A sample is clamped
+  to 0.5x-2x of the candidate's running mean before the mean is updated.  The
+  chosen candidate changes only when another candidate's mean is below 0.97
+  of the current mean and every candidate has at least four samples.
+- `src/nano_moe.rs`: after the existing router-wait meeting point, the host
+  closes the previous layer's timing window with `Instant::now()` and starts
+  a new one.  There is no new stream synchronization or GPU event.  The last
+  layer of each token is dropped so the next token's selection and request
+  wait are not counted.  Contended, frozen-placement and post-contention
+  recovery layers are excluded from the samples.  The old CPU-late feedback
+  is disabled in this mode.
+- `src/bin/nano_run.rs`: `--pcie-miss` selects the mode and prints the
+  `[pcie-miss]` rows.  It cannot be combined with `--pcie-share`.  The
+  experimental mode is not the default because it can change greedy answers
+  on the current expert paths.
+
+### Answers
+
+- 3,000-slot 76-token logits: old adaptive versus new per-miss has one
+  argmax mismatch at position 47; max absolute difference 2.43 and mean
+  absolute difference 0.051.
+- 3,000-slot `ko-06`, 256 tokens: old `... 상징적인 음식이다`; new `...
+  상징이다` (the first differing token is at position 19).
+- 5,000-slot `ko-06`, 256 tokens: old says `... 반찬을 넘어 한국의
+  식문화와 공동체 생활을 보여주는 상징이다`; new says `... 반찬이 아니라
+  한국의 식문화와 공동체 생활을 보여주는 상징이다`.
+- Fixed 0% versus fixed 100% at 3,000 slots: max absolute logit difference
+  2.75 and one argmax mismatch (position 47).  At 5,000 slots the maximum is
+  0.276 with no argmax mismatch over the 76 replay positions.
+- Two 5,000-slot fixed-0% runs produced byte-identical logits (same SHA-256).
+  `nano_moe_check all` passes the Q8_K quantizer check and the 408,576-output
+  expert bitwise check; the router-weight comparison still has the known GPU
+  `expf` difference.
+
+### Limits
+
+- The timing window runs from one router wait to the next, so it includes the
+  next layer's shortcut and router work.  The absolute means are therefore not
+  pure layer times, and part of a candidate's difference can come from the
+  following layer rather than from the PCIe split.
+- The first sample of a candidate becomes its initial running mean without
+  clamping.  An outlier on that sample biases the mean that later 0.5x-2x
+  clamping measures against.
+- Only running means and sample counts are stored; per-candidate standard
+  deviations were not recorded.  The three-run spread of the final weighted
+  share is the available indication of stability.
+- The share-dependent answer difference was not isolated to an arithmetic
+  stage.  A same-share rerun is deterministic and the isolated quantizer and
+  expert checks pass, so it is not treated as a race, but the CPU expert
+  computation, quantization path and accumulation order were not separated.
+  The per-miss mode must not be enabled for production until that parity is
+  understood.
+
+### Checks
+
+- `cargo test --release`: **121 passed, 0 failed, 2 ignored**.
+- `cargo test --release --no-default-features --lib`: **84 passed**.
+- `cargo build --release --bins`: succeeds.
+- The full suite includes 21 PCIe controller tests, 5 of them for the
+  per-missed-count screening, 3% switch, outlier clamp, exploration and
+  contention exclusion rules.

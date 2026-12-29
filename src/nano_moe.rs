@@ -34,7 +34,7 @@ use crate::nano::config::NanoConfig;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::expert::copy::{build_unpacked_down, unpacked_down_bytes};
 use crate::nano::expert::overlap::{OtherCpuLoad, OverlapRing};
-use crate::nano::expert::pcie::PcieShareController;
+use crate::nano::expert::pcie::{PcieMissRow, PcieShareController};
 use crate::nano::expert::pool::{ExpertPool, WorkItem};
 use crate::nano::expert::{expert_forward, CpuKernel};
 use crate::nano::quant;
@@ -234,6 +234,13 @@ struct CpuWait {
     handle: JoinHandle<()>,
 }
 
+struct PciePending {
+    started: Instant,
+    missed: usize,
+    candidate: usize,
+    eligible: bool,
+}
+
 struct OverlapRuntime {
     ring: OverlapRing,
     pcie: PcieShareController,
@@ -251,6 +258,12 @@ struct OverlapRuntime {
     /// Cumulative signed CPU-late count.  One move is made per four net late
     /// layers; isolated one-layer noise cannot flip the share immediately.
     late_score: f64,
+    /// Previous layer's per-miss timing window, closed at the next router
+    /// wait.  The last layer of a token is dropped at the next token start so
+    /// token selection and request waits are never included.
+    pcie_pending: Option<PciePending>,
+    /// Router-wait meeting point that starts the current layer's host timing.
+    pcie_window_start: Option<Instant>,
     /// After a contention window ends, hold the pre-contention base share for
     /// 64 layers before resuming normal adaptation.
     recovery_layers_remaining: u64,
@@ -1243,6 +1256,7 @@ impl NanoMoeModel {
         threads: usize,
         pcie_share_pct: u32,
         pcie_fixed: bool,
+        pcie_per_miss: bool,
     ) -> Result<(), String> {
         if !kernel.available() {
             return Err(format!(
@@ -1266,7 +1280,11 @@ impl NanoMoeModel {
         });
         self.overlap = Some(OverlapRuntime {
             ring,
-            pcie: PcieShareController::new(pcie_share_pct, pcie_fixed),
+            pcie: if pcie_per_miss && !pcie_fixed {
+                PcieShareController::new_per_miss(pcie_share_pct, used)
+            } else {
+                PcieShareController::new(pcie_share_pct, pcie_fixed)
+            },
             cpu_load: OtherCpuLoad::new(),
             copy_stream,
             copy_event,
@@ -1279,6 +1297,8 @@ impl NanoMoeModel {
             cpu_started: None,
             next_sequence: 0,
             late_score: 0.0,
+            pcie_pending: None,
+            pcie_window_start: None,
             recovery_layers_remaining: 0,
             wait_timeout: Duration::from_secs(30),
             max_spins: 200_000_000,
@@ -1467,6 +1487,21 @@ impl NanoMoeModel {
             .map(|rt| (rt.pcie.share_pct(), rt.pcie.is_fixed(), rt.pcie.stats()))
     }
 
+    /// Whether the overlap controller is learning a share per missed count.
+    pub fn overlap_pcie_is_per_miss(&self) -> bool {
+        self.overlap
+            .as_ref()
+            .is_some_and(|rt| rt.pcie.is_per_miss())
+    }
+
+    /// Learned per-missed-count share table, if that mode is active.
+    pub fn overlap_pcie_miss_rows(&self) -> Vec<PcieMissRow> {
+        self.overlap
+            .as_ref()
+            .map(|rt| rt.pcie.miss_rows())
+            .unwrap_or_default()
+    }
+
     /// Start collecting the overlap timeline for one token.  With
     /// `timing = false` only the single controller-feedback event per layer
     /// is recorded; the detailed event pairs are skipped.
@@ -1476,6 +1511,8 @@ impl NanoMoeModel {
             rt.timing_layers.clear();
             rt.pending_events = None;
             rt.pending_router = None;
+            rt.pcie_pending = None;
+            rt.pcie_window_start = None;
         }
     }
 
@@ -1608,6 +1645,19 @@ impl NanoMoeModel {
             .as_mut()
             .ok_or("overlap runtime is not configured")?;
         rt.ring.wait_router(slot, sequence, rt.wait_timeout)?;
+        if rt.pcie.is_per_miss() {
+            let now = Instant::now();
+            if let Some(pending) = rt.pcie_pending.take()
+                && pending.eligible
+            {
+                rt.pcie.observe_time(
+                    pending.missed,
+                    pending.candidate,
+                    now.duration_since(pending.started).as_secs_f64(),
+                );
+            }
+            rt.pcie_window_start = Some(now);
+        }
         let (ids, probs, latent) = rt.ring.router_data(slot, used, d);
         for &id in &ids {
             if id as usize >= n_expert {
@@ -1683,6 +1733,8 @@ impl NanoMoeModel {
             out.contended_layers += u64::from(ev.contended);
         }
         rt.pending_events = None;
+        rt.pcie_pending = None;
+        rt.pcie_window_start = None;
         Ok(out)
     }
 
@@ -1799,6 +1851,18 @@ impl NanoMoeModel {
             rt.pcie.choose(miss_count)
         };
         let was_probe = rt.pcie.last_was_probe();
+        if rt.pcie.is_per_miss() {
+            let started = rt.pcie_window_start.take().unwrap_or_else(Instant::now);
+            let eligible = !warehouse.config().freeze_placement
+                && !contended_now
+                && feedback_allowed;
+            rt.pcie_pending = Some(PciePending {
+                started,
+                missed: miss_count,
+                candidate: rt.pcie.last_candidate(),
+                eligible,
+            });
+        }
         let mut gpu_mask = 0u64;
         let mut misses_seen = 0usize;
         for (choice, &hit) in is_hit.iter().enumerate() {
@@ -2050,7 +2114,7 @@ impl NanoMoeModel {
         // No CPU work means the CPU "finished" only because it was idle; do
         // not move work back to an idle CPU just from that observation.  When
         // CPU choices exist, the side that finished late determines the move.
-        if cpu_count > 0 && feedback_allowed {
+        if cpu_count > 0 && feedback_allowed && !rt.pcie.is_per_miss() {
             rt.late_score += if cpu_late { 1.0 } else { -1.0 };
             rt.late_score = rt.late_score.clamp(-8.0, 8.0);
             if rt.late_score >= 4.0 {

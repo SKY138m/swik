@@ -9,12 +9,106 @@
 //! that forces one expert to the opposite side so both placements keep
 //! being observed; probe feedback is not used for control.
 //!
+//! An optional per-missed-count mode keeps the four candidate shares (0,
+//! 1/3, 2/3 and all) separately for each number of missed experts.  It
+//! learns the layer time observed for each candidate, clamps scheduling
+//! spikes to 0.5x..2x of the running mean, and switches only when another
+//! candidate is more than 3% faster.  It also explores another candidate
+//! periodically so a change in CPU load is eventually noticed.
+//!
+//! That mode is experimental.  Changing the CPU/GPU split can change greedy
+//! answers because the current CPU and GPU expert paths are not bitwise
+//! identical on every input, so the default stays the single adaptive share.
+//!
 //! The module is pure Rust with no external dependencies.
 
 /// Number of layers with at least one miss between probe layers.
 const PROBE_EVERY: u64 = 64;
 /// Tolerance used when flooring the fractional accumulator.
 const CREDIT_EPSILON: f64 = 1e-9;
+/// Candidate PCIe shares tried for each missed-expert count.
+pub const PCIE_MISS_SHARE_PCT: [f64; 4] = [0.0, 100.0 / 3.0, 200.0 / 3.0, 100.0];
+/// Samples required before a missed-count bucket switches its candidate.
+const MISS_MIN_SAMPLES: u64 = 4;
+/// A candidate must be more than 3% faster than the current one to win.
+const MISS_SWITCH_FACTOR: f64 = 0.97;
+/// One non-current candidate is explored every this many bucket layers.
+const MISS_EXPLORE_EVERY: u64 = 32;
+
+/// One candidate's observations for a missed-expert count.
+#[derive(Clone, Copy, Debug, Default)]
+struct MissCandidate {
+    samples: u64,
+    mean_s: f64,
+}
+
+/// Per-missed-count choice state.
+#[derive(Clone, Debug)]
+struct MissBucket {
+    chosen: usize,
+    layers: u64,
+    explore_cursor: usize,
+    candidates: [MissCandidate; PCIE_MISS_SHARE_PCT.len()],
+    credit: [f64; PCIE_MISS_SHARE_PCT.len()],
+}
+
+impl MissBucket {
+    fn new(initial_pct: f64) -> Self {
+        let chosen = PCIE_MISS_SHARE_PCT
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (initial_pct - **a)
+                    .abs()
+                    .partial_cmp(&(initial_pct - **b).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        Self {
+            chosen,
+            layers: 0,
+            explore_cursor: (chosen + 1) % PCIE_MISS_SHARE_PCT.len(),
+            candidates: [MissCandidate::default(); PCIE_MISS_SHARE_PCT.len()],
+            credit: [0.0; PCIE_MISS_SHARE_PCT.len()],
+        }
+    }
+
+    fn under_sampled(&self) -> Option<usize> {
+        let minimum = self.candidates.iter().map(|candidate| candidate.samples).min()?;
+        if minimum >= MISS_MIN_SAMPLES {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .position(|candidate| candidate.samples == minimum)
+    }
+
+    /// Fastest candidate once every candidate has enough samples.
+    fn best_candidate(&self) -> Option<usize> {
+        if self.under_sampled().is_some() {
+            return None;
+        }
+        let mut best = 0usize;
+        for index in 1..self.candidates.len() {
+            if self.candidates[index].mean_s < self.candidates[best].mean_s {
+                best = index;
+            }
+        }
+        Some(best)
+    }
+}
+
+/// One missed-expert-count row of the learned share table.
+#[derive(Clone, Debug)]
+pub struct PcieMissRow {
+    pub missed: usize,
+    pub layers: u64,
+    pub chosen: usize,
+    /// `(samples, mean milliseconds)` for each candidate in
+    /// [`PCIE_MISS_SHARE_PCT`] order.
+    pub candidates: [(u64, Option<f64>); PCIE_MISS_SHARE_PCT.len()],
+}
 
 /// Counters describing a controller's decisions and feedback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +142,14 @@ pub struct PcieShareController {
     eligible_layers: u64,
     /// Whether the most recent `choose` call was a probe layer.
     last_was_probe: bool,
+    /// Whether the optional per-missed-count mode is active.
+    per_miss: bool,
+    /// Per-missed-count buckets, indexed by the number of missed experts.
+    buckets: Vec<MissBucket>,
+    /// Candidate index selected by the most recent per-miss `choose`.
+    last_candidate: usize,
+    /// Missed count of the most recent per-miss `choose`.
+    last_missed: usize,
     /// Temporary override while another process is using much of the CPU.
     /// The base adaptive share is frozen in this state.
     contended: bool,
@@ -66,13 +168,58 @@ impl PcieShareController {
             credit: 0.0,
             eligible_layers: 0,
             last_was_probe: false,
+            per_miss: false,
+            buckets: Vec::new(),
+            last_candidate: 0,
+            last_missed: 0,
             contended: false,
             stats: PcieShareStats::default(),
         }
     }
 
-    /// Current PCIe share in percent.
+    /// Create a controller that learns one of the four candidate shares for
+    /// every missed-expert count up to `max_missed`.
+    pub fn new_per_miss(initial_pct: u32, max_missed: usize) -> Self {
+        let initial = initial_pct.min(100) as f64;
+        let mut controller = Self::new(initial_pct, false);
+        controller.per_miss = true;
+        controller.buckets = (0..=max_missed)
+            .map(|_| MissBucket::new(initial))
+            .collect();
+        controller
+    }
+
+    /// Whether the per-missed-count mode is active.
+    pub fn is_per_miss(&self) -> bool {
+        self.per_miss
+    }
+
+    /// Candidate index chosen by the most recent per-miss `choose` call.
+    pub fn last_candidate(&self) -> usize {
+        self.last_candidate
+    }
+
+    /// Missed count passed to the most recent per-miss `choose` call.
+    pub fn last_missed(&self) -> usize {
+        self.last_missed
+    }
+
+    /// Current PCIe share in percent.  In per-missed-count mode this is the
+    /// layer-weighted share of the chosen candidates.
     pub fn share_pct(&self) -> f64 {
+        if self.per_miss {
+            let total: u64 = self.buckets.iter().map(|bucket| bucket.layers).sum();
+            if total > 0 {
+                let weighted: f64 = self
+                    .buckets
+                    .iter()
+                    .map(|bucket| {
+                        bucket.layers as f64 * PCIE_MISS_SHARE_PCT[bucket.chosen]
+                    })
+                    .sum();
+                return weighted / total as f64;
+            }
+        }
         self.share_pct
     }
 
@@ -117,6 +264,9 @@ impl PcieShareController {
     /// `probes` counters. The probe flag for the matching [`Self::observe`]
     /// call is returned by [`Self::last_was_probe`].
     pub fn choose(&mut self, missed: usize) -> usize {
+        if self.per_miss {
+            return self.choose_per_miss(missed);
+        }
         self.stats.layers += 1;
         self.stats.misses += missed as u64;
         if missed == 0 {
@@ -162,7 +312,7 @@ impl PcieShareController {
     /// unchanged. Only an actual share move counts as an increase or
     /// decrease.
     pub fn observe(&mut self, missed: usize, pcie: usize, cpu_late: bool, was_probe: bool) {
-        if self.fixed || self.contended || was_probe || missed == 0 {
+        if self.fixed || self.contended || was_probe || missed == 0 || self.per_miss {
             return;
         }
         let step = 100.0 / missed as f64;
@@ -183,6 +333,167 @@ impl PcieShareController {
                 self.reset_credit_at_boundary();
             }
         }
+    }
+
+    /// Per-missed-count selection.  Each bucket tries every candidate for
+    /// `MISS_MIN_SAMPLES` layers, then uses the current winner and explores
+    /// one other candidate every `MISS_EXPLORE_EVERY` layers.
+    fn choose_per_miss(&mut self, missed: usize) -> usize {
+        self.stats.layers += 1;
+        self.stats.misses += missed as u64;
+        self.last_missed = missed;
+        if missed == 0 {
+            self.last_candidate = 0;
+            self.last_was_probe = false;
+            return 0;
+        }
+        if self.buckets.len() <= missed {
+            let initial = self.share_pct;
+            while self.buckets.len() <= missed {
+                self.buckets.push(MissBucket::new(initial));
+            }
+        }
+        if self.contended {
+            // The temporary all-PCIe override is not a learned candidate.
+            self.last_candidate = PCIE_MISS_SHARE_PCT.len() - 1;
+            self.last_was_probe = false;
+            self.stats.pcie_experts += missed as u64;
+            return missed;
+        }
+        let bucket = &mut self.buckets[missed];
+        let next_layer = bucket.layers + 1;
+        let (candidate, explore) = if let Some(index) = bucket.under_sampled() {
+            (index, index != bucket.chosen)
+        } else if next_layer % MISS_EXPLORE_EVERY == 0 {
+            let mut index = bucket.explore_cursor;
+            if index == bucket.chosen {
+                index = (index + 1) % PCIE_MISS_SHARE_PCT.len();
+            }
+            bucket.explore_cursor = (index + 1) % PCIE_MISS_SHARE_PCT.len();
+            (index, true)
+        } else {
+            (bucket.chosen, false)
+        };
+        bucket.layers = next_layer;
+        let pcie = Self::take_candidate_share(
+            PCIE_MISS_SHARE_PCT[candidate],
+            missed,
+            &mut bucket.credit[candidate],
+        );
+        self.last_candidate = candidate;
+        self.last_was_probe = explore;
+        if explore {
+            self.stats.probes += 1;
+        }
+        self.stats.pcie_experts += pcie as u64;
+        self.stats.cpu_experts += (missed - pcie) as u64;
+        pcie
+    }
+
+    /// Record the layer time observed for one per-miss candidate.  The
+    /// caller excludes layers whose interval includes token selection or a
+    /// request wait.  Outliers are clamped to half or twice the candidate's
+    /// running mean before the mean is updated.
+    pub fn observe_time(&mut self, missed: usize, candidate: usize, time_s: f64) {
+        if !self.per_miss
+            || self.fixed
+            || self.contended
+            || missed == 0
+            || candidate >= PCIE_MISS_SHARE_PCT.len()
+            || !time_s.is_finite()
+            || time_s <= 0.0
+        {
+            return;
+        }
+        if self.buckets.len() <= missed {
+            let initial = self.share_pct;
+            while self.buckets.len() <= missed {
+                self.buckets.push(MissBucket::new(initial));
+            }
+        }
+        let bucket = &mut self.buckets[missed];
+        let entry = &mut bucket.candidates[candidate];
+        if entry.samples == 0 {
+            entry.mean_s = time_s;
+        } else {
+            let mean = entry.mean_s;
+            let clamped = time_s.clamp(0.5 * mean, 2.0 * mean);
+            entry.mean_s += (clamped - mean) / (entry.samples + 1) as f64;
+        }
+        entry.samples += 1;
+        if let Some(best) = bucket.best_candidate() {
+            let chosen = bucket.chosen;
+            if best != chosen {
+                let current = bucket.candidates[chosen];
+                let best_mean = bucket.candidates[best].mean_s;
+                if current.samples >= MISS_MIN_SAMPLES
+                    && best_mean < current.mean_s * MISS_SWITCH_FACTOR
+                {
+                    let old_share = PCIE_MISS_SHARE_PCT[chosen];
+                    bucket.chosen = best;
+                    if PCIE_MISS_SHARE_PCT[best] > old_share {
+                        self.stats.increases += 1;
+                    } else {
+                        self.stats.decreases += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot of the learned per-miss share table for diagnostics.
+    pub fn miss_rows(&self) -> Vec<PcieMissRow> {
+        self.buckets
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, bucket)| {
+                bucket.layers > 0
+                    || bucket
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.samples > 0)
+            })
+            .map(|(missed, bucket)| {
+                let mut candidates = [(0u64, None); PCIE_MISS_SHARE_PCT.len()];
+                for (index, candidate) in bucket.candidates.iter().enumerate() {
+                    candidates[index] = (
+                        candidate.samples,
+                        (candidate.samples > 0).then_some(candidate.mean_s * 1e3),
+                    );
+                }
+                PcieMissRow {
+                    missed,
+                    layers: bucket.layers,
+                    chosen: bucket.chosen,
+                    candidates,
+                }
+            })
+            .collect()
+    }
+
+    fn take_candidate_share(share_pct: f64, missed: usize, credit: &mut f64) -> usize {
+        if share_pct <= 0.0 {
+            *credit = 0.0;
+            return 0;
+        }
+        if share_pct >= 100.0 {
+            *credit = 0.0;
+            return missed;
+        }
+        *credit += share_pct / 100.0 * missed as f64;
+        let mut take = (*credit + CREDIT_EPSILON).floor();
+        if take < 0.0 {
+            take = 0.0;
+        }
+        if take > missed as f64 {
+            take = missed as f64;
+        }
+        *credit -= take;
+        if credit.abs() < CREDIT_EPSILON {
+            *credit = 0.0;
+        }
+        take as usize
     }
 
     /// Snapshot of the decision and feedback counters.
@@ -590,5 +901,105 @@ mod tests {
         fixed.set_contended(true);
         assert!(!fixed.is_contended());
         assert_eq!(fixed.choose(2), 1);
+    }
+
+    #[test]
+    fn per_miss_screening_then_switches_to_a_three_percent_faster_share() {
+        let mut c = PcieShareController::new_per_miss(0, 5);
+        let means = [1.0, 0.9, 0.8, 0.7];
+        for step in 0..(MISS_MIN_SAMPLES as usize * PCIE_MISS_SHARE_PCT.len()) {
+            c.choose(5);
+            let candidate = c.last_candidate();
+            assert_eq!(candidate, step % PCIE_MISS_SHARE_PCT.len());
+            c.observe_time(5, candidate, means[candidate]);
+        }
+        let rows = c.miss_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.missed, 5);
+        assert_eq!(row.layers, 16);
+        assert_eq!(row.chosen, 3);
+        for candidate in 0..PCIE_MISS_SHARE_PCT.len() {
+            assert_eq!(row.candidates[candidate].0, MISS_MIN_SAMPLES);
+            let mean_ms = row.candidates[candidate].1.unwrap();
+            assert!((mean_ms - means[candidate] * 1e3).abs() < 1e-9);
+        }
+        // The winner is 30% faster than the initial 0% choice.
+        assert_eq!(c.choose(5), 5);
+        assert_eq!(c.last_candidate(), 3);
+        assert!(!c.last_was_probe());
+        assert_eq!(c.stats().increases, 1);
+    }
+
+    #[test]
+    fn per_miss_keeps_the_current_share_within_three_percent() {
+        let mut c = PcieShareController::new_per_miss(0, 2);
+        let means = [1.0, 0.975, 1.2, 1.1];
+        for _ in 0..(MISS_MIN_SAMPLES as usize * PCIE_MISS_SHARE_PCT.len()) {
+            c.choose(2);
+            let candidate = c.last_candidate();
+            c.observe_time(2, candidate, means[candidate]);
+        }
+        let row = &c.miss_rows()[0];
+        assert_eq!(row.chosen, 0);
+        assert_eq!(c.choose(2), 0);
+        assert_eq!(c.last_candidate(), 0);
+        assert_eq!(c.stats().increases, 0);
+        assert_eq!(c.stats().decreases, 0);
+    }
+
+    #[test]
+    fn per_miss_clamps_spikes_to_half_and_twice_the_running_mean() {
+        let mut c = PcieShareController::new_per_miss(0, 1);
+        c.observe_time(1, 0, 1.0);
+        c.observe_time(1, 0, 10.0);
+        // 10 s is clamped to 2 s: mean = (1 + 2) / 2 = 1.5 s.
+        let mean_ms = c.miss_rows()[0].candidates[0].1.unwrap();
+        assert!((mean_ms - 1_500.0).abs() < 1e-9);
+        c.observe_time(1, 0, 0.001);
+        // 0.001 s is clamped to 0.75 s: mean = 1.5 + (0.75 - 1.5) / 3.
+        let mean_ms = c.miss_rows()[0].candidates[0].1.unwrap();
+        assert!((mean_ms - 1_250.0).abs() < 1e-9);
+        assert_eq!(c.miss_rows()[0].candidates[0].0, 3);
+    }
+
+    #[test]
+    fn per_miss_explores_another_candidate_after_screening() {
+        let mut c = PcieShareController::new_per_miss(0, 1);
+        let means = [0.5, 1.0, 1.2, 1.3];
+        for _ in 0..(MISS_MIN_SAMPLES as usize * PCIE_MISS_SHARE_PCT.len()) {
+            c.choose(1);
+            let candidate = c.last_candidate();
+            c.observe_time(1, candidate, means[candidate]);
+        }
+        assert_eq!(c.miss_rows()[0].chosen, 0);
+        for _ in 0..15 {
+            assert_eq!(c.choose(1), 0);
+            assert!(!c.last_was_probe());
+        }
+        assert_eq!(c.choose(1), 0);
+        assert_eq!(c.last_candidate(), 1);
+        assert!(c.last_was_probe());
+    }
+
+    #[test]
+    fn per_miss_contention_does_not_count_or_train_a_candidate() {
+        let mut c = PcieShareController::new_per_miss(0, 5);
+        assert_eq!(c.choose(5), 0);
+        c.observe_time(5, 0, 1.0);
+        c.set_contended(true);
+        assert_eq!(c.choose(5), 5);
+        assert_eq!(c.last_candidate(), 3);
+        assert_eq!(c.stats().probes, 0);
+        c.observe_time(5, 3, 0.1);
+        let row = &c.miss_rows()[0];
+        assert_eq!(row.layers, 1);
+        assert_eq!(row.candidates[0].0, 1);
+        assert_eq!(row.candidates[3].0, 0);
+        c.set_contended(false);
+        // Candidate 1 (1/3 of five misses) sends one expert over PCIe first.
+        assert_eq!(c.choose(5), 1);
+        assert_eq!(c.last_candidate(), 1);
+        assert_eq!(c.miss_rows()[0].layers, 2);
     }
 }

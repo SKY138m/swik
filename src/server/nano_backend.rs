@@ -697,7 +697,7 @@ fn configure_cpu_experts(
     eprintln!("[swik serve] CPU activation parity check: {checked} inputs match GPU");
     model
         .moe
-        .configure_cpu_experts(kernel, threads, pcie_share, pcie_fixed)?;
+        .configure_cpu_experts(kernel, threads, pcie_share, pcie_fixed, false)?;
     Ok(())
 }
 
