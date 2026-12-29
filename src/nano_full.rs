@@ -330,6 +330,10 @@ impl NanoFullModel {
                         &shortcut,
                         stream,
                     )?;
+                } else if moe.router_prefetch_enabled() {
+                    nano_profile::span_begin("router_prefetch", stream);
+                    moe.launch_router_prefetch(il, &shortcut, stream)?;
+                    nano_profile::span_end(stream);
                 }
                 if timing && !overlap {
                     stream.sync()?;

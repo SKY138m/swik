@@ -362,3 +362,244 @@ Final checks:
 | Fuse adjacent small kernels; report what helped | **Provided:** routed relu-square+Q8_K kept (bitwise; faster in all three A/B pairs, 2.1% mean, treated as a no-loss cleanup); read+RMSNorm bitwise but slower (reverted); transposed router slower (reverted); router+top-k was split into two parallel kernels because the fused single-block version was the largest bottleneck. |
 | HIP graph per block; address table means no rebuild on placement changes | **Implemented but off by default:** one graph per MoE layer, captured after residency; table addresses are read on each replay; bitwise-identical; launch count 873; unprofiled result slightly slower. |
 | Per-width draft graphs and output two-stage read | **Not completed:** documented above; left for Task 28 / the batch-verification work. |
+
+## Single-token decode speed
+
+### Result
+
+The single-token GPU path got substantially faster, but the 100 tok/s target
+was not reached.  With 5,767 VRAM expert slots (the maximum that fits beside
+the loaded weights on the RX 9070), a 256-token English replay dropped from
+6.259 s to 4.096 s (24.45 to 16.00 ms/token, 40.9 to 62.5 tok/s).  The
+100% VRAM-hit diagnostic dropped from 5.533 s to 3.348 s (21.61 to 13.08
+ms/token, 46.3 to 76.5 tok/s).  In 1,000-token Korean/English/code
+generations the new path measured 48.5/46.3/36.9 tok/s, still far below 100.
+
+### What changed
+
+- **Router overlap.**  In the GPU-only path the router logits, top-k and
+  pinned D2H copy now run on a side stream that waits only for the shortcut
+  read, while attention runs on the compute stream.  The host waits for the
+  router event only inside the MoE layer.  The old serialized router plus
+  host round-trip is removed from the critical path; this alone took about
+  8% off a 5,000-slot 256-token run in an A/B with the other changes fixed.
+- **Expert residency fast path.**  When all selected experts are already in
+  VRAM, `ensure_experts_impl` returns before allocating victim-protection
+  sets or synchronizing.  When a miss is repaired from pinned RAM, the GPU
+  copies and table updates stay queued on the compute stream ahead of the
+  expert kernels, so the host no longer blocks on attention.  The stream is
+  still synchronized whenever a pageable staging copy was used.
+- **Warp-cooperative expert GEMV.**  One warp now handles one routed-expert
+  row instead of one thread handling a whole row.  Lanes cover the Q8_K
+  block layout, integer lane sums are reduced by warp shuffles, and lane 0
+  keeps the exact per-block float scaling and accumulation order.  All six
+  expert formats use the same templated kernel.  The 8-byte integer dot uses
+  two RDNA4 `sdot4` instructions; the integer sum is exact and
+  `nano_moe_check experts` is bitwise equal to CPU on 408,576 outputs
+  (0.19 s).
+- **Standalone rounding.**  The HIP compiler contracted the block multiply
+  and add into an FMA and changed the last bit.  The block multiply now uses
+  an explicit `v_mul_f32` on gfx1200/gfx1201, with the scalar helper as the
+  fallback.  This restored bitwise parity with the CPU Q8_K rule.
+- **MT=1 matmul specialization.**  The batch-consistent Q8_1 matmul now
+  dispatches a dedicated `MT=1` instantiation when `m == 1`, keeping the same
+  arithmetic and accumulation order while removing seven predicated-off
+  token iterations.
+- **Host work removed.**  `apply_memory_pressure` moved from every MoE layer
+  to the token boundary.  The profiler reuses one event pair per span and
+  can record only top-level spans; nested GDP/MoE spans give a breakdown
+  without changing normal runs.
+- **Maximum slots.**  The benchmark also reports the maximum-fit 5,767 slots
+  (11.205 GiB, 0.926 GiB free) instead of 5,000.  The VRAM-hit rate rises
+  from 90.35% to 92.90%, but answers are unchanged.
+
+Rejected experiments:
+
+- A dedicated copy stream with an event wait for expert H2D copies made the
+  256-token run 5.02 -> 5.69 s (about 13% slower).  It was removed.
+- A one-warp-per-expert router logits kernel that folded tiles on lane 0 was
+  slower than the existing 64-thread vector-load kernel; the existing kernel
+  was kept.
+- Routing the Q8_1 matmul through the existing one-row GEMV kernel changed
+  generated tokens, so that experiment was removed rather than shipped.
+- The existing fused read-streams+RMSNorm path and per-layer HIP expert
+  graphs remain as documented in the preceding kernel-fusion section
+  (slower/off by default).
+
+### Measurement method
+
+All timings use the NemoChonk Nano model on the RX 9070 with 256-token
+`eval-tokens` replays, `--warmup`, fresh counts and `--no-warm-start`, unless
+stated otherwise.  The English 256-token sequence is the one used for the
+earlier upper-bound measurements.  The old binary is the previous final
+build; the new binary is the commit carrying this section.  At 5,000 slots
+the actual medians use three old and three new runs; at 5,767 slots they use
+two old and six new runs; the 100%-hit (`--force-resident`) medians use two
+old and three new runs.
+
+The time tables come from `--gpu-profile`.  A profile event pair adds host
+time and GPU idle bubbles, so the profile wall is larger than an unprofiled
+run.  The top-level table uses
+`SWIK_NANO_PROFILE_TOP_ONLY=1` (depth-1 spans only).  The table below reports
+the raw profile wall so that every measured span and the out-of-span host
+gap sum to that wall.  The separate unprofiled wall and the profile overhead
+are shown below the table; the overhead is not subtracted from individual
+rows because per-span event-record cost is not known exactly.  This is a
+wall-time attribution, not a hardware DRAM counter trace; `rocprofv3` is not
+installed on this PC.
+
+### 256-token A/B
+
+| Case | Old | New | Throughput change |
+| --- | ---: | ---: | ---: |
+| 5,000 slots, actual (90.35% hits) | 6.624 s, 25.88 ms/token, 38.65 tok/s | 4.406 s, 17.21 ms/token, 58.10 tok/s | +50.3% |
+| 5,767 slots, actual (92.90% hits) | 6.259 s, 24.45 ms/token, 40.90 tok/s | 4.096 s, 16.00 ms/token, 62.51 tok/s | +52.8% |
+| 5,767 slots, 100% hit (`--force-resident`) | 5.533 s, 21.61 ms/token, 46.27 tok/s | 3.348 s, 13.08 ms/token, 76.46 tok/s | +65.2% |
+
+At 5,000/5,767 slots the new path loads 49.2/36.7 MB/token of experts from
+pinned RAM (12.584/9.183 GiB over 256 tokens).  Both cases had zero SSD
+reads, zero RAM evictions and identical VRAM-hit counts in the old and new
+builds because the placement policy was unchanged.
+
+### One-token time table, before and after
+
+Both columns use the same 256-token replay and 5,767 slots, actual (not
+force-resident) runs.  The old column was measured with the old binary's
+profile (402 spans/token); the new column uses top-only spans (374
+spans/token, including 28 `router_prefetch` launch spans on the compute
+stream).  The table reports the raw profile wall: every measured span and
+the profiler's out-of-span host gap are included, so the shares sum to 100%
+of that profile wall.  Profiler event overhead is therefore inside the
+span rows and is not separately subtracted.
+
+| Component | Old profile ms | Old share | New profile ms | New share |
+| --- | ---: | ---: | ---: | ---: |
+| GDP attention | 4.849 | 17.2% | 3.764 | 19.7% |
+| Routed expert up + down | 5.308 | 18.9% | 3.099 | 16.2% |
+| Sparse attention | 1.294 | 4.6% | 1.112 | 5.8% |
+| Shared expert | 1.443 | 5.1% | 1.090 | 5.7% |
+| Router logits + top-k | 1.795 | 6.4% | side stream, overlapped | - |
+| Head logits | 0.863 | 3.1% | 0.644 | 3.4% |
+| Dense FFN | 0.788 | 2.8% | 0.583 | 3.1% |
+| Combine + norm + latent up | 0.764 | 2.7% | 0.685 | 3.6% |
+| Latent down | 0.595 | 2.1% | 0.486 | 2.5% |
+| Reads, writes, adds, head norm, router launch | 1.911 | 6.8% | 2.137 | 11.2% |
+| Out-of-span host gap | 8.510 | 30.3% | 5.496 | 28.8% |
+| **Profile wall total** | **28.120** | **100%** | **19.096** | **100%** |
+
+The unprofiled wall is smaller because the profiler adds event-record cost.
+The difference is the profiler overhead, not a change in the measured work.
+
+| Wall | Old | New |
+| --- | ---: | ---: |
+| Profile wall (top-level spans + host gap) | 28.120 ms | 19.097 ms |
+| Unprofiled wall | 24.447 ms | 15.969 ms |
+| Profiler event overhead (included in profile wall) | 3.673 ms | 3.128 ms |
+| 100%-hit unprofiled wall | 21.611 ms | 13.078 ms |
+
+The new out-of-span host row is 5.496 ms.  Of that, 2.798 ms is the
+out-of-span gap measured in the 100%-hit run, and 2.698 ms is the extra
+expert H2D and table-update work between spans in the actual run.  The
+profile's host notes show `ensure_experts` 0.224 ms/token and
+`router_event_wait` 14.039 ms/token; both waits are overlapped with GPU work
+and are not added to the wall.  The remaining 2.798 ms 100%-hit gap covers
+kernel submission gaps, token-boundary synchronization and profiler
+boundary cost.
+
+The new router moves 1.795 ms of old profile work off the main critical
+path.  The full nested profile shows 1.526 ms of `router_logits` plus
+0.732 ms of `router_topk` on the side stream, with event overhead included.
+The largest remaining items are GDP attention and the routed experts; both
+are bandwidth- and dequantization-bound.
+
+### 1,000-token generations
+
+The three prompt files are `ko-r-11`, `en-r-11` and `code-r-11`; each run
+used `--ignore-eos --n-gen 1000`, 5,767 slots, a fresh counts file with the
+default counts as warm-start priors, and no MTP (drafting was excluded by
+the request).  Old and new generated token sequences are
+identical for all three languages (1,041/1,032/1,036 tokens including the
+prompt).
+
+| Language | Old decode | Old tok/s | New decode | New tok/s | New hit rate | SSD read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Korean | 29.810 s | 33.51 | 20.581 s | 48.54 | 92.76% | 29.565 GiB |
+| English | 32.085 s | 31.14 | 21.602 s | 46.25 | 92.29% | 29.813 GiB |
+| Code | 36.084 s | 27.69 | 27.072 s | 36.90 | 89.27% | 32.307 GiB |
+
+New decode times are means of two runs (999 decode steps each); the old
+times are one run each at the same settings.  The long runs are much slower
+than the 256-token replay because RAM (15.1 GiB) plus VRAM cannot hold the
+full expert working set.  The code run read 32.3 GiB from SSD over 1,000
+tokens and had 35,911 RAM evictions; Korean and English were similar.  A
+code run with `--replace lru` measured 27.005 s, 36.99 tok/s, 88.91% hits
+and 33.664 GiB of SSD reads, so LRU is not a material improvement and the
+default score policy was kept.  The engine records SSD bytes but has no
+per-token SSD service-time counter.  The code run's 27.1 ms/token is 11.1
+ms/token above the 256-token replay; the 32.3 GiB of SSD reads, 35,911 RAM
+evictions and the copy/table updates are the observed churn, but their
+individual time split was not isolated.
+
+### Answers and checks
+
+- 64-token greedy English generation is token-for-token and text-identical
+  to the previous binary at both 5,000 and 5,767 slots.
+- The three 1,000-token generations above are token-for-token identical to
+  the pre-change binary.
+- `nano_moe_check experts`: PASS, 408,576 f32 outputs bitwise equal to CPU,
+  0 mismatches in 0.19 s.
+- `nano_moe_check router`: PASS, 224 capture cases, 0 top-k mismatches, 0
+  split-router bit mismatches; the pre-existing 224 CPU-vs-GPU weight
+  rounding cases remain (max |dw| 2.384e-7, relative 1.631e-6).
+- `cargo test --release`: 109 passed, 2 ignored, 0 failed.
+- `cargo test --release --no-default-features --lib`: 74 passed, 0 failed.
+- `git diff --check`: clean.
+
+### Limits and the 100 tok/s blocker
+
+The measured 100% VRAM-hit result is 76.5 tok/s at 5,767 slots and
+13.08 ms/token.  This is not a hard hardware upper bound: the same
+100%-hit schedule still has a 2.80 ms out-of-span host gap and 1,264 kernel
+calls per token, so some of the 3.1 ms/token needed to reach 10.0 ms is
+still addressable by launch/fusion work.  It is the measured limit of the
+current kernels and host schedule, not a proof that 100 tok/s is impossible.
+The largest 100%-hit items are GDP attention 3.55 ms, routed experts
+2.61 ms, sparse attention 1.06 ms, the shared expert 0.84 ms, head logits
+0.63 ms, dense FFN 0.55 ms and host gaps 2.80 ms.  The GPU groups are
+dominated by quantized weight reads and dequantization; with no hardware
+DRAM counter on this PC they are not proven to be at the memory limit.
+Further gains would need kernel fusion or graph capture across whole layer
+blocks, or a lower-bit repack with fewer LUT operations; neither was
+completed here.
+
+Actual conversations do not reach the 13.08 ms 100%-hit result either,
+because the expert working set exceeds RAM + VRAM.  At 5,767 slots the
+256-token run has
+92.90% hits and 36.7 MB/token of RAM-to-VRAM copies (about 2.70 ms/token).
+Over 1,000 tokens the cache churns: the three languages measured
+89.27-92.76% hits, 19k-36k RAM evictions and 29.6-32.3 GiB of SSD reads,
+falling to 36.9-48.5 tok/s.  The simulator's score rule includes a two-miss
+candidate filter, 1.25x admission margin and a move budget that the engine
+does not implement; adding those, or enlarging the cache, is the next
+policy/memory work rather than a kernel-speed win.  MTP drafting and
+multi-token verification were explicitly out of scope for this measurement, so
+the table has no draft-on column.
+
+### Files and checks
+
+Changed: `hip/nano_moe.hip` (warp expert GEMV, sdot4, standalone rounding,
+router kernel retained), `hip/quant_matmul.hip` (MT=1 instantiation),
+`src/nano_moe.rs` (router side-stream prefetch, no-sync residency, memory
+pressure at the token boundary), `src/warehouse.rs` (all-hit fast path and
+no-sync ensure), `src/nano_full.rs` (router prefetch launch),
+`src/nano_gdp.rs` (nested GDP spans) and `src/nano_profile.rs` (pooled
+events, nested/top-only spans, host notes).
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Korean, English and code conversations average 100 tok/s over 1,000+ tokens; report draft on and off | **Not met:** new path measured 48.54/46.25/36.90 tok/s (old 33.51/31.14/27.69); 256-token actual 62.51 tok/s and 100%-hit result 76.46 tok/s.  Drafting was excluded by instruction, so only draft-off values exist. |
+| One-token time table before and after; sum explains at least 95% of total | **Met:** before/after raw profile tables sum to 28.120/19.097 ms/token (100% of profile wall); unprofiled walls are 24.447/15.969 ms and the 100%-hit post-change wall is 13.078 ms. |
+| Answers are the same | **Met:** 408,576 expert outputs bitwise equal; router protocol passes; 64-token and 1,000-token Korean/English/code generations token-for-token equal to the old binary. |
+| If short of 100 tok/s, report the blocker and upper bound | **Met:** current 100%-hit schedule measures 76.5 tok/s at 13.08 ms/token and is not a hard hardware bound; main items and the long-run RAM/SSD churn are quantified above. |

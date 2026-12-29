@@ -1450,7 +1450,7 @@ impl ExpertWarehouse {
         for (pos, ids) in vram_plan.iter().enumerate() {
             let layer = self.layers[pos].layer;
             if !ids.is_empty() {
-                self.ensure_experts_impl(layer, ids, stream, false, false)?;
+                self.ensure_experts_impl(layer, ids, stream, false, false, true)?;
             }
         }
         self.fill_ram_from_order(&order, stream)?;
@@ -1504,7 +1504,7 @@ impl ExpertWarehouse {
         for (pos, ids) in vram_plan.iter().enumerate() {
             let layer = self.layers[pos].layer;
             if !ids.is_empty() {
-                self.ensure_experts_impl(layer, ids, stream, false, false)?;
+                self.ensure_experts_impl(layer, ids, stream, false, false, true)?;
             }
         }
         let loaded = self.fill_ram_from_order(&order, stream)?;
@@ -2542,7 +2542,8 @@ impl ExpertWarehouse {
         ids: &[u32],
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
-        self.ensure_experts_impl(layer, ids, stream, true, true)
+        self.ensure_experts_impl(layer, ids, stream, true, true, true)
+            .map(|_| ())
     }
 
     /// Prompt-batch residency: load a chunk of experts without
@@ -2555,7 +2556,30 @@ impl ExpertWarehouse {
         ids: &[u32],
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
-        self.ensure_experts_impl(layer, ids, stream, false, true)
+        self.ensure_experts_impl(layer, ids, stream, false, true, true)
+            .map(|_| ())
+    }
+
+    /// Make the selected experts resident without synchronizing `stream`
+    /// when the copies need no staging buffer.  Returns true when GPU copies
+    /// or table updates were queued; the caller queues its expert kernels on
+    /// the same stream after them.  Used by the single-token GPU path so the
+    /// host does not block on attention and the pending expert copies.
+    ///
+    /// Caller invariant: the host must not overwrite a pinned RAM source or
+    /// a layer's table-update buffer while those queued copies are in flight.
+    /// In the single-token path the router event wait guarantees this: the
+    /// next layer's router start event is queued after the previous layer's
+    /// compute and copies, and the host waits for that event before the next
+    /// ensure call.  Without the prefetch event, the fallback router sync
+    /// drains the compute stream.
+    pub fn ensure_experts_nosync(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        stream: Option<&GpuStream>,
+    ) -> Result<bool, String> {
+        self.ensure_experts_impl(layer, ids, stream, true, true, false)
     }
 
     fn ensure_experts_impl(
@@ -2565,7 +2589,8 @@ impl ExpertWarehouse {
         stream: Option<&GpuStream>,
         observe: bool,
         record_stats: bool,
-    ) -> Result<(), String> {
+        sync_after: bool,
+    ) -> Result<bool, String> {
         if !self.cfg.dry_run && stream.is_none() {
             return Err("ensure_experts requires a GPU stream".into());
         }
@@ -2612,8 +2637,26 @@ impl ExpertWarehouse {
                 self.note_selected(&selected);
             }
         }
+        // Fast path: every selected expert is already in VRAM.  There
+        // is no copy, eviction, table update or stream work for this layer;
+        // return before allocating the victim-protection sets and before any
+        // synchronization.
+        if selected
+            .iter()
+            .all(|&idx| self.states[idx].vram_slot.is_some())
+        {
+            if record_stats {
+                self.stats.vram_hits += selected.len() as u64;
+                self.stats.ensure_calls += 1;
+            }
+            if self.cfg.cpu_copies {
+                self.try_allocate_cpu_copies(8)?;
+            }
+            return Ok(false);
+        }
         let selected_set: HashSet<usize> = selected.iter().copied().collect();
         let mut protected_ram: HashSet<usize> = selected_set.clone();
+        let mut queued_gpu_work = false;
 
         for &new_idx in &selected {
             if self.states[new_idx].vram_slot.is_some() {
@@ -2622,6 +2665,10 @@ impl ExpertWarehouse {
                 }
                 continue;
             }
+            // Every non-resident selection either copies an expert or updates
+            // a layer table below, so the stream must be drained before the
+            // host reuses the staging buffer or publishes the new addresses.
+            queued_gpu_work = true;
             let (slot, victim_opt) = {
                 let l = &self.layers[layer_pos];
                 if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
@@ -2709,15 +2756,28 @@ impl ExpertWarehouse {
             self.try_allocate_cpu_copies(8)?;
         }
         if !self.cfg.dry_run {
-            if let Some(stream) = stream {
-                stream.sync()?;
+            let staging_pending = self.staging_busy;
+            let need_sync = staging_pending || (queued_gpu_work && sync_after);
+            if need_sync {
+                if let Some(stream) = stream {
+                    // A layer whose selected experts are all resident
+                    // queues no GPU work here.  Synchronizing anyway forced the
+                    // host to wait for attention and router kernels on every MoE
+                    // layer even when the router result was already available.
+                    stream.sync()?;
+                }
             }
-            self.staging_busy = false;
+            if need_sync || !staging_pending {
+                // With no staged copy pending, a caller that queues compute
+                // on the same stream needs no host wait: stream order already
+                // places the expert kernels after the copies and table updates.
+                self.staging_busy = false;
+            }
         }
         if record_stats {
             self.stats.ensure_calls += 1;
         }
-        Ok(())
+        Ok(queued_gpu_work)
     }
 
     /// Split ensure: make every selected expert resident in RAM and
