@@ -1,4 +1,4 @@
-//! `swik budget`: read a NemoChonk GGUF and print its placement budget.
+//! `swik budget`: read a NemoChonk or Qwen4 GGUF and print its placement budget.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -15,13 +15,16 @@ use super::layout::NanoLayout;
 use super::report::format_plan;
 
 fn usage() -> &'static str {
-    r#"swik budget: read a NemoChonk GGUF and show its VRAM/RAM/SSD placement budget
+    r#"swik budget: read a NemoChonk or Qwen4 GGUF and show its VRAM/RAM/SSD placement budget
 
 Usage:
-  swik budget -m <model.gguf> [options]
+  swik budget -m <model.gguf> [--ple <ple.gguf>] [options]
 
 Options:
-  -m, --model <path>          Main NemoChonk GGUF (not the MTP draft file)
+  -m, --model <path>          Main GGUF (NemoChonk, or qwen4exp without MTP)
+  --ple <path>                Qwen4 per-layer embedding table GGUF (the second
+                              split file); host RAM, optional for a prepared
+                              trunk that omits the table
   --vram-gib <GiB>            Assume this much VRAM instead of querying the GPU
   --vram-mib <MiB>            Assume this exact usable VRAM instead of querying the GPU
   --ram-gib <GiB>             Assume this much total RAM; available RAM defaults to it
@@ -36,8 +39,10 @@ Options:
   --device <id>               HIP GPU device for the actual VRAM query (default: 0)
   -h, --help                  Show this help
 
-The expert map has one row per (layer, expert).  Each expert has an up and a
-down slice, so both absolute file offsets and both sizes are written.
+The expert map has one row per (layer, expert).  For NemoChonk each expert has
+an up and a down slice, so both absolute file offsets and both sizes are
+written.  Qwen4 experts have gate, up and down matrices; the map is not
+written for qwen4exp.
 The placement slot counts are approximate and use the average expert size."#
 }
 
@@ -62,6 +67,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut context_tokens: Option<usize> = None;
     let mut kv_format: Option<KvFormat> = None;
     let mut expert_map: Option<PathBuf> = None;
+    let mut ple: Option<PathBuf> = None;
     let mut json = false;
     let mut device = 0i32;
 
@@ -115,6 +121,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             "--ctx" | "--ctx-size" | "-c" => context_tokens = Some(parse_ctx(&next(arg)?)?),
             "--kv" | "--kv-format" => kv_format = Some(KvFormat::parse(&next(arg)?)?),
             "--expert-map" => expert_map = Some(PathBuf::from(next(arg)?)),
+            "--ple" => ple = Some(PathBuf::from(next(arg)?)),
             "--json" => json = true,
             "--device" => {
                 let raw = next(arg)?;
@@ -129,7 +136,13 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 
     let model = model.ok_or("missing required -m/--model <path.gguf>")?;
     let path_string = model.display().to_string();
-    let layout = NanoLayout::open(&model)?;
+    let gguf = crate::gguf::GgufFile::open(&model)?;
+    let architecture = gguf
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     let actual_ram = read_ram_info();
     let ram_total_bytes = match ram_gib {
@@ -170,6 +183,34 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let context_tokens = context_tokens.unwrap_or(DEFAULT_CONTEXT_TOKENS);
     let kv_format = kv_format.unwrap_or(KvFormat::F16);
     let ram_override = ram_experts_gib.map(gib_to_bytes);
+
+    if architecture == "qwen4exp" {
+        if expert_map.is_some() {
+            return Err("--expert-map is not implemented for qwen4exp models".to_string());
+        }
+        return crate::qwen4::budget::run(crate::qwen4::budget::Qwen4BudgetArgs {
+            model: &model,
+            gguf: &gguf,
+            ple: ple.as_deref(),
+            vram_total_bytes,
+            ram_total_bytes,
+            ram_available_bytes,
+            vram_reserve_mib,
+            ram_experts_override_bytes: ram_override,
+            context_tokens,
+            kv_format,
+            json,
+        });
+    }
+    if architecture != "nemochonk" {
+        return Err(format!(
+            "unsupported architecture `{architecture}` for `swik budget` (expected nemochonk or qwen4exp)"
+        ));
+    }
+    if ple.is_some() {
+        return Err("--ple is only valid for qwen4exp models".to_string());
+    }
+    let layout = NanoLayout::from_gguf(&gguf)?;
 
     let request = BudgetRequest {
         vram_total_bytes,

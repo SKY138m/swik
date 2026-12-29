@@ -30,6 +30,7 @@ pub mod nano_sparse;
 pub mod platform;
 #[cfg(feature = "hip")]
 pub mod probe;
+pub mod qwen4;
 pub mod tensor;
 pub mod tokenizer;
 #[cfg(feature = "hip")]
