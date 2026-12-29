@@ -23,6 +23,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Instant;
 
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
 
@@ -729,6 +730,11 @@ pub struct WarehouseStats {
     /// One count per expert matrix read from the file (up and down separately).
     pub ssd_reads: u64,
     pub ssd_bytes: u64,
+    /// Host time spent inside file reads for expert matrices.
+    pub ssd_read_s: f64,
+    /// Host time blocked waiting for a staged H2D copy to finish so its
+    /// staging buffer can be reused.
+    pub staging_wait_s: f64,
     pub buffered_reads: u64,
     pub h2d_bytes: u64,
     pub d2h_bytes: u64,
@@ -2141,7 +2147,9 @@ impl ExpertWarehouse {
     fn wait_staging(&mut self, stream: Option<&GpuStream>) -> Result<(), String> {
         if self.staging_busy {
             let stream = stream.ok_or("staging is busy but no GPU stream was supplied")?;
+            let t0 = Instant::now();
             stream.sync()?;
+            self.stats.staging_wait_s += t0.elapsed().as_secs_f64();
             self.staging_busy = false;
         }
         Ok(())
@@ -2192,7 +2200,10 @@ impl ExpertWarehouse {
             let read_len = align_up(shift + bytes, PAGE);
             if read_len <= staging.len() {
                 let buf = staging.as_mut_slice();
-                match crate::platform::read_at(file, &mut buf[..read_len], aligned_offset) {
+                let t0 = Instant::now();
+                let read = crate::platform::read_at(file, &mut buf[..read_len], aligned_offset);
+                self.stats.ssd_read_s += t0.elapsed().as_secs_f64();
+                match read {
                     Ok(n) if n >= shift + bytes => {
                         self.stats.ssd_reads += 1;
                         self.stats.ssd_bytes += bytes as u64;
@@ -2212,7 +2223,10 @@ impl ExpertWarehouse {
             .as_ref()
             .ok_or("warehouse has no model file")?;
         let buf = staging.as_mut_slice();
-        Self::read_exact_at(file, &mut buf[..bytes], file_offset)?;
+        let t0 = Instant::now();
+        let read = Self::read_exact_at(file, &mut buf[..bytes], file_offset);
+        self.stats.ssd_read_s += t0.elapsed().as_secs_f64();
+        read?;
         self.stats.ssd_reads += 1;
         self.stats.buffered_reads += 1;
         self.stats.ssd_bytes += bytes as u64;

@@ -971,7 +971,7 @@ __global__ void __launch_bounds__(256) nano_moe_combine_split_kernel(
 // helpers support the grouped IU8 WMMA expert path.
 __global__ void __launch_bounds__(512) nano_moe_router_batch_kernel(
     const float* __restrict__ x,
-    const float* __restrict__ gate,
+    const float* __restrict__ gate_t,
     const float* __restrict__ bias,
     float* __restrict__ topk_probs,
     uint32_t* __restrict__ topk_ids,
@@ -997,10 +997,12 @@ __global__ void __launch_bounds__(512) nano_moe_router_batch_kernel(
     __syncthreads();
 
     if (tid < n_expert) {
-        const float* row = gate + static_cast<size_t>(tid) * n_embd;
         float acc = 0.0f;
         for (int32_t j = 0; j < n_embd; ++j) {
-            acc = __fadd_rn(acc, __fmul_rn(row[j], s_x[j]));
+            acc = __fadd_rn(
+                acc,
+                __fmul_rn(gate_t[static_cast<size_t>(j) * n_expert + tid], s_x[j])
+            );
         }
         const float e = expf(-acc);
         const float prob = __fdiv_rn(1.0f, __fadd_rn(1.0f, e));

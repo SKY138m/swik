@@ -787,15 +787,28 @@ impl NanoFullModel {
 
         let used = cfg.n_expert_used;
         let mut selected = vec![0u32; n_tokens * cfg.n_layer * used];
+        let mut moe_totals = BatchMoeTimings::default();
+        let max_ff = cfg
+            .n_ff
+            .iter()
+            .chain(cfg.n_ff_exp.iter())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let mut w_scratch = if n_tokens >= 2 && max_ff > 0 {
+            DeviceBuf::<u16>::alloc(n_embd * max_ff)?
+        } else {
+            DeviceBuf::<u16>::alloc(0)?
+        };
         for il in 0..cfg.n_layer {
             let shortcut = if cfg.is_moe(il) {
-                Some(gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?)
+                Some(gpu.read_moe_shortcut(il, &streams, n_tokens, true, stream)?)
             } else {
                 None
             };
 
             let attn_start = Instant::now();
-            let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
+            let attn_x = gpu.read_attn(il, &streams, n_tokens, true, stream)?;
             let update = if cfg.is_gdp(il) {
                 let gdp_state = state
                     .gdp
@@ -814,7 +827,7 @@ impl NanoFullModel {
                     sparse.forward_prompt(il, &attn_x, n_tokens, cache, stream)?
                 }
             };
-            streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
+            gpu.write_attn_inplace(il, &mut streams, &update, n_tokens, stream)?;
             if timing {
                 stream.sync()?;
                 let dt = attn_start.elapsed().as_secs_f64();
@@ -831,7 +844,7 @@ impl NanoFullModel {
                         .as_ref()
                         .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
                     let t0 = Instant::now();
-                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, true, stream)?;
                     let mut batch_timings = BatchMoeTimings::default();
                     let ffn_update = moe.moe_layer_batch(
                         gpu,
@@ -843,8 +856,13 @@ impl NanoFullModel {
                         Some(selected.as_mut_slice()),
                         cfg.n_layer,
                         if timing { Some(&mut batch_timings) } else { None },
+                        if w_scratch.len() > 0 {
+                            Some(&mut w_scratch)
+                        } else {
+                            None
+                        },
                     )?;
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    gpu.write_ffn_inplace(il, &mut streams, &ffn_update, n_tokens, stream)?;
                     if timing {
                         stream.sync()?;
                         timings.router_s += batch_timings.router_s;
@@ -852,6 +870,12 @@ impl NanoFullModel {
                         timings.experts_s +=
                             batch_timings.expert_s + batch_timings.shared_s + batch_timings.combine_s;
                         timings.other_s += batch_timings.other_s;
+                        moe_totals.router_s += batch_timings.router_s;
+                        moe_totals.shared_s += batch_timings.shared_s;
+                        moe_totals.load_s += batch_timings.load_s;
+                        moe_totals.expert_s += batch_timings.expert_s;
+                        moe_totals.combine_s += batch_timings.combine_s;
+                        moe_totals.other_s += batch_timings.other_s;
                         let measured = batch_timings.router_s
                             + batch_timings.shared_s
                             + batch_timings.load_s
@@ -863,9 +887,13 @@ impl NanoFullModel {
                     }
                 } else {
                     let t0 = Instant::now();
-                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
-                    let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, true, stream)?;
+                    let ffn_update = if w_scratch.len() > 0 {
+                        gpu.dense_ffn_prompt(il, &ffn_x, n_tokens, &mut w_scratch, stream)?
+                    } else {
+                        gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?
+                    };
+                    gpu.write_ffn_inplace(il, &mut streams, &ffn_update, n_tokens, stream)?;
                     if timing {
                         stream.sync()?;
                         timings.other_s += t0.elapsed().as_secs_f64();
@@ -952,6 +980,15 @@ impl NanoFullModel {
             if timings.total_s > accounted {
                 timings.other_s += timings.total_s - accounted;
             }
+            eprintln!(
+                "[prompt-moe] router {:.3}s load {:.3}s shared {:.3}s expert {:.3}s combine {:.3}s other {:.3}s",
+                moe_totals.router_s,
+                moe_totals.load_s,
+                moe_totals.shared_s,
+                moe_totals.expert_s,
+                moe_totals.combine_s,
+                moe_totals.other_s
+            );
         } else {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }

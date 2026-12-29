@@ -799,3 +799,291 @@ rate at the final switch was 23.13% and its expert slots ended at 4,714.
 | One conversation grows from 4K to 262K with expert count, hit rate and tok/s changing smoothly | **Partially met:** one 260,115-token conversation installed all 64 chunks and expert slots fell 5,000 -> 4,984 -> 3,719 in 16-27 slot steps per chunk, which is smooth.  Hit rate and tok/s during growth are prompt-batch values: prompt-phase hit rate 20.7-25.9% and interval prompt throughput 519.75-633.62 tok/s (final partial batch 409.16).  Decode was measured at three contexts: 14.15 tok/s after the 5,115-token prompt, 11.53 tok/s after the 65,295-token prompt, and 9.99 tok/s after the 260,115-token prompt.  Intermediate decode hit rates and a full 262K decode sweep were not measured. |
 | A chunk switch pauses for less than one token time | **Met:** maximum observed switch pause 5.174 ms; one token took 22.09 ms in the 4,352-token replay, 70.68 ms in the 5,115-token prompt run, 86.73 ms at 64K, and 100.13 ms at 260K.  Most switches occurred in prompt batches; the pause excludes the later RAM/SSD reload if an evicted expert is selected again. |
 | Answers are the same as with the feature off | **Met for the compared scope:** the 5,115-token prompt + 32 generated tokens are token-for-token and text-identical; the 16,384-token prefill chose the same next token (1034).  The 260K generation was not compared with the off path, which would need to allocate all 2.5 GiB of lazy KV chunks on top of its 5,000-slot pool. |
+
+## Prompt reading: stage split and prompt-path batching
+
+### Result
+
+The prompt path now dequantizes each selected expert once per chunk, keeps the
+prompt WMMA path for the shared expert, dense FFN and latent projections, uses
+a transposed router gate for the batch router, and writes the hyper-connection
+streams in place.  At the actual RAM 16 GiB settings that leave room in VRAM,
+the measured times after model load were:
+
+| Prompt | Slots | Chunk | Before (s) | Before tok/s | After (s) | After tok/s | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 5,500 | 8,192 | 15.382 | 532.6 | 10.579 | 774.3 | 1.45x |
+| 32,768 | 1,000 | 32,768 | 50.513 | 648.7 | 30.174 | 1,086.0 | 1.67x |
+| 256,000 | 1,000 | 32,768 | 476.680 | 537.0 | 320.047 | 799.9 | 1.49x |
+
+The "before" rows are the pre-change prompt path measured on the same
+machine with the binary saved before these changes.  The published task-15
+values at those 1,000-slot conditions were 15.302 s (8K), 50.757 s (32K) and
+569.081 s (256K); the pre-change binary measured 15.382 s, 50.513 s and
+476.680 s.  The 256K difference is mostly long-context attention that was
+already lower in the pre-change binary (166.653 s in the task-15 table and
+93.253 s in the pre-change run); the cause of that earlier difference was not
+isolated, and it is not counted in the gain below.
+
+The model was `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` on Radeon
+RX 9070 with `--ram-experts-gib 16` and the stored-count warm start.  The 8K
+run used 5,500 slots (5,961 failed with HIP OOM; 5,500 left 1.97 GiB free).
+The 32K before/after comparison used 1,000 slots.  At 2,000 slots, two runs
+measured 29.518 s (1,110.1 tok/s) and 31.038 s, so 29.518 s is the best
+observed; 2,500 slots fitted but measured 30.6 s, and 3,000 slots failed with
+6.86 GiB free.  The 256K run used 1,000 slots and eight 32,768-token chunks.
+Before the pinned host-staging
+safety fix, repeated 8K runs reached 10.390 s (788.4 tok/s) and 32K reached
+31.037 s; the post-fix runs used for the table above measured 10.579 s and
+30.174 s, within the observed run-to-run spread plus a small event wait.
+Model load took about 16 s and is not included.
+
+### Stage split
+
+Stage percentages are of the instrumented prompt total.  The instrumented
+total is within 0.3% of the wall time in every row, and the stage rows sum to
+100% of it.
+
+| Stage | 8K s | 8K % | 32K s | 32K % | 256K s | 256K % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| router | 0.603 | 5.71 | 2.292 | 7.61 | 17.868 | 5.59 |
+| copy / expert load | 3.146 | 29.79 | 5.304 | 17.62 | 68.826 | 21.55 |
+| experts (shared, routed, combine) | 2.008 | 19.01 | 4.997 | 16.60 | 47.460 | 14.86 |
+| GDP | 2.284 | 21.63 | 8.894 | 29.54 | 69.533 | 21.77 |
+| attention | 0.990 | 9.37 | 5.252 | 17.45 | 91.962 | 28.79 |
+| output | 0.002 | 0.02 | 0.002 | 0.01 | 0.002 | 0.00 |
+| other (embeddings, stream reads, dense FFN, host work) | 1.528 | 14.47 | 3.365 | 11.18 | 23.761 | 7.44 |
+| **sum** | **10.561** | **100.00** | **30.105** | **100.00** | **319.411** | **100.00** |
+| wall after load | 10.579 | | 30.174 | | 320.047 | |
+
+`experts` includes the shared expert, routed WMMA up/down, gather/quantize/
+scatter and the latent combine.  `other` includes the latent down projection,
+hyper-connection reads/writes, embeddings, dense FFN and the remaining host
+work.
+
+The `copy` phase can be split further using the prompt-only warehouse counters.
+The SSD time is the time spent inside file reads; the H2D/D2H columns are the
+bytes copied to and from VRAM.  The remainder of `copy` is stream wait,
+eviction and host bookkeeping.
+
+| Prompt | copy s | SSD read s | SSD GiB | H2D GiB | D2H GiB | H2D+D2H GiB/s* |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8K | 3.146 | 1.778 | 3.870 | 13.090 | 7.089 | 14.8 |
+| 32K (1,000 slots) | 5.304 | 3.109 | 6.937 | 19.468 | 2.381 | 10.0 |
+| 256K (32K chunks, final) | 68.826 | 49.472 | 112.120 | 142.759 | 16.057 | 8.2 |
+| 256K (30K-chunk diagnostic) | 77.141 | 55.952 | 126.899 | 159.260 | 18.009 | 8.4 |
+
+\* `(H2D+D2H) / (copy - SSD read)`; transfers overlap with file reads, so this
+is an aggregate effective rate, not a pure PCIe peak.  The effective SSD read
+rate was 2.18-2.27 GiB/s across the rows.  The 256K diagnostic used 30,000 token
+chunks (nine chunks, the last exactly 16,000 tokens); its total was 342.164 s
+(748.2 tok/s), 22.1 s slower than the eight 32,768-token chunks because each
+additional chunk reloads the active experts.  It was measured before the final
+pinned host-staging event fix; that fix changes the expert copy wait, not the
+attention/indexer trend in the per-chunk table.
+
+### What changed, and the measured gain at 8K
+
+The changes were measured cumulatively at 8K with 5,500 slots and the same
+warm counts, so each row is the previous row plus the named change.
+
+| Change | 8K time (s) | tok/s | Change vs previous |
+| --- | ---: | ---: | ---: |
+| pre-change prompt path | 15.382 | 532.6 | - |
+| reuse per-subchunk index/weight buffers, dequantize up/down once per expert, group cap 256 -> 1024, fused hyper-connection reads | 15.106 | 542.3 | -0.276 s |
+| WMMA prompt path for shared expert, dense FFN and latent down/up | 10.758 | 761.5 | -4.348 s |
+| transposed gate for the batch router | 10.687 | 766.5 | -0.071 s |
+| in-place hyper-connection write | 10.562 | 775.6 | -0.125 s |
+| pinned host-staging copy-event safety fix (final code) | 10.579 | 774.3 | +0.017 s vs the in-place run (within variation) |
+
+The same stage split before and after the change at all three lengths:
+
+| Stage | 8K before | 8K after | 32K before | 32K after | 256K before | 256K after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| router | 0.872 | 0.603 | 3.142 | 2.292 | 24.528 | 17.868 |
+| copy / expert load | 3.171 | 3.146 | 5.150 | 5.304 | 66.243 | 68.826 |
+| experts | 4.731 | 2.008 | 17.114 | 4.997 | 142.935 | 47.460 |
+| GDP | 2.312 | 2.284 | 8.914 | 8.894 | 69.885 | 69.533 |
+| attention | 0.993 | 0.990 | 5.389 | 5.252 | 93.253 | 91.962 |
+| output | 0.001 | 0.002 | 0.002 | 0.002 | 0.002 | 0.002 |
+| other | 3.284 | 1.528 | 10.732 | 3.365 | 79.270 | 23.761 |
+| **wall** | **15.382** | **10.579** | **50.513** | **30.174** | **476.680** | **320.047** |
+
+The large step is the WMMA dense/shared/latent path.  In the cumulative 8K run
+that added it, the expert stage fell from 4.403 s to 1.828 s (shared expert
+2.685 s -> 0.462 s, combine 0.388 s -> 0.033 s), and `other` fell from
+3.311 s to 1.537 s; these are the step-run numbers, not the final table
+values (the final table is from the later binary with the pinned-staging
+event).  In the next step, the router stage fell from 0.865 s to 0.601 s with
+the transposed gate while preserving each expert's `__fadd_rn` accumulation
+order: the gate is transposed at load and the kernel reads
+`gate_t[j * n_expert + expert]` in increasing `j` order.
+The in-place write reads all three input stream values before writing any
+output, so it uses the same arithmetic as the out-of-place kernel.  The
+pre-change binary at 32K measured 50.513 s (648.7 tok/s) with the same
+1,000-slot setting, and its stage split was router 3.142, copy 5.150,
+experts 17.114, GDP 8.914, attention 5.389, other 10.732 s.  The prompt-path
+changes reduced the 32K expert and other stages with the same code; the
+2,000-slot setting gave the best 32K run (29.518 s, 1,110.1 tok/s).  At 256K
+the reductions were experts 142.935 s -> 47.460 s, other 79.270 s -> 23.761 s
+and router 24.528 s -> 17.868 s; copy, GDP and attention were effectively
+unchanged.
+
+The per-subchunk index and weight rows use pinned host staging and a copy
+event: the event is waited before that host buffer is reused, and the last
+event is waited before the function returns, so an asynchronous H2D copy never
+reads a host buffer that has already been overwritten or freed.  The event is
+recorded after the small copy and before the expert compute, so waiting for it
+does not wait for the compute queued after that copy (it still waits for
+earlier work on the stream).
+
+The new HIP kernels were inspected through the AMDGPU metadata in the
+compiled objects for both gfx1200 and gfx1201.  All kernels in `hip/nano.hip`
+and `hip/nano_moe.hip` have zero VGPR spills, zero SGPR spills and zero
+private segment bytes.  The new in-place stream-write kernel uses 15 VGPRs
+and 18 SGPRs; the batch router uses 12 VGPRs and 34 SGPRs.
+
+### 256K per-chunk behaviour
+
+The 256K run was repeated with 30,000-token chunks so the last chunk is
+exactly the last 16,000 tokens.  The first 16K was also run alone at the same
+1,000-slot setting.  Per-token attention and copy times grow with context;
+the other stages per token stay nearly flat (router 0.070-0.073 ms, GDP
+0.272-0.274 ms, experts 0.17-0.22 ms).  The last 16K is therefore slower
+because the indexer/attention scan grows and because a small chunk pays the
+same expert reload cost for fewer tokens.
+
+| Chunk | Tokens | Start context | Wall s | tok/s | attention s | attention ms/token | copy s | copy ms/token |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30,000 | 0 | 29.948 | 1,001.7 | 4.772 | 0.159 | 6.066 | 0.202 |
+| 2 | 30,000 | 30,000 | 35.301 | 849.8 | 7.316 | 0.244 | 9.232 | 0.308 |
+| 3 | 30,000 | 60,000 | 37.472 | 800.6 | 9.977 | 0.333 | 8.866 | 0.296 |
+| 4 | 30,000 | 90,000 | 40.358 | 743.3 | 12.540 | 0.418 | 9.188 | 0.306 |
+| 5 | 30,000 | 120,000 | 45.551 | 658.6 | 16.845 | 0.561 | 9.361 | 0.312 |
+| 6 | 30,000 | 150,000 | 41.425 | 724.2 | 13.441 | 0.448 | 8.796 | 0.293 |
+| 7 | 30,000 | 180,000 | 41.769 | 718.2 | 14.589 | 0.486 | 8.702 | 0.290 |
+| 8 | 30,000 | 210,000 | 42.370 | 708.0 | 15.476 | 0.516 | 8.420 | 0.281 |
+| 9 | 16,000 | 240,000 | 27.969 | 572.1 | 8.646 | 0.540 | 8.509 | 0.532 |
+
+The first 16K run alone took 19.047 s (860.2 tok/s) with attention 2.179 s
+(0.133 ms/token) and copy 5.697 s (0.348 ms/token).  The last 16K chunk of the
+30K-chunk run took 27.969 s (572.1 tok/s) with attention 8.646 s
+(0.540 ms/token), 4.1x the first-16K per-token attention, and copy 8.509 s
+(0.532 ms/token).  Attention/indexer growth is the main reason the late
+chunks are slower; the per-chunk expert reload is the main reason a chunk
+boundary costs so much.  The eight 32,768-token chunk run was faster overall
+because it pays that boundary cost eight times instead of nine.
+
+### 30K followed by 1K, 2K and 4K appends
+
+The prompt was extended on the same state after the first 30,000 tokens.  The
+table reports the append chunk itself (the time until the first token produced
+from the appended tokens), the total time from the start of the 30K prompt
+until that token, and the throughput of the whole 30K + append sequence.
+"append TTFT" excludes the 16 s model load.
+
+| Append | 30K chunk s | Append chunk s | Append tok/s | Append TTFT s | Total prompt s | Total tok/s | Next token |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1K | 29.080 | 8.634 | 118.6 | 8.634 | 37.714 | 822.6 | 1046 |
+| 2K | 28.320 | 8.290 | 247.0 | 8.290 | 36.610 | 875.4 | 22362 |
+| 4K | 27.851 | 8.778 | 466.6 | 8.778 | 36.629 | 930.8 | 69242 |
+
+The append chunks spent 4.7-6.2 s of their 8.3-8.6 s in `copy`: with 2,000
+slots the prompt batch path reloads most active experts for only 1,024-4,096
+new tokens, so the append throughput is dominated by expert reload rather
+than attention or GDP.  The prompt batch path still has no CPU/PCIe split for
+these short additions; `prefill` rejects `--cpu-experts`.  This is the main
+thing to fix for the 1K-4K tool-result case.  These append runs were measured
+on the final pinned-staging binary.
+
+### Answers
+
+The next token after reading was 1073 at 8K, 1073 at 32K and 7435 at 256K,
+the same as the pre-change binary and the task-15 results.  The prompt dense
+FFN, shared expert and latent projections now use the FP16 WMMA path instead
+of the Q8_1 quantized matmul; that changes the arithmetic order and therefore
+can change logits, but the selected next token is unchanged on all three
+measured prompts.  The routed experts still use WMMA on Q8_K activations.
+The router gate
+transposition preserves the router's per-expert `__fadd_rn` order, and the
+in-place stream write preserves the out-of-place stream-write arithmetic.
+The routed-expert group cap changed from 256 to 1024, and the shared, dense
+and latent projections moved to FP16 WMMA; the logits are therefore not
+bitwise identical to the old path.  A separate 211-token Korean/English/code prompt with 8 generated
+tokens produced a byte-identical `generated.txt` with the pre-change and new
+binaries (prompt time 3.900 s vs 3.799 s).  The MTP draft path was also run
+with `--mtp-draft 1 --mtp-experts 128`: the old and new binaries generated the
+same 8 tokens, and the MTP-on and MTP-off generations matched; both MTP runs
+had 6 rounds, 6 drafted, 2 accepted and 8 emitted tokens, so the transposed
+draft router gate did not change the draft decisions.  The 1K/2K/4K append
+next tokens (1046 / 22362 / 69242) also match the pre-change binary.
+
+### Checks
+
+- `cargo test --release`: 114 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 79 passed, 0 failed.
+- Last-position logits at 8K, old vs new: maximum absolute difference 0.638,
+  mean absolute difference 0.069, mean signed difference -0.039, RMSE 0.087;
+  next token 1073 unchanged.  The top-5 set was the same, but ranks 4 and 5
+  swapped (old: 3843 then 20561; new: 20561 then 3843).  This is the expected
+  effect of the FP16 WMMA shared/dense/latent path changing the accumulation
+  order; it is not a bitwise-identical result.
+- The same 32K prompt with a 32,768-token chunk vs a 30,000-token chunk
+  (30,000 + 2,768): maximum absolute logit difference 6.286, mean absolute
+  difference 0.653, mean signed difference -0.376, RMSE 0.811; next token 1073
+  unchanged, but the top-5 set differed at rank 5 (32K chunk: 120784; 30K
+  chunk: 20561).  The old binary shows the same effect: maximum absolute
+  difference 6.341, mean absolute difference 0.755, mean signed difference
+  -0.561, RMSE 0.918, next token 1073, and the same top-5 set difference
+  (120784 vs 20561).  Changing the chunk size changes the routed-expert
+  grouping and WMMA accumulation; this chunk-size sensitivity predates the
+  current change, and the logits are not chunk-size invariant in either
+  binary.
+- Old vs new at 32K with a 32,768-token chunk: maximum absolute difference
+  0.596, mean absolute difference 0.104, RMSE 0.123, next token 1073; the
+  top-5 set was the same, with ranks 4 and 5 swapped (old: 120784 then 3843;
+  new: 3843 then 120784).  With a 30,000-token chunk the old/new maximum was
+  0.630, mean 0.114, the top-5 order was unchanged, and the next token was
+  1073.  The old/new 256K comparison is only the next token (7435 on both);
+  the 256K logit row was not compared.
+- The generated text check above is a single 211-token prompt; it is not a
+  guarantee that every prompt will produce identical logits because the FP16
+  WMMA path changes the arithmetic order.
+
+### 3,000 tok/s target
+
+The target was not reached at any of the three lengths.  The table gives the
+stage that already exceeds the target-time budget and the resulting upper
+bound if every other stage were made free, under the current design and the
+measured settings.
+
+| Prompt | Target time | Measured wall | Blocking stage | Upper bound from that stage |
+| ---: | ---: | ---: | --- | ---: |
+| 8K | 2.73 s | 10.579 s | copy 3.146 s | 2,604 tok/s |
+| 32K | 10.92 s | 30.174 s | GDP + attention 14.146 s | 2,316 tok/s |
+| 256K | 85.33 s | 320.047 s | GDP + attention 161.495 s | 1,585 tok/s |
+
+At 8K, copy alone is 3.146 s, of which 1.778 s is SSD read and 1.368 s is
+H2D/D2H and wait; the target needs the whole prompt in 2.73 s.  At 32K, GDP
+(8.894 s) plus attention (5.252 s) already exceeds 10.92 s.  At 256K,
+attention alone (91.962 s) exceeds the 85.33 s target, and GDP plus attention
+is 161.495 s; even with GDP made free, attention alone would cap throughput
+at 2,784 tok/s.  The table uses the sum of the stages that already exceed the
+target (copy at 8K, GDP+attention at 32K and 256K).
+
+The next steps for the target are the GDP recurrence and the sparse-attention
+/indexer kernels at 32K and 256K, and either a larger effective token chunk or
+a way to avoid reloading all active experts when only part of VRAM fits.  The
+8K copy number is the clearest limit of the current batch design: 13.09 GiB
+H2D and 7.089 GiB D2H are moved for an 8,192-token prompt, and the 5,500-slot
+pool is the largest that fits with 16 GiB of RAM.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Stage times sum to at least 95% of the total at 8K, 32K and 256K | **Met:** the stage rows sum to 100% of the instrumented totals (10.561 s, 30.105 s, 319.411 s), which are within 0.3% of wall time (10.579 s, 30.174 s, 320.047 s). |
+| Before/after table for each fix | **Partially met:** the WMMA projection path, transposed router, in-place write and pinned host staging each have a cumulative 8K row; the first four changes (buffer reuse, dequantize once per expert, group cap and fused reads) were applied and measured as one step.  All three lengths have a before/after stage table.  The 32K before row is the pre-change binary at the same slots; the 256K before row is the pre-change binary, with the published task-15 baseline noted separately. |
+| 1K, 2K and 4K appended after 30K: tok/s and time to first token | **Met:** append 118.6 / 247.0 / 466.6 tok/s, append TTFT 8.634 / 8.290 / 8.778 s; total prompt TTFT 37.714 / 36.610 / 36.629 s after model load. |
+| Answers after reading are the same, or differences are explained | **Partially met:** next tokens 1073 / 1073 / 7435, append next tokens 1046 / 22362 / 69242 and the 211-token generated text match the pre-change binary.  Old/new logits differ slightly at 8K and 32K (max 0.64, mean <=0.11); chunk-size logits differ more (max ~6.3) but the old binary shows the same difference.  The reason is the FP16 WMMA/grouped-expert arithmetic order.  The 256K old/new logits were not compared (only the next token); see Checks. |
+| 3,000 tok/s at 8K, 32K and 256K, or the blocker and upper bound | **Partially met:** 774.3 / 1,086.0 / 799.9 tok/s at the matched before/after settings (the best observed 32K run was 1,110.1 tok/s at 2,000 slots, before the pinned-staging event fix).  The blockers and per-stage upper bounds are above: 8K copy 2,604 tok/s, 32K GDP+attention 2,316 tok/s, 256K GDP+attention 1,585 tok/s (attention alone would still cap 256K at 2,784 tok/s). |

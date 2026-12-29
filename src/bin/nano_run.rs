@@ -2558,6 +2558,9 @@ fn cmd_prefill(args: &[String]) -> Result<(), String> {
     );
 
     let t_run = Instant::now();
+    if timing {
+        model.moe.reset_stats();
+    }
     let mut total = FullTimings::default();
     let mut next_token = None;
     let mut last_logits = None;
@@ -2592,6 +2595,7 @@ fn cmd_prefill(args: &[String]) -> Result<(), String> {
     } else {
         for (ci, part) in all_tokens.chunks(chunk).enumerate() {
             let last = ci + 1 == n_chunks;
+            let t_chunk = Instant::now();
             let step = model.forward_prompt_chunk(
                 part,
                 last && logits_out.is_some(),
@@ -2599,6 +2603,27 @@ fn cmd_prefill(args: &[String]) -> Result<(), String> {
                 timing,
                 &stream,
             )?;
+            if timing {
+                let elapsed = t_chunk.elapsed().as_secs_f64();
+                let s = &step.timings;
+                eprintln!(
+                    "[chunk] {}/{}: {} tokens in {:.3}s ({:.1} tok/s) | total {:.3} | router {:.3} | copy {:.3} | experts {:.3} | gdp {:.3} | attention {:.3} | output {:.3} | other {:.3} | since_start {:.3}s",
+                    ci + 1,
+                    n_chunks,
+                    part.len(),
+                    elapsed,
+                    part.len() as f64 / elapsed.max(1e-9),
+                    s.total_s,
+                    s.router_s,
+                    s.copy_s,
+                    s.experts_s,
+                    s.gdp_s,
+                    s.attention_s,
+                    s.output_s,
+                    s.other_s,
+                    t_run.elapsed().as_secs_f64()
+                );
+            }
             total.gdp_s += step.timings.gdp_s;
             total.attention_s += step.timings.attention_s;
             total.router_s += step.timings.router_s;
@@ -2628,6 +2653,19 @@ fn cmd_prefill(args: &[String]) -> Result<(), String> {
     model.moe.save_counts()?;
     if timing {
         print_timing("prompt", &total);
+        let ws = model.moe.warehouse_stats();
+        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        eprintln!(
+            "[warehouse-profile] ssd_read {:.3}s ({:.3} GiB, {} reads), staging_wait {:.3}s, h2d {:.3} GiB, d2h {:.3} GiB, vram_loads {}, vram_hits {}",
+            ws.ssd_read_s,
+            gib(ws.ssd_bytes),
+            ws.ssd_reads,
+            ws.staging_wait_s,
+            gib(ws.h2d_bytes),
+            gib(ws.d2h_bytes),
+            ws.vram_loads,
+            ws.vram_hits
+        );
     }
     println!(
         "[prefill] {} tokens in {:.3}s ({:.1} tok/s), chunks {}, next {}{}",

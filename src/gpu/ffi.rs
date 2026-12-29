@@ -617,6 +617,17 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_write_streams_inplace_f32(
+        streams: *mut f32,
+        mix: *const f32,
+        write_w: *const f32,
+        update: *const f32,
+        m: i32,
+        n_streams: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_relu_sqr_f32(
         x: *const f32,
         out: *mut f32,

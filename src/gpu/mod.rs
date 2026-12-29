@@ -2180,6 +2180,46 @@ pub fn nano_write_streams_f32(
     )
 }
 
+/// In-place hyper-connection write for the prompt path.  All input stream
+/// values for a position are read before the outputs overwrite them.
+pub fn nano_write_streams_inplace_f32(
+    streams: &mut DeviceBuf<f32>,
+    mix: &DeviceBuf<f32>,
+    write_w: &DeviceBuf<f32>,
+    update: &DeviceBuf<f32>,
+    m: usize,
+    n_streams: usize,
+    dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0
+        || n_streams == 0
+        || n_streams > 8
+        || dim == 0
+        || streams.len() < m * n_streams * dim
+        || mix.len() != n_streams * n_streams
+        || write_w.len() != n_streams
+        || update.len() < m * dim
+    {
+        return Err("nano_write_streams_inplace_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_write_streams_inplace_f32(
+                streams.as_mut_ptr(),
+                mix.as_ptr(),
+                write_w.as_ptr(),
+                update.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_streams).map_err(|_| "n_streams overflow")?,
+                i32::try_from(dim).map_err(|_| "dim overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_write_streams_inplace_f32",
+    )
+}
+
 /// NemoChonk relu-square activation `relu(16*tanh(x/16))^2`.
 pub fn nano_relu_sqr_f32(
     x: &DeviceBuf<f32>,

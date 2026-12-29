@@ -72,6 +72,9 @@ pub struct NanoMoeLayer {
     pub layer: usize,
     /// `blk.{layer}.ffn_gate_inp.weight`, F32 `[n_expert][n_embd]`.
     pub gate: DeviceBuf<f32>,
+    /// Transposed `ffn_gate_inp` (`[n_embd][n_expert]`) for the prompt batch
+    /// router, so experts read contiguous rows at each input dimension.
+    pub gate_t: DeviceBuf<f32>,
     /// `blk.{layer}.exp_probs_b.bias`, F32 `[n_expert]`.
     pub bias: DeviceBuf<f32>,
     /// `blk.{layer}.ffn_latent_down.weight`, rows `d`, cols `n_embd`.
@@ -568,13 +571,22 @@ impl NanoMoeModel {
                     gate_info.dims
                 ));
             }
-            let gate = load_f32_tensor(gguf, &format!("blk.{il}.ffn_gate_inp.weight"), stream)?;
-            if gate.len() != n_embd * n_expert {
+            let gate_host =
+                crate::tensor::load_tensor_f32(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?.1;
+            if gate_host.len() != n_embd * n_expert {
                 return Err(format!(
                     "blk.{il}.ffn_gate_inp.weight: expected {n_embd}x{n_expert} values, got {}",
-                    gate.len()
+                    gate_host.len()
                 ));
             }
+            let gate = DeviceBuf::from_slice(&gate_host, Some(stream))?;
+            let mut gate_t_host = vec![0.0f32; n_embd * n_expert];
+            for expert in 0..n_expert {
+                for j in 0..n_embd {
+                    gate_t_host[j * n_expert + expert] = gate_host[expert * n_embd + j];
+                }
+            }
+            let gate_t = DeviceBuf::from_slice(&gate_t_host, Some(stream))?;
             let bias_info = gguf.tensor_info(&format!("blk.{il}.exp_probs_b.bias"))?;
             if bias_info.dims != vec![n_expert] {
                 return Err(format!(
@@ -685,6 +697,7 @@ impl NanoMoeModel {
             layers.push(Some(NanoMoeLayer {
                 layer: il,
                 gate,
+                gate_t,
                 bias,
                 latent_down,
                 latent_up,
@@ -2447,8 +2460,9 @@ impl NanoMoeModel {
         selected_out: Option<&mut [u32]>,
         n_layers: usize,
         timing: Option<&mut BatchMoeTimings>,
+        mut w_scratch: Option<&mut DeviceBuf<u16>>,
     ) -> Result<DeviceBuf<f32>, String> {
-        const GROUP_CAP: usize = 256;
+        const GROUP_CAP: usize = 1024;
         let measure = timing.is_some();
         let mut tm = BatchMoeTimings::default();
         let cfg = self.cfg.clone();
@@ -2492,7 +2506,11 @@ impl NanoMoeModel {
 
         // The shared expert is independent of routing and can run first.
         let shared_start = Instant::now();
-        let mut out = gpu.shared_expert(layer, x_shared, tokens, true, stream)?;
+        let mut out = if let Some(scratch) = w_scratch.as_deref_mut() {
+            gpu.shared_expert_prompt(layer, x_shared, tokens, scratch, stream)?
+        } else {
+            gpu.shared_expert(layer, x_shared, tokens, true, stream)?
+        };
         if measure {
             stream.sync()?;
             tm.shared_s += shared_start.elapsed().as_secs_f64();
@@ -2504,7 +2522,7 @@ impl NanoMoeModel {
         let mut probs_dev = DeviceBuf::<f32>::alloc(tokens * used)?;
         gpu::nano_moe_router_batch_f32(
             routed,
-            &l.gate,
+            &l.gate_t,
             &l.bias,
             &mut probs_dev,
             &mut ids_dev,
@@ -2560,15 +2578,20 @@ impl NanoMoeModel {
         // in this chunk is bitwise identical to evaluating it alone.
         let mut latent = DeviceBuf::<f32>::alloc(tokens * d)?;
         let latent_start = Instant::now();
-        quant_matmul_q8_1_consistent(
-            routed,
-            &l.latent_down,
-            &mut latent,
-            tokens,
-            d,
-            n_embd,
-            stream,
-        )?;
+        if let Some(scratch) = w_scratch.as_deref_mut() {
+            l.latent_down
+                .matmul_prompt_wmma(routed, &mut latent, tokens, scratch, Some(stream))?;
+        } else {
+            quant_matmul_q8_1_consistent(
+                routed,
+                &l.latent_down,
+                &mut latent,
+                tokens,
+                d,
+                n_embd,
+                stream,
+            )?;
+        }
 
         let mut routed_result = DeviceBuf::<f32>::alloc(tokens * d)?;
         gpu::nano_moe_zero_f32(&mut routed_result, tokens * d, Some(stream))?;
@@ -2588,8 +2611,20 @@ impl NanoMoeModel {
         let mut act_scales = DeviceBuf::<f32>::alloc(cap * f / 256)?;
         let mut act_sum16 = DeviceBuf::<f32>::alloc(cap * f / 16)?;
         let mut down_out = DeviceBuf::<f32>::alloc(cap * d)?;
-        let mut w_i8 = DeviceBuf::<i8>::alloc(up_elems)?;
-        let mut w_scales = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut w_i8_up = DeviceBuf::<i8>::alloc(up_elems)?;
+        let mut w_scales_up = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut w_i8_down = DeviceBuf::<i8>::alloc(up_elems)?;
+        let mut w_scales_down = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut idx_dev = DeviceBuf::<u32>::alloc(cap)?;
+        let mut w_dev = DeviceBuf::<f32>::alloc(cap)?;
+        // Pinned host staging for the per-subchunk index and weight rows.  A
+        // copy event keeps the host buffer alive until its H2D transfer is
+        // complete; stream order still protects the device buffer.
+        let mut token_idx_host =
+            HostPinnedBuf::alloc(cap * std::mem::size_of::<u32>(), false)?;
+        let mut weights_host =
+            HostPinnedBuf::alloc(cap * std::mem::size_of::<f32>(), false)?;
+        let mut copy_event: Option<GpuEvent> = None;
 
         let active: Vec<u32> = (0..n_expert)
             .filter(|&e| !groups[e].is_empty())
@@ -2628,12 +2663,58 @@ impl NanoMoeModel {
                     ));
                 }
                 let rows = &groups[expert as usize];
+                gpu::dequantize_ptr_i8_blk256(
+                    base as *const u8,
+                    &mut w_i8_up,
+                    &mut w_scales_up,
+                    l.up_dtype.to_u32(),
+                    up_elems,
+                    Some(stream),
+                )?;
+                gpu::dequantize_ptr_i8_blk256(
+                    (base + l.down_offset as u64) as *const u8,
+                    &mut w_i8_down,
+                    &mut w_scales_down,
+                    l.down_dtype.to_u32(),
+                    up_elems,
+                    Some(stream),
+                )?;
                 for sub in rows.chunks(GROUP_CAP) {
                     let m = sub.len();
-                    let token_idx: Vec<u32> = sub.iter().map(|r| r.0).collect();
-                    let weights: Vec<f32> = sub.iter().map(|r| r.1).collect();
-                    let idx_dev = DeviceBuf::<u32>::from_slice(&token_idx, Some(stream))?;
-                    let w_dev = DeviceBuf::<f32>::from_slice(&weights, Some(stream))?;
+                    if let Some(ev) = copy_event.take() {
+                        ev.synchronize()?;
+                    }
+                    let token_idx = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            token_idx_host.as_mut_ptr() as *mut u32,
+                            m,
+                        )
+                    };
+                    let weights = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            weights_host.as_mut_ptr() as *mut f32,
+                            m,
+                        )
+                    };
+                    for (i, r) in sub.iter().enumerate() {
+                        token_idx[i] = r.0;
+                        weights[i] = r.1;
+                    }
+                    gpu::memcpy_h2d_async(
+                        idx_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                        token_idx.as_ptr() as *const std::ffi::c_void,
+                        m * std::mem::size_of::<u32>(),
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        w_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                        weights.as_ptr() as *const std::ffi::c_void,
+                        m * std::mem::size_of::<f32>(),
+                        Some(stream),
+                    )?;
+                    let ev = GpuEvent::new()?;
+                    ev.record(Some(stream))?;
+                    copy_event = Some(ev);
 
                     gpu::nano_moe_gather_rows_f32(
                         &latent,
@@ -2651,19 +2732,11 @@ impl NanoMoeModel {
                         m * d,
                         Some(stream),
                     )?;
-                    gpu::dequantize_ptr_i8_blk256(
-                        base as *const u8,
-                        &mut w_i8,
-                        &mut w_scales,
-                        l.up_dtype.to_u32(),
-                        up_elems,
-                        Some(stream),
-                    )?;
                     gpu::matmul_wmma_i8_blk256_f32_i8(
                         &x_i8,
                         &x_scales,
-                        &w_i8,
-                        &w_scales,
+                        &w_i8_up,
+                        &w_scales_up,
                         &mut up_out,
                         m,
                         f,
@@ -2679,19 +2752,11 @@ impl NanoMoeModel {
                         m * f,
                         Some(stream),
                     )?;
-                    gpu::dequantize_ptr_i8_blk256(
-                        (base + l.down_offset as u64) as *const u8,
-                        &mut w_i8,
-                        &mut w_scales,
-                        l.down_dtype.to_u32(),
-                        up_elems,
-                        Some(stream),
-                    )?;
                     gpu::matmul_wmma_i8_blk256_f32_i8(
                         &act_i8,
                         &act_scales,
-                        &w_i8,
-                        &w_scales,
+                        &w_i8_down,
+                        &w_scales_down,
                         &mut down_out,
                         m,
                         d,
@@ -2714,6 +2779,9 @@ impl NanoMoeModel {
                 tm.expert_s += compute_start.elapsed().as_secs_f64();
             }
         }
+        if let Some(ev) = copy_event.take() {
+            ev.synchronize()?;
+        }
 
         let combine_start = Instant::now();
         let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
@@ -2727,15 +2795,25 @@ impl NanoMoeModel {
             Some(stream),
         )?;
         let mut latent_up_out = DeviceBuf::<f32>::alloc(tokens * n_embd)?;
-        quant_matmul_q8_1_consistent(
-            &routed_norm_out,
-            &l.latent_up,
-            &mut latent_up_out,
-            tokens,
-            n_embd,
-            d,
-            stream,
-        )?;
+        if let Some(scratch) = w_scratch.as_deref_mut() {
+            l.latent_up.matmul_prompt_wmma(
+                &routed_norm_out,
+                &mut latent_up_out,
+                tokens,
+                scratch,
+                Some(stream),
+            )?;
+        } else {
+            quant_matmul_q8_1_consistent(
+                &routed_norm_out,
+                &l.latent_up,
+                &mut latent_up_out,
+                tokens,
+                n_embd,
+                d,
+                stream,
+            )?;
+        }
         gpu::add_inplace_f32(&mut out, &latent_up_out, Some(stream))?;
         if measure {
             stream.sync()?;

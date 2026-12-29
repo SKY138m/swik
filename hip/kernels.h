@@ -847,6 +847,18 @@ int32_t my_hip_nano_write_streams_f32(
     void*        stream
 );
 
+/// In-place variant for the prompt path.  n_streams must be <= 8.
+int32_t my_hip_nano_write_streams_inplace_f32(
+    float*       streams,
+    const float* mix,
+    const float* write_w,
+    const float* update,
+    int32_t      m,
+    int32_t      n_streams,
+    int32_t      dim,
+    void*        stream
+);
+
 /// NanoChonk activation: relu(16*tanh(x/16))^2.
 int32_t my_hip_nano_relu_sqr_f32(
     const float* x,
