@@ -1,3 +1,5 @@
+개발 중인 브랜치이고 안정 버전은 main입니다.
+
 <h1 align="center">swik</h1>
 
 <h3 align="center">A 30B model on one Radeon. Fast.</h3>
