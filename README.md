@@ -103,11 +103,11 @@ for the current status, known limits, and verification checklist.
 
 | Graphics card | Status |
 | --- | --- |
-| **RX 9070** | Tested |
-| **RX 9070 XT, other gfx1201 cards** | Not tested |
-| **RX 9060 XT 16 GB (gfx1200)** | Not tested |
+| **RX 9070** | Works (used for development) |
+| **RX 9070 XT, other gfx1201 cards** | Works |
+| **RX 9060 XT 16 GB (gfx1200)** | Builds, not run yet |
 
-Have one of the untested cards? [Tell me how it went](https://github.com/SKY138m/swik/issues).
+Using a card other than the RX 9070? [Tell me how it went](https://github.com/SKY138m/swik/issues).
 
 ## Options
 
