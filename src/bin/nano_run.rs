@@ -1593,12 +1593,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             );
             candidates.extend_from_slice(&drafts);
             let verify_start = Instant::now();
-            let mut plan = model.forward_verify(&candidates, &stream)?;
+            let mut plan = model.forward_verify_argmax_timed(&candidates, timing, &stream)?;
             let verify_s = verify_start.elapsed().as_secs_f64();
-            let vocab = model.cfg.n_vocab;
-            let target_preds: Vec<u32> = (0..drafts.len())
-                .map(|i| argmax_slice(&plan.logits[i * vocab..(i + 1) * vocab]))
-                .collect();
+            if timing {
+                decode_timings.add(&plan.timings);
+            }
+            let target_preds: Vec<u32> = plan.argmax_ids[..drafts.len()].to_vec();
             let mut accepted_drafts = 0usize;
             for (i, &draft) in drafts.iter().enumerate() {
                 let pred = target_preds[i];
@@ -1609,9 +1609,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 }
             }
             let accepted_total = 1 + accepted_drafts;
-            let bonus = argmax_slice(
-                &plan.logits[(accepted_total - 1) * vocab..accepted_total * vocab],
-            );
+            let bonus = plan.argmax_ids[accepted_total - 1];
             if mtp_debug {
                 println!(
                     "[mtp-round] pos={} cache={} current={} drafts={:?} suffix={} margins={:?} target={:?} accepted={} bonus={}",

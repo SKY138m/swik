@@ -895,6 +895,13 @@ impl NanoGdpModel {
             plan.committed = true;
             return Ok(());
         }
+        if k == plan.tokens {
+            std::mem::swap(&mut state.state, &mut plan.scratch_state);
+            std::mem::swap(&mut state.conv, &mut plan.scratch_conv);
+            plan.committed = true;
+            state.version = state.version.wrapping_add(1);
+            return Ok(());
+        }
         {
             let GdpVerifyPlan {
                 q_raw,

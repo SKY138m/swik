@@ -2499,12 +2499,22 @@ impl ExpertWarehouse {
         slot: usize,
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
+        let slot_addr = self.layers[layer_pos].slot_addr(slot);
+        let down_offset = self.layers[layer_pos].geometry.down_offset;
+        self.enqueue_h2d_from_ram_to_addr(idx, slot_addr, down_offset, stream)
+    }
+
+    fn enqueue_h2d_from_ram_to_addr(
+        &mut self,
+        idx: usize,
+        dst_addr: u64,
+        down_offset: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
         let spec = &self.specs[idx];
         let range = self.states[idx]
             .ram
             .ok_or("missing RAM copy for H2D from RAM")?;
-        let slot_addr = self.layers[layer_pos].slot_addr(slot);
-        let geom = self.layers[layer_pos].geometry;
         let up_bytes = spec.up.bytes;
         let down_bytes = spec.down.bytes;
         let ram_down = spec.ram_down_offset();
@@ -2516,18 +2526,27 @@ impl ExpertWarehouse {
 
         if pinned {
             let stream_ref = stream.ok_or("H2D copy requires a GPU stream")?;
-            gpu::memcpy_h2d_async(
-                slot_addr as *mut c_void,
-                base as *const c_void,
-                up_bytes,
-                Some(stream_ref),
-            )?;
-            gpu::memcpy_h2d_async(
-                (slot_addr + geom.down_offset as u64) as *mut c_void,
-                unsafe { base.add(ram_down) } as *const c_void,
-                down_bytes,
-                Some(stream_ref),
-            )?;
+            if ram_down == down_offset {
+                gpu::memcpy_h2d_async(
+                    dst_addr as *mut c_void,
+                    base as *const c_void,
+                    down_offset + down_bytes,
+                    Some(stream_ref),
+                )?;
+            } else {
+                gpu::memcpy_h2d_async(
+                    dst_addr as *mut c_void,
+                    base as *const c_void,
+                    up_bytes,
+                    Some(stream_ref),
+                )?;
+                gpu::memcpy_h2d_async(
+                    (dst_addr + down_offset as u64) as *mut c_void,
+                    unsafe { base.add(ram_down) } as *const c_void,
+                    down_bytes,
+                    Some(stream_ref),
+                )?;
+            }
             self.stats.h2d_bytes += (up_bytes + down_bytes) as u64;
             return Ok(());
         }
@@ -2536,7 +2555,7 @@ impl ExpertWarehouse {
         // buffer, one matrix at a time.
         for (src_off, dst_off, nbytes) in [
             (0usize, 0usize, up_bytes),
-            (ram_down, geom.down_offset, down_bytes),
+            (ram_down, down_offset, down_bytes),
         ] {
             self.wait_staging(stream)?;
             let src = unsafe { base.add(src_off) };
@@ -2550,7 +2569,7 @@ impl ExpertWarehouse {
             }
             let stream_ref = stream.ok_or("H2D copy requires a GPU stream")?;
             gpu::memcpy_h2d_async(
-                (slot_addr + dst_off as u64) as *mut c_void,
+                (dst_addr + dst_off as u64) as *mut c_void,
                 dst as *const c_void,
                 nbytes,
                 Some(stream_ref),
@@ -2568,12 +2587,22 @@ impl ExpertWarehouse {
         slot: usize,
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
-        let spec = &self.specs[idx];
         let slot_addr = self.layers[layer_pos].slot_addr(slot);
-        let geom = self.layers[layer_pos].geometry;
+        let down_offset = self.layers[layer_pos].geometry.down_offset;
+        self.enqueue_h2d_from_file_to_addr(idx, slot_addr, down_offset, stream)
+    }
+
+    fn enqueue_h2d_from_file_to_addr(
+        &mut self,
+        idx: usize,
+        dst_addr: u64,
+        down_offset: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let spec = &self.specs[idx];
         let parts = [
             (spec.up.file_offset, spec.up.bytes, 0usize),
-            (spec.down.file_offset, spec.down.bytes, geom.down_offset),
+            (spec.down.file_offset, spec.down.bytes, down_offset),
         ];
         for (file_offset, nbytes, dst_off) in parts {
             let shift = self.read_into_staging(file_offset, nbytes, stream)?;
@@ -2584,7 +2613,7 @@ impl ExpertWarehouse {
                 .as_ptr();
             let stream_ref = stream.ok_or("H2D copy requires a GPU stream")?;
             gpu::memcpy_h2d_async(
-                (slot_addr + dst_off as u64) as *mut c_void,
+                (dst_addr + dst_off as u64) as *mut c_void,
                 unsafe { src.add(shift) } as *const c_void,
                 nbytes,
                 Some(stream_ref),
@@ -2684,51 +2713,54 @@ impl ExpertWarehouse {
     fn choose_ram_victim(&self, protected: &HashSet<usize>) -> Option<(usize, bool)> {
         // Priority: CPU copies, RAM copies of VRAM-resident experts, then
         // other RAM experts.  Within each class use the configured policy.
-        let ram_key = |i: usize, st: &ExpertState| -> f64 {
-            match self.cfg.replace {
-                ReplacePolicy::Lru => st.last_use as f64,
-                ReplacePolicy::Score => self.policy_key(i),
-            }
-        };
-        let mut best: Option<(usize, bool, f64, u64)> = None;
+        let use_lru = matches!(self.cfg.replace, ReplacePolicy::Lru);
+        let mut best_cpu: Option<(usize, f64, u64)> = None;
+        let mut best_both: Option<(usize, f64, u64)> = None;
+        let mut best_ram: Option<(usize, f64, u64)> = None;
         for (i, st) in self.states.iter().enumerate() {
-            if st.cpu_copy.is_some() {
-                if protected.contains(&i) {
-                    continue;
-                }
-                let key = ram_key(i, st);
-                if best.map_or(true, |(_, _, k, last)| {
+            let has_cpu = st.cpu_copy.is_some();
+            let has_ram = st.ram.is_some();
+            if !has_cpu && !has_ram {
+                continue;
+            }
+            if protected.contains(&i) {
+                continue;
+            }
+            let key = if use_lru {
+                st.last_use as f64
+            } else {
+                self.policy_key(i)
+            };
+            if has_cpu {
+                if best_cpu.map_or(true, |(_, k, last)| {
                     key < k || (key == k && st.last_use < last)
                 }) {
-                    best = Some((i, true, key, st.last_use));
+                    best_cpu = Some((i, key, st.last_use));
+                }
+            }
+            if has_ram && best_cpu.is_none() {
+                if st.vram_slot.is_some() {
+                    if best_both.map_or(true, |(_, k, last)| {
+                        key < k || (key == k && st.last_use < last)
+                    }) {
+                        best_both = Some((i, key, st.last_use));
+                    }
+                } else if best_both.is_none()
+                    && best_ram.map_or(true, |(_, k, last)| {
+                        key < k || (key == k && st.last_use < last)
+                    })
+                {
+                    best_ram = Some((i, key, st.last_use));
                 }
             }
         }
-        if let Some((i, _, _, _)) = best {
+        if let Some((i, _, _)) = best_cpu {
             return Some((i, true));
         }
-        for category in [true, false] {
-            let mut best: Option<(usize, f64, u64)> = None;
-            for (i, st) in self.states.iter().enumerate() {
-                if protected.contains(&i) || st.ram.is_none() {
-                    continue;
-                }
-                let also_vram = st.vram_slot.is_some();
-                if also_vram != category {
-                    continue;
-                }
-                let key = ram_key(i, st);
-                if best.map_or(true, |(_, k, last)| {
-                    key < k || (key == k && st.last_use < last)
-                }) {
-                    best = Some((i, key, st.last_use));
-                }
-            }
-            if let Some((i, _, _)) = best {
-                return Some((i, false));
-            }
+        if let Some((i, _, _)) = best_both {
+            return Some((i, false));
         }
-        None
+        best_ram.map(|(i, _, _)| (i, false))
     }
 
     fn evict_ram_entry(&mut self, idx: usize, cpu_copy: bool) -> u64 {
@@ -3194,6 +3226,280 @@ impl ExpertWarehouse {
         stream: Option<&GpuStream>,
     ) -> Result<bool, String> {
         self.ensure_experts_impl(layer, ids, stream, true, true, false)
+    }
+
+    /// Speculative-verify union residency: record one deferred observation per
+    /// candidate token (`0..per_token_ids.len()`) so `commit_verify` counts
+    /// only the accepted prefix, then make the deduplicated union `unique_ids`
+    /// resident in VRAM in a single pass.
+    pub fn ensure_experts_verify_batch(
+        &mut self,
+        layer: u32,
+        unique_ids: &[u32],
+        per_token_ids: &[&[u32]],
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        if self.deferred_observe.is_some() {
+            for (token, token_ids) in per_token_ids.iter().enumerate() {
+                let mut selected = Vec::with_capacity(token_ids.len());
+                let mut resident = Vec::with_capacity(token_ids.len());
+                for &id in *token_ids {
+                    let idx = *self
+                        .lookup
+                        .get(&(layer, id))
+                        .ok_or_else(|| format!("layer {layer} has no expert {id}"))?;
+                    selected.push(idx);
+                    resident.push(self.states[idx].vram_slot.is_some());
+                }
+                if let Some(buf) = self.deferred_observe.as_mut() {
+                    buf.push(DeferredObservation {
+                        token,
+                        selected,
+                        resident,
+                    });
+                }
+            }
+        }
+        self.ensure_experts_impl(layer, unique_ids, stream, false, true, false)
+            .map(|_| ())
+    }
+
+    /// Speculative-verify non-polluting residency using a shared VRAM scratch
+    /// buffer (`scratch_base`, `scratch_stride`, `scratch_cap`).
+    ///
+    /// Records exact per-token deferred observations for `per_token_ids`,
+    /// protects all `all_unique_ids` from VRAM/RAM eviction, and for each
+    /// `(miss_id, promote_ok)` in `miss_entries`:
+    /// - Promotes into a real VRAM slot only when there is an empty slot, or
+    ///   when `promote_ok` (selected by accepted token 0) and placement is not
+    ///   frozen.
+    /// - Otherwise loads transiently into a scratch slot with zero VRAM
+    ///   eviction and zero D2H victim writeback, while still caching SSD reads
+    ///   into RAM so recurring experts avoid repeat disk I/O.
+    ///
+    /// Returns the `[miss_entries.len()]` device base addresses for the miss
+    /// groups in the exact order of `miss_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_experts_verify_scratch(
+        &mut self,
+        layer: u32,
+        all_unique_ids: &[u32],
+        per_token_ids: &[&[u32]],
+        miss_entries: &[(u32, bool)],
+        scratch_base: u64,
+        scratch_stride: usize,
+        scratch_cap: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<Vec<u64>, String> {
+        if !self.cfg.dry_run && stream.is_none() {
+            return Err("ensure_experts_verify_scratch requires a GPU stream".into());
+        }
+        if self.deferred_observe.is_some() {
+            for (token, token_ids) in per_token_ids.iter().enumerate() {
+                let mut selected = Vec::with_capacity(token_ids.len());
+                let mut resident = Vec::with_capacity(token_ids.len());
+                for &id in *token_ids {
+                    let idx = *self
+                        .lookup
+                        .get(&(layer, id))
+                        .ok_or_else(|| format!("layer {layer} has no expert {id}"))?;
+                    selected.push(idx);
+                    resident.push(self.states[idx].vram_slot.is_some());
+                }
+                if let Some(buf) = self.deferred_observe.as_mut() {
+                    buf.push(DeferredObservation {
+                        token,
+                        selected,
+                        resident,
+                    });
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let layer_pos = self
+            .layer_pos
+            .get(&layer)
+            .copied()
+            .ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
+        let down_offset = self.layers[layer_pos].geometry.down_offset;
+        if scratch_stride < self.layers[layer_pos].geometry.slot_bytes {
+            return Err(format!(
+                "layer {layer}: verify scratch stride {scratch_stride} < slot_bytes {}",
+                self.layers[layer_pos].geometry.slot_bytes
+            ));
+        }
+
+        let mut selected_set = HashSet::with_capacity(all_unique_ids.len());
+        for &id in all_unique_ids {
+            let idx = *self
+                .lookup
+                .get(&(layer, id))
+                .ok_or_else(|| format!("layer {layer} has no expert {id}"))?;
+            selected_set.insert(idx);
+            if self.states[idx].vram_slot.is_some() {
+                self.stats.vram_hits += 1;
+            }
+        }
+        if miss_entries.is_empty() {
+            self.stats.ensure_calls += 1;
+            return Ok(Vec::new());
+        }
+
+        let mut protected_ram: HashSet<usize> = selected_set.clone();
+        let mut table_changes: Vec<(u32, u64)> = Vec::new();
+        let mut out_ptrs = Vec::with_capacity(miss_entries.len());
+        let mut scratch_used = 0usize;
+        let mut needs_sync = false;
+
+        for &(miss_id, promote_ok) in miss_entries {
+            let new_idx = *self
+                .lookup
+                .get(&(layer, miss_id))
+                .ok_or_else(|| format!("layer {layer} has no expert {miss_id}"))?;
+            if let Some(slot) = self.states[new_idx].vram_slot {
+                out_ptrs.push(self.layers[layer_pos].slot_addr(slot as usize));
+                continue;
+            }
+
+            let promote_slot: Option<(usize, Option<usize>)> =
+                if let Some(slot) = self.find_free_slot(layer_pos) {
+                    Some((slot, None))
+                } else if promote_ok && !self.cfg.freeze_placement {
+                    self.choose_vram_victim(layer_pos, &selected_set)
+                        .map(|slot| (slot, self.layers[layer_pos].owner[slot]))
+                } else {
+                    None
+                };
+
+            if let Some((slot, victim_opt)) = promote_slot {
+                if let Some(victim) = victim_opt {
+                    let victim_id = self.specs[victim].expert;
+                    table_changes.push((victim_id, 0));
+                    if self.states[victim].ram.is_none() {
+                        let need = self.specs[victim].ram_bytes();
+                        if let Some(range) =
+                            self.allocate_ram(need, &protected_ram, stream)?
+                        {
+                            if self.cfg.dry_run {
+                                self.stats.d2h_bytes +=
+                                    self.specs[victim].total_bytes() as u64;
+                            } else {
+                                self.enqueue_d2h_expert(
+                                    victim, layer_pos, slot, range, stream,
+                                )?;
+                                if !self.ram.range_is_pinned(range) {
+                                    needs_sync = true;
+                                }
+                            }
+                            self.states[victim].ram = Some(range);
+                            protected_ram.insert(victim);
+                        }
+                    }
+                    self.states[victim].vram_slot = None;
+                    self.layers[layer_pos].owner[slot] = None;
+                }
+
+                let spec_ram = self.specs[new_idx].ram_bytes();
+                let total_bytes = self.specs[new_idx].total_bytes() as u64;
+                let mut ram_source = self.states[new_idx].ram;
+                if ram_source.is_none() && spec_ram > 0 {
+                    if let Some(range) =
+                        self.allocate_ram(spec_ram, &protected_ram, stream)?
+                    {
+                        if self.cfg.dry_run {
+                            self.stats.ssd_reads += 2;
+                            self.stats.ssd_bytes += total_bytes;
+                        } else {
+                            self.read_expert_into_ram(new_idx, range, stream)?;
+                        }
+                        self.states[new_idx].ram = Some(range);
+                        protected_ram.insert(new_idx);
+                        ram_source = Some(range);
+                    }
+                }
+                if self.cfg.dry_run {
+                    if ram_source.is_none() {
+                        self.stats.ssd_reads += 2;
+                        self.stats.ssd_bytes += total_bytes;
+                    }
+                    self.stats.h2d_bytes += total_bytes;
+                } else if ram_source.is_some() {
+                    self.enqueue_h2d_from_ram(new_idx, layer_pos, slot, stream)?;
+                } else {
+                    self.enqueue_h2d_from_file(new_idx, layer_pos, slot, stream)?;
+                }
+                let slot_addr = self.layers[layer_pos].slot_addr(slot);
+                self.layers[layer_pos].owner[slot] = Some(new_idx);
+                self.states[new_idx].vram_slot = Some(slot as u32);
+                table_changes.push((miss_id, slot_addr));
+                out_ptrs.push(slot_addr);
+                self.stats.vram_loads += 1;
+            } else {
+                if scratch_used >= scratch_cap {
+                    return Err(format!(
+                        "layer {layer}: verify scratch capacity {scratch_cap} exceeded"
+                    ));
+                }
+                let dst_addr = scratch_base + (scratch_used * scratch_stride) as u64;
+                scratch_used += 1;
+
+                let spec_ram = self.specs[new_idx].ram_bytes();
+                let total_bytes = self.specs[new_idx].total_bytes() as u64;
+                let mut ram_source = self.states[new_idx].ram;
+                // Always cache SSD misses in RAM so accepted drafts and
+                // recurring experts are not re-read from SSD on later rounds.
+                if ram_source.is_none() && spec_ram > 0 {
+                    if let Some(range) =
+                        self.allocate_ram(spec_ram, &protected_ram, stream)?
+                    {
+                        if self.cfg.dry_run {
+                            self.stats.ssd_reads += 2;
+                            self.stats.ssd_bytes += total_bytes;
+                        } else {
+                            self.read_expert_into_ram(new_idx, range, stream)?;
+                        }
+                        self.states[new_idx].ram = Some(range);
+                        protected_ram.insert(new_idx);
+                        ram_source = Some(range);
+                    }
+                }
+                if self.cfg.dry_run {
+                    if ram_source.is_none() {
+                        self.stats.ssd_reads += 2;
+                        self.stats.ssd_bytes += total_bytes;
+                    }
+                    self.stats.h2d_bytes += total_bytes;
+                } else if ram_source.is_some() {
+                    self.enqueue_h2d_from_ram_to_addr(
+                        new_idx,
+                        dst_addr,
+                        down_offset,
+                        stream,
+                    )?;
+                } else {
+                    self.enqueue_h2d_from_file_to_addr(
+                        new_idx,
+                        dst_addr,
+                        down_offset,
+                        stream,
+                    )?;
+                }
+                out_ptrs.push(dst_addr);
+                self.stats.vram_loads += 1;
+            }
+        }
+
+        if !table_changes.is_empty() {
+            self.queue_table_changes(layer_pos, &table_changes, stream)?;
+        }
+        if !self.cfg.dry_run && (self.staging_busy || needs_sync) {
+            if let Some(stream) = stream {
+                stream.sync()?;
+            }
+            self.staging_busy = false;
+        }
+        self.stats.ensure_calls += 1;
+        Ok(out_ptrs)
     }
 
     fn ensure_experts_impl(

@@ -23,6 +23,7 @@
 //! are deliberate first-version choices: the router result and the expert
 //! load plan are computed on the host before the expert kernels run.
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -416,6 +417,85 @@ struct RouterPrefetch {
     pending_layer: Option<usize>,
 }
 
+/// Lazily-allocated verify-batch runtime (up to 8 candidate tokens).
+/// Reuses `NanoMoeModel::router_stream` for both overlapped batched router
+/// prefetch and miss expert copies — no extra `GpuStream` is created, and
+/// nothing here is allocated when speculative verification is not used.
+struct VerifyRuntime {
+    router_sel_dev: DeviceBuf<f32>,
+    router_prob_dev: DeviceBuf<f32>,
+    topk_probs_dev: DeviceBuf<f32>,
+    topk_ids_dev: DeviceBuf<u32>,
+    topk_ids_pinned: HostPinnedBuf,
+    topk_probs_pinned: HostPinnedBuf,
+    /// 11 slots of `verify_cap * 4` bytes: [0] combine_weights, [1..6] hit
+    /// metadata, [6..11] miss metadata.
+    meta_pinned: HostPinnedBuf,
+    router_done: GpuEvent,
+    copy_done: GpuEvent,
+    pending_router: Option<(usize, usize)>,
+    seq_idx_dev: DeviceBuf<u32>,
+    hit_group_ids_dev: DeviceBuf<u32>,
+    hit_group_offs_dev: DeviceBuf<u32>,
+    hit_group_counts_dev: DeviceBuf<u32>,
+    hit_item_token_dev: DeviceBuf<u32>,
+    hit_item_slot_dev: DeviceBuf<u32>,
+    miss_group_ids_dev: DeviceBuf<u32>,
+    miss_group_offs_dev: DeviceBuf<u32>,
+    miss_group_counts_dev: DeviceBuf<u32>,
+    miss_item_token_dev: DeviceBuf<u32>,
+    miss_item_slot_dev: DeviceBuf<u32>,
+    miss_ptrs_pinned: HostPinnedBuf,
+    miss_ptrs_dev: DeviceBuf<u64>,
+    scratch_slots: Option<DeviceBuf<u8>>,
+    scratch_stride: usize,
+    scratch_cap: usize,
+    scratch_init: bool,
+    weights_dev: DeviceBuf<f32>,
+}
+
+impl VerifyRuntime {
+    fn new(
+        n_expert: usize,
+        used: usize,
+        scratch_stride: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        let verify_cap = 8 * used;
+        let seq_idx: Vec<u32> = (0..verify_cap as u32).collect();
+        Ok(Self {
+            router_sel_dev: DeviceBuf::<f32>::alloc(8 * n_expert)?,
+            router_prob_dev: DeviceBuf::<f32>::alloc(8 * n_expert)?,
+            topk_probs_dev: DeviceBuf::<f32>::alloc(verify_cap)?,
+            topk_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            topk_ids_pinned: HostPinnedBuf::alloc(verify_cap * 4, false)?,
+            topk_probs_pinned: HostPinnedBuf::alloc(verify_cap * 4, false)?,
+            meta_pinned: HostPinnedBuf::alloc(11 * verify_cap * 4, false)?,
+            router_done: GpuEvent::new()?,
+            copy_done: GpuEvent::new()?,
+            pending_router: None,
+            seq_idx_dev: gpu::upload_slice_pinned(&seq_idx, Some(stream))?,
+            hit_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            hit_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            hit_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            hit_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            hit_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            miss_ptrs_pinned: HostPinnedBuf::alloc(verify_cap * 8, false)?,
+            miss_ptrs_dev: DeviceBuf::<u64>::alloc(verify_cap)?,
+            scratch_slots: None,
+            scratch_stride,
+            scratch_cap: 0,
+            scratch_init: false,
+            weights_dev: DeviceBuf::<f32>::alloc(verify_cap)?,
+        })
+    }
+}
+
 /// The routed-expert model: per-layer slot pools plus shared scratch buffers.
 pub struct NanoMoeModel {
     pub cfg: NanoConfig,
@@ -463,6 +543,10 @@ pub struct NanoMoeModel {
     /// stay alive until the asynchronous H2D copy has been ordered; the next
     /// MoE layer's router sync happens before it is overwritten.
     cpu_down_host: HostPinnedBuf,
+    /// Lazily-allocated speculative verify scratch (remains `None` when MTP is off).
+    verify: Option<VerifyRuntime>,
+    /// Maximum expert slot stride across MoE layers, for lazy verify scratch.
+    verify_scratch_stride: usize,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -867,6 +951,7 @@ impl NanoMoeModel {
         let combine_weights_dev = DeviceBuf::<f32>::alloc(used)?;
         let cpu_down_host =
             HostPinnedBuf::alloc(used * d * std::mem::size_of::<f32>(), false)?;
+        let verify_scratch_stride = slot_strides.iter().copied().max().unwrap_or(0);
         Ok(Self {
             cfg,
             layers,
@@ -894,6 +979,8 @@ impl NanoMoeModel {
             force_resident_misses: 0,
             expert_graphs: (0..n_layer).map(|_| None).collect(),
             cpu_down_host,
+            verify: None,
+            verify_scratch_stride,
         })
     }
 
@@ -2493,6 +2580,668 @@ impl NanoMoeModel {
         Ok(out)
     }
 
+    /// Drain the shared router/copy stream used by speculative verification.
+    /// Called on verify error cleanup before discarding deferred observations.
+    pub fn sync_verify_copy(&mut self) -> Result<(), String> {
+        if let Some(v) = self.verify.as_mut() {
+            v.pending_router = None;
+            self.router_stream.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Launch the batched speculative-verify router + pinned D2H on
+    /// `router_stream` right after `read_moe_shortcut`, overlapping it with
+    /// GDP/Sparse attention on the main compute stream.
+    pub fn launch_verify_router_prefetch(
+        &mut self,
+        layer: usize,
+        routed: &DeviceBuf<f32>,
+        tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let n_expert = self.cfg.n_expert;
+        let used = self.cfg.n_expert_used;
+        let bias_on_logits = self.cfg.router_bias_on_logits;
+        if tokens == 0 || tokens > 8 {
+            return Err(format!(
+                "launch_verify_router_prefetch expects 1..=8 tokens, got {tokens}"
+            ));
+        }
+        if routed.len() < tokens * n_embd {
+            return Err(format!(
+                "layer {layer}: verify router input needs {} values",
+                tokens * n_embd
+            ));
+        }
+        if self.verify.is_none() {
+            self.verify = Some(VerifyRuntime::new(
+                n_expert,
+                used,
+                self.verify_scratch_stride,
+                stream,
+            )?);
+        }
+        let l = self
+            .layers
+            .get(layer)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a MoE layer"))?;
+        let v = self.verify.as_mut().unwrap();
+        let total_items = tokens * used;
+
+        self.router_start_event.record(Some(stream))?;
+        self.router_start_event.wait_on_stream(&self.router_stream)?;
+        gpu::nano_moe_router_batch_fast_f32(
+            routed,
+            &l.gate,
+            &l.bias,
+            &mut v.router_sel_dev,
+            &mut v.router_prob_dev,
+            &mut v.topk_probs_dev,
+            &mut v.topk_ids_dev,
+            tokens,
+            n_embd,
+            n_expert,
+            used,
+            bias_on_logits,
+            Some(&self.router_stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            v.topk_ids_pinned.as_mut_ptr() as *mut c_void,
+            v.topk_ids_dev.device_ptr() as *const c_void,
+            total_items * 4,
+            Some(&self.router_stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            v.topk_probs_pinned.as_mut_ptr() as *mut c_void,
+            v.topk_probs_dev.device_ptr() as *const c_void,
+            total_items * 4,
+            Some(&self.router_stream),
+        )?;
+        v.router_done.record(Some(&self.router_stream))?;
+        v.pending_router = Some((layer, tokens));
+        Ok(())
+    }
+
+    /// Exact multi-token MoE layer for speculative verification (1..=8 tokens).
+    /// Runs the shared expert, latent_down, latent_up and routed_norm once
+    /// across all tokens, groups routed experts by expert id so each unique
+    /// expert is loaded and read from VRAM once, and preserves exact per-token
+    /// Q8_K integer-dot arithmetic so outputs are bitwise equal to sequential
+    /// `moe_layer`.
+    pub fn moe_layer_verify(
+        &mut self,
+        gpu: &NanoGpuModel,
+        layer: usize,
+        x_shared: &DeviceBuf<f32>,
+        routed: &DeviceBuf<f32>,
+        tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        self.moe_layer_verify_timed(gpu, layer, x_shared, routed, tokens, stream, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_layer_verify_timed(
+        &mut self,
+        gpu: &NanoGpuModel,
+        layer: usize,
+        x_shared: &DeviceBuf<f32>,
+        routed: &DeviceBuf<f32>,
+        tokens: usize,
+        stream: &GpuStream,
+        mut timing: Option<&mut MoeTimings>,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let measure = timing.is_some();
+        let t_layer = Instant::now();
+        let mut tm = MoeTimings::default();
+        let cfg = self.cfg.clone();
+        let n_embd = cfg.n_embd;
+        let n_expert = cfg.n_expert;
+        let used = cfg.n_expert_used;
+        let d = cfg.moe_latent_size;
+        if tokens == 0 || tokens > 8 {
+            return Err(format!(
+                "moe_layer_verify expects 1..=8 tokens, got {tokens}"
+            ));
+        }
+        if self.layers.get(layer).and_then(|l| l.as_ref()).is_none() {
+            return Err(format!("layer {layer} is not a MoE layer"));
+        }
+        if routed.len() < tokens * n_embd || x_shared.len() < tokens * n_embd {
+            return Err(format!(
+                "layer {layer}: verify MoE inputs need {} values",
+                tokens * n_embd
+            ));
+        }
+
+        // 1. Ensure the batched router has been launched on `router_stream`.
+        //    When `forward_verify_impl` called `launch_verify_router_prefetch`
+        //    before attention/GDP, the router + D2H is already in flight or
+        //    finished on `router_stream`.
+        let prefetched = self
+            .verify
+            .as_ref()
+            .and_then(|v| v.pending_router)
+            == Some((layer, tokens));
+        if !prefetched {
+            self.launch_verify_router_prefetch(layer, routed, tokens, stream)?;
+        }
+
+        let total_items = tokens * used;
+        let f = cfg.n_ff_exp[layer];
+        let up_blocks = d / 256;
+        let down_blocks = f / 256;
+
+        // Overlap independent GPU work (shared expert + latent_down + Q8_K
+        // quantization) with CPU router wait, grouping, and warehouse loads.
+        let mut out = gpu.shared_expert(layer, x_shared, tokens, true, stream)?;
+        let mut q8_latent =
+            DeviceBuf::<u8>::alloc(tokens * up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
+        {
+            let l = self.layers[layer].as_ref().unwrap();
+            let mut latent = DeviceBuf::<f32>::alloc(tokens * d)?;
+            quant_matmul_q8_1_consistent(
+                routed,
+                &l.latent_down,
+                &mut latent,
+                tokens,
+                d,
+                n_embd,
+                stream,
+            )?;
+            gpu::nano_moe_quantize_q8k_warp_f32(
+                &latent,
+                &mut q8_latent,
+                tokens * up_blocks,
+                Some(stream),
+            )?;
+        }
+
+        // Wait only for the router + D2H event on `router_stream` (NOT for
+        // shared_expert / latent_down on `stream`).  Because `router_stream`
+        // waited on `router_start_event` recorded after layer `L-1`'s miss
+        // experts, completing `router_done` also guarantees layer `L-1`'s
+        // scratch reads and miss H2D/D2H transfers are completely finished.
+        let t_rwait = Instant::now();
+        {
+            let v = self.verify.as_mut().unwrap();
+            v.pending_router = None;
+            v.router_done.synchronize()?;
+        }
+        if measure {
+            tm.router_s += t_rwait.elapsed().as_secs_f64();
+        }
+
+        let groups = {
+            let v = self.verify.as_ref().unwrap();
+            let ids: &[u32] = unsafe {
+                std::slice::from_raw_parts(
+                    v.topk_ids_pinned.as_ptr() as *const u32,
+                    total_items,
+                )
+            };
+            let probs: &[f32] = unsafe {
+                std::slice::from_raw_parts(
+                    v.topk_probs_pinned.as_ptr() as *const f32,
+                    total_items,
+                )
+            };
+            group_verify_experts(
+                ids,
+                probs,
+                tokens,
+                used,
+                n_expert,
+                cfg.expert_weights_norm,
+                cfg.expert_weights_scale,
+            )?
+        };
+
+        // Split grouped experts into already-resident VRAM hits vs misses so
+        // hit experts start executing on `stream` immediately while miss
+        // experts load asynchronously on `router_stream`!
+        let (hit, miss) = split_verify_groups_by_residency(
+            &groups,
+            |eid| {
+                self.warehouse
+                    .is_vram_resident(layer as u32, eid)
+                    .unwrap_or(false)
+            },
+        );
+
+        let verify_cap = 8 * used;
+        let stride_bytes = verify_cap * 4;
+
+        // Upload combine weights (used after hit + miss down projections).
+        {
+            let v = self.verify.as_mut().unwrap();
+            let meta_base = v.meta_pinned.as_mut_ptr();
+            let meta_ptr = v.meta_pinned.as_ptr();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    groups.combine_weights.as_ptr() as *const u8,
+                    meta_base,
+                    total_items * 4,
+                );
+            }
+            gpu::memcpy_h2d_async(
+                v.weights_dev.device_ptr_mut() as *mut c_void,
+                meta_ptr as *const c_void,
+                total_items * 4,
+                Some(stream),
+            )?;
+        }
+
+        let mut down_out = DeviceBuf::<f32>::alloc(total_items * d)?;
+        let mut hit_up_keep: Option<DeviceBuf<f32>> = None;
+        let mut hit_q8_keep: Option<DeviceBuf<u8>> = None;
+
+        // 2. Launch already-resident hit experts on `stream` immediately,
+        //    overlapping with warehouse miss loads on `router_stream`.
+        if !hit.group_expert_ids.is_empty() {
+            let n_hit_groups = hit.group_expert_ids.len();
+            let n_hit_items = hit.item_token.len();
+            {
+                let v = self.verify.as_mut().unwrap();
+                let meta_base = v.meta_pinned.as_mut_ptr();
+                let meta_ptr = v.meta_pinned.as_ptr();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        hit.group_expert_ids.as_ptr() as *const u8,
+                        meta_base.add(stride_bytes),
+                        n_hit_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        hit.group_offsets.as_ptr() as *const u8,
+                        meta_base.add(2 * stride_bytes),
+                        n_hit_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        hit.group_counts.as_ptr() as *const u8,
+                        meta_base.add(3 * stride_bytes),
+                        n_hit_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        hit.item_token.as_ptr() as *const u8,
+                        meta_base.add(4 * stride_bytes),
+                        n_hit_items * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        hit.item_out_slot.as_ptr() as *const u8,
+                        meta_base.add(5 * stride_bytes),
+                        n_hit_items * 4,
+                    );
+                }
+                gpu::memcpy_h2d_async(
+                    v.hit_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(stride_bytes) } as *const c_void,
+                    n_hit_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.hit_group_offs_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(2 * stride_bytes) } as *const c_void,
+                    n_hit_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.hit_group_counts_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(3 * stride_bytes) } as *const c_void,
+                    n_hit_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.hit_item_token_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(4 * stride_bytes) } as *const c_void,
+                    n_hit_items * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.hit_item_slot_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(5 * stride_bytes) } as *const c_void,
+                    n_hit_items * 4,
+                    Some(stream),
+                )?;
+            }
+
+            let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
+            let l = self.layers[layer].as_ref().unwrap();
+            let v = self.verify.as_ref().unwrap();
+            let mut hit_up = DeviceBuf::<f32>::alloc(n_hit_items * f)?;
+            gpu::nano_moe_expert_dot_grouped_f32(
+                &q8_latent,
+                table_dev,
+                &v.hit_group_ids_dev,
+                &v.hit_group_offs_dev,
+                &v.hit_group_counts_dev,
+                &v.hit_item_token_dev,
+                &v.seq_idx_dev,
+                &mut hit_up,
+                n_hit_groups,
+                n_hit_items,
+                f,
+                up_blocks,
+                l.up_dtype.to_u32(),
+                l.up_dtype.type_size_bytes(),
+                0,
+                n_expert,
+                Some(stream),
+            )?;
+            let mut hit_q8 = DeviceBuf::<u8>::alloc(
+                n_hit_items * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
+            )?;
+            gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                &hit_up,
+                &mut hit_q8,
+                n_hit_items * down_blocks,
+                Some(stream),
+            )?;
+            gpu::nano_moe_expert_dot_grouped_f32(
+                &hit_q8,
+                table_dev,
+                &v.hit_group_ids_dev,
+                &v.hit_group_offs_dev,
+                &v.hit_group_counts_dev,
+                &v.seq_idx_dev,
+                &v.hit_item_slot_dev,
+                &mut down_out,
+                n_hit_groups,
+                n_hit_items,
+                d,
+                down_blocks,
+                l.down_dtype.to_u32(),
+                l.down_dtype.type_size_bytes(),
+                l.down_offset,
+                n_expert,
+                Some(stream),
+            )?;
+            hit_up_keep = Some(hit_up);
+            hit_q8_keep = Some(hit_q8);
+        }
+
+        // Lazily allocate a small shared VRAM scratch pool (40 slots, ~77 MiB,
+        // reused layer-by-layer) on the first verify call so cold/draft-only
+        // misses stream cleanly without evicting hot experts or issuing D2H.
+        {
+            let v = self.verify.as_mut().unwrap();
+            if !v.scratch_init {
+                v.scratch_init = true;
+                const WANT_SCRATCH_SLOTS: usize = 40;
+                const MIN_HEADROOM: usize = 128 * 1024 * 1024;
+                if v.scratch_stride > 0 {
+                    let need = WANT_SCRATCH_SLOTS * v.scratch_stride;
+                    let can_alloc = gpu::free_mem_bytes(0)
+                        .map(|free| free >= need + MIN_HEADROOM)
+                        .unwrap_or(false);
+                    if can_alloc {
+                        if let Ok(buf) = DeviceBuf::<u8>::alloc(need) {
+                            v.scratch_slots = Some(buf);
+                            v.scratch_cap = WANT_SCRATCH_SLOTS;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Make miss experts available on `router_stream` (now idle after
+        //    `router_done`) while recording exact per-token deferred
+        //    observations.
+        let t_copy = Instant::now();
+        let n_miss_groups = miss.group_expert_ids.len();
+        let scratch_ptrs: Option<Vec<u64>> = {
+            let v = self.verify.as_ref().unwrap();
+            let ids: &[u32] = unsafe {
+                std::slice::from_raw_parts(
+                    v.topk_ids_pinned.as_ptr() as *const u32,
+                    total_items,
+                )
+            };
+            let per_token_slices: Vec<&[u32]> = (0..tokens)
+                .map(|t| &ids[t * used..(t + 1) * used])
+                .collect();
+            let use_scratch = n_miss_groups <= v.scratch_cap && v.scratch_slots.is_some();
+            if use_scratch {
+                let scratch_base = v.scratch_slots.as_ref().unwrap().device_ptr() as u64;
+                let scratch_stride = v.scratch_stride;
+                let scratch_cap = v.scratch_cap;
+                let miss_entries: Vec<(u32, bool)> = (0..n_miss_groups)
+                    .map(|g| {
+                        let eid = miss.group_expert_ids[g];
+                        let off = miss.group_offsets[g] as usize;
+                        // `item_token` is sorted by `(eid, slot)`, so token 0
+                        // is always first if selected by accepted token 0.
+                        let promote_ok = miss.item_token[off] == 0;
+                        (eid, promote_ok)
+                    })
+                    .collect();
+                let ptrs = self.warehouse.ensure_experts_verify_scratch(
+                    layer as u32,
+                    &groups.group_expert_ids,
+                    &per_token_slices,
+                    &miss_entries,
+                    scratch_base,
+                    scratch_stride,
+                    scratch_cap,
+                    Some(&self.router_stream),
+                )?;
+                Some(ptrs)
+            } else {
+                self.warehouse.ensure_experts_verify_batch(
+                    layer as u32,
+                    &groups.group_expert_ids,
+                    &per_token_slices,
+                    Some(&self.router_stream),
+                )?;
+                None
+            }
+        };
+
+        if !miss.group_expert_ids.is_empty() {
+            {
+                let v = self.verify.as_mut().unwrap();
+                v.copy_done.record(Some(&self.router_stream))?;
+                if measure {
+                    v.copy_done.synchronize()?;
+                    tm.copy_s += t_copy.elapsed().as_secs_f64();
+                }
+                v.copy_done.wait_on_stream(stream)?;
+
+                let n_miss_items = miss.item_token.len();
+                let meta_base = v.meta_pinned.as_mut_ptr();
+                let meta_ptr = v.meta_pinned.as_ptr();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        miss.group_expert_ids.as_ptr() as *const u8,
+                        meta_base.add(6 * stride_bytes),
+                        n_miss_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        miss.group_offsets.as_ptr() as *const u8,
+                        meta_base.add(7 * stride_bytes),
+                        n_miss_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        miss.group_counts.as_ptr() as *const u8,
+                        meta_base.add(8 * stride_bytes),
+                        n_miss_groups * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        miss.item_token.as_ptr() as *const u8,
+                        meta_base.add(9 * stride_bytes),
+                        n_miss_items * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        miss.item_out_slot.as_ptr() as *const u8,
+                        meta_base.add(10 * stride_bytes),
+                        n_miss_items * 4,
+                    );
+                }
+                gpu::memcpy_h2d_async(
+                    v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
+                    n_miss_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
+                    n_miss_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
+                    n_miss_groups * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
+                    n_miss_items * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
+                    n_miss_items * 4,
+                    Some(stream),
+                )?;
+                if let Some(ptrs) = scratch_ptrs.as_ref() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptrs.as_ptr() as *const u8,
+                            v.miss_ptrs_pinned.as_mut_ptr(),
+                            n_miss_groups * 8,
+                        );
+                    }
+                    gpu::memcpy_h2d_async(
+                        v.miss_ptrs_dev.device_ptr_mut() as *mut c_void,
+                        v.miss_ptrs_pinned.as_ptr() as *const c_void,
+                        n_miss_groups * 8,
+                        Some(stream),
+                    )?;
+                }
+            }
+
+            let n_miss_items = miss.item_token.len();
+            let l = self.layers[layer].as_ref().unwrap();
+            let v = self.verify.as_ref().unwrap();
+            let (miss_table, miss_gids, miss_table_len) = if scratch_ptrs.is_some() {
+                (&v.miss_ptrs_dev, &v.seq_idx_dev, verify_cap)
+            } else {
+                (
+                    self.warehouse.layer_table_dev(layer as u32)?,
+                    &v.miss_group_ids_dev,
+                    n_expert,
+                )
+            };
+            let mut miss_up = DeviceBuf::<f32>::alloc(n_miss_items * f)?;
+            gpu::nano_moe_expert_dot_grouped_f32(
+                &q8_latent,
+                miss_table,
+                miss_gids,
+                &v.miss_group_offs_dev,
+                &v.miss_group_counts_dev,
+                &v.miss_item_token_dev,
+                &v.seq_idx_dev,
+                &mut miss_up,
+                n_miss_groups,
+                n_miss_items,
+                f,
+                up_blocks,
+                l.up_dtype.to_u32(),
+                l.up_dtype.type_size_bytes(),
+                0,
+                miss_table_len,
+                Some(stream),
+            )?;
+            let mut miss_q8 = DeviceBuf::<u8>::alloc(
+                n_miss_items * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
+            )?;
+            gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                &miss_up,
+                &mut miss_q8,
+                n_miss_items * down_blocks,
+                Some(stream),
+            )?;
+            gpu::nano_moe_expert_dot_grouped_f32(
+                &miss_q8,
+                miss_table,
+                miss_gids,
+                &v.miss_group_offs_dev,
+                &v.miss_group_counts_dev,
+                &v.seq_idx_dev,
+                &v.miss_item_slot_dev,
+                &mut down_out,
+                n_miss_groups,
+                n_miss_items,
+                d,
+                down_blocks,
+                l.down_dtype.to_u32(),
+                l.down_dtype.type_size_bytes(),
+                l.down_offset,
+                miss_table_len,
+                Some(stream),
+            )?;
+        }
+        drop(hit_up_keep);
+        drop(hit_q8_keep);
+
+        // 4. Batched combine + routed_norm + latent_up + residual add.
+        {
+            let l = self.layers[layer].as_ref().unwrap();
+            let v = self.verify.as_ref().unwrap();
+            let mut routed_result = DeviceBuf::<f32>::alloc(tokens * d)?;
+            gpu::nano_moe_combine_batch_f32(
+                &down_out,
+                &v.weights_dev,
+                &mut routed_result,
+                tokens,
+                used,
+                d,
+                Some(stream),
+            )?;
+
+            let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
+            gpu::rms_norm_f32(
+                &routed_result,
+                &l.routed_norm,
+                &mut routed_norm_out,
+                tokens,
+                d,
+                cfg.rms_eps,
+                Some(stream),
+            )?;
+
+            let mut latent_up_out = DeviceBuf::<f32>::alloc(tokens * n_embd)?;
+            quant_matmul_q8_1_consistent(
+                &routed_norm_out,
+                &l.latent_up,
+                &mut latent_up_out,
+                tokens,
+                n_embd,
+                d,
+                stream,
+            )?;
+            gpu::add_inplace_f32(&mut out, &latent_up_out, Some(stream))?;
+        }
+
+        if measure {
+            stream.sync()?;
+            let total_s = t_layer.elapsed().as_secs_f64();
+            tm.expert_s = (total_s - tm.router_s - tm.copy_s).max(0.0);
+        }
+        if let Some(sink) = timing.as_deref_mut() {
+            sink.router_s += tm.router_s;
+            sink.copy_s += tm.copy_s;
+            sink.expert_s += tm.expert_s;
+        }
+        Ok(out)
+    }
+
     /// Batched MoE layer for prompt chunks.  The router keeps the
     /// token-by-token accumulation order, experts are grouped by expert id,
     /// weights are dequantized once per group, and each group is multiplied
@@ -2919,20 +3668,150 @@ fn load_f32_tensor(
 }
 
 fn combine_weights(cfg: &NanoConfig, raw_weights: &[f32]) -> Vec<f32> {
-    if cfg.expert_weights_norm {
+    combine_weights_raw(cfg.expert_weights_norm, cfg.expert_weights_scale, raw_weights)
+}
+
+fn combine_weights_raw(norm: bool, scale: f32, raw_weights: &[f32]) -> Vec<f32> {
+    if norm {
         let mut sum = 0.0f32;
         for &w in raw_weights {
             sum += w;
         }
         let sum = sum.max(6.103515625e-5f32);
-        raw_weights
-            .iter()
-            .map(|&w| (w / sum) * cfg.expert_weights_scale)
-            .collect()
+        raw_weights.iter().map(|&w| (w / sum) * scale).collect()
     } else {
-        raw_weights
-            .iter()
-            .map(|&w| w * cfg.expert_weights_scale)
-            .collect()
+        raw_weights.iter().map(|&w| w * scale).collect()
+    }
+}
+
+struct VerifyExpertGroups {
+    group_expert_ids: Vec<u32>,
+    group_offsets: Vec<u32>,
+    group_counts: Vec<u32>,
+    item_token: Vec<u32>,
+    item_out_slot: Vec<u32>,
+    combine_weights: Vec<f32>,
+}
+
+struct VerifyGroupSubset {
+    group_expert_ids: Vec<u32>,
+    group_offsets: Vec<u32>,
+    group_counts: Vec<u32>,
+    item_token: Vec<u32>,
+    item_out_slot: Vec<u32>,
+}
+
+fn split_verify_groups_by_residency<F: Fn(u32) -> bool>(
+    groups: &VerifyExpertGroups,
+    is_resident: F,
+) -> (VerifyGroupSubset, VerifyGroupSubset) {
+    let mut hit = VerifyGroupSubset {
+        group_expert_ids: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_offsets: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_counts: Vec::with_capacity(groups.group_expert_ids.len()),
+        item_token: Vec::with_capacity(groups.item_token.len()),
+        item_out_slot: Vec::with_capacity(groups.item_out_slot.len()),
+    };
+    let mut miss = VerifyGroupSubset {
+        group_expert_ids: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_offsets: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_counts: Vec::with_capacity(groups.group_expert_ids.len()),
+        item_token: Vec::with_capacity(groups.item_token.len()),
+        item_out_slot: Vec::with_capacity(groups.item_out_slot.len()),
+    };
+    for g in 0..groups.group_expert_ids.len() {
+        let eid = groups.group_expert_ids[g];
+        let off = groups.group_offsets[g] as usize;
+        let cnt = groups.group_counts[g] as usize;
+        let dst = if is_resident(eid) { &mut hit } else { &mut miss };
+        let new_off = dst.item_token.len() as u32;
+        dst.group_expert_ids.push(eid);
+        dst.group_offsets.push(new_off);
+        dst.group_counts.push(cnt as u32);
+        dst.item_token
+            .extend_from_slice(&groups.item_token[off..off + cnt]);
+        dst.item_out_slot
+            .extend_from_slice(&groups.item_out_slot[off..off + cnt]);
+    }
+    (hit, miss)
+}
+
+fn group_verify_experts(
+    ids: &[u32],
+    probs: &[f32],
+    tokens: usize,
+    used: usize,
+    n_expert: usize,
+    weights_norm: bool,
+    weights_scale: f32,
+) -> Result<VerifyExpertGroups, String> {
+    let total = tokens * used;
+    if ids.len() < total || probs.len() < total {
+        return Err("group_verify_experts: short router output".into());
+    }
+    let mut combine_weights_all = Vec::with_capacity(total);
+    let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(total);
+    for t in 0..tokens {
+        let raw = &probs[t * used..(t + 1) * used];
+        combine_weights_all
+            .extend_from_slice(&combine_weights_raw(weights_norm, weights_scale, raw));
+        for c in 0..used {
+            let slot = (t * used + c) as u32;
+            let eid = ids[slot as usize];
+            if eid as usize >= n_expert {
+                return Err(format!("router returned out-of-range expert {eid}"));
+            }
+            entries.push((eid, t as u32, slot));
+        }
+    }
+    entries.sort_unstable_by_key(|&(eid, _, slot)| (eid, slot));
+    let mut group_expert_ids = Vec::with_capacity(total);
+    let mut group_offsets = Vec::with_capacity(total);
+    let mut group_counts = Vec::with_capacity(total);
+    let mut item_token = Vec::with_capacity(total);
+    let mut item_out_slot = Vec::with_capacity(total);
+    let mut i = 0usize;
+    while i < entries.len() {
+        let eid = entries[i].0;
+        let start = item_token.len() as u32;
+        let mut cnt = 0u32;
+        while i < entries.len() && entries[i].0 == eid {
+            item_token.push(entries[i].1);
+            item_out_slot.push(entries[i].2);
+            cnt += 1;
+            i += 1;
+        }
+        group_expert_ids.push(eid);
+        group_offsets.push(start);
+        group_counts.push(cnt);
+    }
+    Ok(VerifyExpertGroups {
+        group_expert_ids,
+        group_offsets,
+        group_counts,
+        item_token,
+        item_out_slot,
+        combine_weights: combine_weights_all,
+    })
+}
+
+#[cfg(test)]
+mod verify_group_tests {
+    use super::*;
+
+    #[test]
+    fn group_verify_experts_deduplicates_and_preserves_slots() {
+        let ids = [5u32, 2, 7, 2, 9, 5];
+        let probs = [0.6f32, 0.4, 0.5, 0.5, 0.25, 0.75];
+        let g = group_verify_experts(&ids, &probs, 3, 2, 16, true, 2.0).unwrap();
+        assert_eq!(g.group_expert_ids, vec![2, 5, 7, 9]);
+        assert_eq!(g.group_counts, vec![2, 2, 1, 1]);
+        assert_eq!(g.group_offsets, vec![0, 2, 4, 5]);
+        assert_eq!(&g.item_token[0..2], &[0, 1]);
+        assert_eq!(&g.item_out_slot[0..2], &[1, 3]);
+        assert_eq!(&g.item_token[2..4], &[0, 2]);
+        assert_eq!(&g.item_out_slot[2..4], &[0, 5]);
+        assert!((g.combine_weights[0] - 1.2).abs() < 1e-6);
+        assert!((g.combine_weights[1] - 0.8).abs() < 1e-6);
     }
 }

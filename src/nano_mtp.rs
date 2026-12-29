@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glimmer_gpu::GpuQuantMatrix;
-use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
+use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig};
 use crate::nano::sparse::{
     PREFILTER_MAX_CANDIDATES, PREFILTER_MIN_CONTEXT, PREFILTER_STRIDE,
@@ -207,6 +207,8 @@ pub struct NanoMtpModel {
     // reusable pinned + device scratch for fast drafting
     concat_pinned: HostPinnedBuf,
     concat_dev: DeviceBuf<f32>,
+    concat_done: GpuEvent,
+    concat_pending: bool,
     router_logits_dev: DeviceBuf<f32>,
     router_probs_dev: DeviceBuf<f32>,
     topk_probs_dev: DeviceBuf<f32>,
@@ -223,7 +225,7 @@ pub struct NanoMtpModel {
 
 fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_host_vec(gguf: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
@@ -449,7 +451,7 @@ impl NanoMtpModel {
             idx_proj.len(),
             idx_heads * e,
         )?;
-        let idx_proj = DeviceBuf::from_slice(&idx_proj, Some(stream))?;
+        let idx_proj = gpu::upload_slice_pinned(&idx_proj, Some(stream))?;
         let idx_k_norm_w = load_vec(&gguf, &format!("{p}indexer.k_norm.weight"), stream)?;
         let idx_k_norm_b = load_vec(&gguf, &format!("{p}indexer.k_norm.bias"), stream)?;
         let idx_q_norm_w = load_vec(&gguf, &format!("{p}indexer.q_norm.weight"), stream)?;
@@ -542,7 +544,7 @@ impl NanoMtpModel {
             )
         } else {
             let ids = if options.expert_ids.is_empty() {
-                (0..used as u32).collect::<Vec<_>>()
+                (0..n_expert as u32).collect::<Vec<_>>()
             } else {
                 options.expert_ids.clone()
             };
@@ -573,14 +575,8 @@ impl NanoMtpModel {
             (ids, gate, bias)
         };
         let n_expert_router = gate_rows.len() / e;
-        let mut gate_t = vec![0.0f32; gate_rows.len()];
-        for expert in 0..n_expert_router {
-            for j in 0..e {
-                gate_t[j * n_expert_router + expert] = gate_rows[expert * e + j];
-            }
-        }
-        let gate = DeviceBuf::from_slice(&gate_t, Some(stream))?;
-        let bias = DeviceBuf::from_slice(&bias_rows, Some(stream))?;
+        let gate = gpu::upload_slice_pinned(&gate_rows, Some(stream))?;
+        let bias = gpu::upload_slice_pinned(&bias_rows, Some(stream))?;
 
         let resident_slots = if options.calibration {
             used
@@ -606,9 +602,8 @@ impl NanoMtpModel {
                 }
             }
         }
-        let expert_up = DeviceBuf::from_slice(&host_up, Some(stream))?;
-        let expert_down = DeviceBuf::from_slice(&host_down, Some(stream))?;
-        stream.sync()?;
+        let expert_up = gpu::upload_slice_pinned(&host_up, Some(stream))?;
+        let expert_down = gpu::upload_slice_pinned(&host_down, Some(stream))?;
         drop(host_up);
         drop(host_down);
         let table_len = if options.calibration {
@@ -625,8 +620,8 @@ impl NanoMtpModel {
                     expert_down.device_ptr() as u64 + (slot * down_expert_bytes) as u64;
             }
         }
-        let up_table = DeviceBuf::from_slice(&up_ptrs, Some(stream))?;
-        let down_table = DeviceBuf::from_slice(&down_ptrs, Some(stream))?;
+        let up_table = gpu::upload_slice_pinned(&up_ptrs, Some(stream))?;
+        let down_table = gpu::upload_slice_pinned(&down_ptrs, Some(stream))?;
 
         let own_output_matrix = if options.own_output {
             let m = GpuQuantMatrix::upload(&gguf, "output.weight", stream)?;
@@ -662,6 +657,7 @@ impl NanoMtpModel {
         };
         let concat_pinned = HostPinnedBuf::alloc(2 * e * 4, false)?;
         let concat_dev = DeviceBuf::<f32>::alloc(2 * e)?;
+        let concat_done = GpuEvent::new()?;
         let router_logits_dev = DeviceBuf::<f32>::alloc(n_expert_router)?;
         let router_probs_dev = DeviceBuf::<f32>::alloc(n_expert_router)?;
         let topk_probs_dev = DeviceBuf::<f32>::alloc(used)?;
@@ -724,6 +720,8 @@ impl NanoMtpModel {
             calib_host_down,
             concat_pinned,
             concat_dev,
+            concat_done,
+            concat_pending: false,
             router_logits_dev,
             router_probs_dev,
             topk_probs_dev,
@@ -849,6 +847,10 @@ impl NanoMtpModel {
 
         let e_norm = rms_norm_host(&embed, &self.enorm_host, cfg.rms_eps);
         let h_norm = rms_norm_host(h_prev, &self.hnorm_host, cfg.rms_eps);
+        if self.concat_pending {
+            self.concat_done.synchronize()?;
+            self.concat_pending = false;
+        }
         let pinned_f32 = unsafe {
             std::slice::from_raw_parts_mut(self.concat_pinned.as_mut_ptr() as *mut f32, 2 * e)
         };
@@ -860,6 +862,8 @@ impl NanoMtpModel {
             2 * e * 4,
             Some(stream),
         )?;
+        self.concat_done.record(Some(stream))?;
+        self.concat_pending = true;
         let x_dev = qmatmul(&self.concat_dev, &self.eh_proj, e, 2 * e, stream)?;
 
         let attn_in = gpu_rms_norm(&x_dev, &self.attn_norm, e, cfg.rms_eps, stream)?;

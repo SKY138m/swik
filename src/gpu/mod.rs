@@ -3332,6 +3332,225 @@ pub fn nano_moe_router_split_f32(
     Ok(())
 }
 
+/// Coalesced multi-token MoE router for 1..=8 verify tokens.  Bitwise
+/// identical to [`nano_moe_router_f32`] while reading `gate` once across all
+/// tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_router_batch_fast_f32(
+    x: &DeviceBuf<f32>,
+    gate: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    scratch_sel: &mut DeviceBuf<f32>,
+    scratch_prob: &mut DeviceBuf<f32>,
+    topk_probs: &mut DeviceBuf<f32>,
+    topk_ids: &mut DeviceBuf<u32>,
+    tokens: usize,
+    n_embd: usize,
+    n_expert: usize,
+    used: usize,
+    bias_on_logits: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if tokens == 0
+        || tokens > 8
+        || n_embd == 0
+        || n_expert == 0
+        || n_expert > 512
+        || used == 0
+        || used > n_expert
+        || x.len() < tokens * n_embd
+        || gate.len() < n_embd * n_expert
+        || bias.len() < n_expert
+        || scratch_sel.len() < tokens * n_expert
+        || scratch_prob.len() < tokens * n_expert
+        || topk_probs.len() < tokens * used
+        || topk_ids.len() < tokens * used
+    {
+        return Err(format!(
+            "nano_moe_router_batch_fast_f32 size mismatch (tokens={tokens}, n_embd={n_embd}, n_expert={n_expert}, used={used})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_router_batch_fast_f32(
+                x.as_ptr(),
+                gate.as_ptr(),
+                bias.as_ptr(),
+                scratch_sel.as_mut_ptr(),
+                scratch_prob.as_mut_ptr(),
+                topk_probs.as_mut_ptr(),
+                topk_ids.as_mut_ptr(),
+                i32::try_from(tokens).map_err(|_| "tokens overflow")?,
+                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
+                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                bias_on_logits as i32,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_router_batch_fast_f32",
+    )
+}
+
+/// Grouped, warp-coalesced, bitwise-exact Q8_K expert dot kernel for verify
+/// batches (1..=8 tokens sharing unique experts).
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_expert_dot_grouped_f32(
+    q8_blocks: &DeviceBuf<u8>,
+    table: &DeviceBuf<u64>,
+    group_expert_ids: &DeviceBuf<u32>,
+    group_offsets: &DeviceBuf<u32>,
+    group_counts: &DeviceBuf<u32>,
+    item_q8_row: &DeviceBuf<u32>,
+    item_out_slot: &DeviceBuf<u32>,
+    out: &mut DeviceBuf<f32>,
+    n_groups: usize,
+    total_items: usize,
+    rows: usize,
+    n_blocks: usize,
+    weight_type: u32,
+    block_bytes: usize,
+    down_offset: usize,
+    n_expert: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_groups == 0
+        || total_items == 0
+        || rows == 0
+        || n_blocks == 0
+        || block_bytes == 0
+        || table.len() < n_expert
+        || group_expert_ids.len() < n_groups
+        || group_offsets.len() < n_groups
+        || group_counts.len() < n_groups
+        || item_q8_row.len() < total_items
+        || item_out_slot.len() < total_items
+        || out.len() < total_items * rows
+        || q8_blocks.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_expert_dot_grouped_f32 size mismatch (groups={n_groups}, items={total_items}, rows={rows}, blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+                q8_blocks.as_ptr(),
+                table.as_ptr(),
+                group_expert_ids.as_ptr(),
+                group_offsets.as_ptr(),
+                group_counts.as_ptr(),
+                item_q8_row.as_ptr(),
+                item_out_slot.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n_groups).map_err(|_| "n_groups overflow")?,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
+                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
+                i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_expert_dot_grouped_f32",
+    )
+}
+
+/// Batched top-k expert combine across `tokens` rows in exact choice order.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_combine_batch_f32(
+    down: &DeviceBuf<f32>,
+    weights: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    tokens: usize,
+    used: usize,
+    d: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if tokens == 0
+        || used == 0
+        || d == 0
+        || weights.len() < tokens * used
+        || down.len() < tokens * used * d
+        || out.len() < tokens * d
+    {
+        return Err(format!(
+            "nano_moe_combine_batch_f32 size mismatch (tokens={tokens}, used={used}, d={d})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_combine_batch_f32(
+                down.as_ptr(),
+                weights.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(tokens).map_err(|_| "tokens overflow")?,
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                i32::try_from(d).map_err(|_| "d overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_combine_batch_f32",
+    )
+}
+
+/// Warp-coalesced bitwise-exact Q8_K quantizer (1 warp per 256-elem block).
+pub fn nano_moe_quantize_q8k_warp_f32(
+    x: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    n_blocks: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_blocks == 0
+        || x.len() < n_blocks * 256
+        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_quantize_q8k_warp_f32 size mismatch (blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_quantize_q8k_warp_f32(
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_quantize_q8k_warp_f32",
+    )
+}
+
+/// Fused clamped `relu(16*tanh(x/16))^2` + warp-coalesced bitwise-exact Q8_K
+/// quantizer (1 warp per 256-elem block).
+pub fn nano_moe_relu_sqr_q8k_warp_f32(
+    up: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    n_blocks: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_blocks == 0
+        || up.len() < n_blocks * 256
+        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_relu_sqr_q8k_warp_f32 size mismatch (blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_relu_sqr_q8k_warp_f32(
+                up.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_relu_sqr_q8k_warp_f32",
+    )
+}
+
 /// Combine top-k expert down outputs in top-k order.
 pub fn nano_moe_combine_f32(
     down: &DeviceBuf<f32>,
