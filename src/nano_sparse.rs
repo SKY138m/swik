@@ -606,8 +606,8 @@ impl NanoSparseModel {
         let idx_heads = cfg.indexer_n_head;
         let idx_dim = cfg.indexer_head_size;
         let top_k = cfg.indexer_top_k;
-        if t == 0 || t > 8 {
-            return Err(format!("sparse layer expects 1..8 tokens, got {t}"));
+        if t == 0 || t > 16 {
+            return Err(format!("sparse layer expects 1..16 tokens, got {t}"));
         }
         if x.len() < t * e {
             return Err("sparse layer input has too few tokens".into());
@@ -819,6 +819,289 @@ impl NanoSparseModel {
             attn_out,
             update,
         })
+    }
+
+    /// Run one sparse layer for `t` tokens and return only the layer update.
+    /// Prompt chunks larger than the decode micro-batch are scored in
+    /// 16-query indexer/selection micro-chunks, then one read-only WMMA
+    /// attention launch covers the whole chunk.  The selected-cell list and
+    /// the K/V tables are only read by the attention kernel.
+    pub fn forward_prompt(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let l = self
+            .layers
+            .get(layer)
+            .and_then(|l| l.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a sparse-attention layer"))?;
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let kd = cfg.key_length;
+        let vd = cfg.value_length;
+        let idx_heads = cfg.indexer_n_head;
+        let idx_dim = cfg.indexer_head_size;
+        let top_k = cfg.indexer_top_k;
+        if t == 0 {
+            return Err("sparse prompt layer received no tokens".into());
+        }
+        if x.len() < t * e {
+            return Err("sparse prompt layer input has too few tokens".into());
+        }
+        let first_pos = cache.tokens();
+        let n_total = first_pos
+            .checked_add(t)
+            .ok_or("sparse prompt layer token count overflow")?;
+        if n_total > cache.max_tokens() {
+            return Err(format!(
+                "sparse prompt layer needs {n_total} cache tokens, capacity is {}",
+                cache.max_tokens()
+            ));
+        }
+        if n_total > cfg.context_length {
+            return Err(format!(
+                "sparse prompt layer context {n_total} exceeds model context {}",
+                cfg.context_length
+            ));
+        }
+        if n_head != 16 || kd != SPARSE_KEY_DIM || vd != SPARSE_VALUE_DIM {
+            return Err(format!(
+                "sparse prompt WMMA geometry requires 16 heads x 256, got {n_head} x {kd}/{vd}"
+            ));
+        }
+
+        let use_wmma = t >= 32;
+        let mut w_scratch = if use_wmma {
+            let max_elems = [
+                l.q.rows * l.q.cols,
+                l.k.rows * l.k.cols,
+                l.v.rows * l.v.cols,
+                l.idx_k.rows * l.idx_k.cols,
+                l.idx_q_b.rows * l.idx_q_b.cols,
+                l.output.rows * l.output.cols,
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            Some(DeviceBuf::<u16>::alloc(max_elems)?)
+        } else {
+            None
+        };
+        let q = if let Some(scratch) = w_scratch.as_mut() {
+            let mut y = DeviceBuf::<f32>::alloc(t * n_head * kd)?;
+            l.q.matmul_prompt_wmma(x, &mut y, t, scratch, Some(stream))?;
+            y
+        } else {
+            self.quant_matmul(x, &l.q, t, n_head * kd, e, stream)?
+        };
+        let k = if let Some(scratch) = w_scratch.as_mut() {
+            let mut y = DeviceBuf::<f32>::alloc(t * kd)?;
+            l.k.matmul_prompt_wmma(x, &mut y, t, scratch, Some(stream))?;
+            y
+        } else {
+            self.quant_matmul(x, &l.k, t, kd, e, stream)?
+        };
+        let v = if let Some(scratch) = w_scratch.as_mut() {
+            let mut y = DeviceBuf::<f32>::alloc(t * vd)?;
+            l.v.matmul_prompt_wmma(x, &mut y, t, scratch, Some(stream))?;
+            y
+        } else {
+            self.quant_matmul(x, &l.v, t, vd, e, stream)?
+        };
+        let idx_k_raw = if let Some(scratch) = w_scratch.as_mut() {
+            let mut y = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+            l.idx_k
+                .matmul_prompt_wmma(x, &mut y, t, scratch, Some(stream))?;
+            y
+        } else {
+            self.quant_matmul(x, &l.idx_k, t, idx_dim, e, stream)?
+        };
+        let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        gpu::nano_sparse_layernorm_f32(
+            &idx_k_raw,
+            &l.idx_k_norm_w,
+            &l.idx_k_norm_b,
+            &mut idx_k,
+            t,
+            idx_dim,
+            cfg.layer_norm_eps,
+            Some(stream),
+        )?;
+        cache.append_device(&k, &v, &idx_k, stream)?;
+        if cache.tokens() != n_total {
+            return Err("sparse prompt cache did not advance by the requested tokens".into());
+        }
+
+        let mut nsel_host = Vec::with_capacity(t);
+        for i in 0..t {
+            nsel_host.push(((first_pos + i + 1).min(top_k)) as i32);
+        }
+        let nsel_dev = DeviceBuf::from_slice(&nsel_host, Some(stream))?;
+        let mut selected = DeviceBuf::<u32>::alloc(t * top_k)?;
+        let indexer_active = n_total > top_k;
+        let any_dense = first_pos + 1 <= top_k;
+        if indexer_active {
+            let mut q_norm = DeviceBuf::<f32>::alloc(t * e)?;
+            gpu::nano_sparse_layernorm_f32(
+                x,
+                &l.idx_q_norm_w,
+                &l.idx_q_norm_b,
+                &mut q_norm,
+                t,
+                e,
+                cfg.layer_norm_eps,
+                Some(stream),
+            )?;
+            let iq = if let Some(scratch) = w_scratch.as_mut() {
+                let mut y = DeviceBuf::<f32>::alloc(t * idx_heads * idx_dim)?;
+                l.idx_q_b
+                    .matmul_prompt_wmma(&q_norm, &mut y, t, scratch, Some(stream))?;
+                y
+            } else {
+                self.quant_matmul(
+                    &q_norm,
+                    &l.idx_q_b,
+                    t,
+                    idx_heads * idx_dim,
+                    e,
+                    stream,
+                )?
+            };
+            let mut iw = DeviceBuf::<f32>::alloc(t * idx_heads)?;
+            gpu::matmul_f32(x, &l.idx_proj, &mut iw, t, idx_heads, e, Some(stream))?;
+
+            for start in (0..t).step_by(16) {
+                let mb = (t - start).min(16);
+                let mut iq_sub = DeviceBuf::<f32>::alloc(mb * idx_heads * idx_dim)?;
+                gpu::memcpy_d2d(
+                    &mut iq_sub,
+                    0,
+                    &iq,
+                    start * idx_heads * idx_dim,
+                    mb * idx_heads * idx_dim,
+                    Some(stream),
+                )?;
+                let mut iw_sub = DeviceBuf::<f32>::alloc(mb * idx_heads)?;
+                gpu::memcpy_d2d(
+                    &mut iw_sub,
+                    0,
+                    &iw,
+                    start * idx_heads,
+                    mb * idx_heads,
+                    Some(stream),
+                )?;
+                let mut scores = DeviceBuf::<f32>::alloc(mb * n_total)?;
+                gpu::nano_sparse_indexer_scores_prompt_wmma_f32(
+                    &iq_sub,
+                    &iw_sub,
+                    cache.idx_table(),
+                    &mut scores,
+                    mb,
+                    n_total,
+                    n_total,
+                    cache.chunk_size(),
+                    self.indexer_scale,
+                    Some(stream),
+                )?;
+                let allowed_host: Vec<i32> = (0..mb)
+                    .map(|i| (first_pos + start + i + 1) as i32)
+                    .collect();
+                let nsel_sub_host: Vec<i32> = (0..mb)
+                    .map(|i| ((first_pos + start + i + 1).min(top_k)) as i32)
+                    .collect();
+                let allowed_dev = DeviceBuf::from_slice(&allowed_host, Some(stream))?;
+                let nsel_sub_dev = DeviceBuf::from_slice(&nsel_sub_host, Some(stream))?;
+                let mut selected_sub = DeviceBuf::<u32>::alloc(mb * top_k)?;
+                if first_pos + 1 > PREFILTER_MIN_CONTEXT {
+                    let capacity = PREFILTER_MAX_CANDIDATES;
+                    let mut candidate_keys = DeviceBuf::<u64>::alloc(mb * capacity)?;
+                    gpu::nano_sparse_topk_prefilter_f32(
+                        &scores,
+                        Some(&allowed_dev),
+                        0,
+                        &mut candidate_keys,
+                        capacity,
+                        &mut selected_sub,
+                        mb,
+                        n_total,
+                        top_k,
+                        PREFILTER_STRIDE,
+                        None,
+                        Some(stream),
+                    )?;
+                } else {
+                    gpu::nano_sparse_topk_f32(
+                        &scores,
+                        Some(&allowed_dev),
+                        0,
+                        &mut selected_sub,
+                        mb,
+                        n_total,
+                        top_k,
+                        Some(stream),
+                    )?;
+                }
+                if any_dense {
+                    gpu::nano_sparse_fill_dense_indices_u32(
+                        Some(&nsel_sub_dev),
+                        0,
+                        &mut selected_sub,
+                        mb,
+                        top_k,
+                        top_k,
+                        Some(stream),
+                    )?;
+                }
+                gpu::memcpy_d2d(
+                    &mut selected,
+                    start * top_k,
+                    &selected_sub,
+                    0,
+                    mb * top_k,
+                    Some(stream),
+                )?;
+            }
+        } else if any_dense {
+            gpu::nano_sparse_fill_dense_indices_u32(
+                Some(&nsel_dev),
+                0,
+                &mut selected,
+                t,
+                top_k,
+                top_k,
+                Some(stream),
+            )?;
+        }
+
+        let mut attn_out = DeviceBuf::<f32>::alloc(t * n_head * vd)?;
+        let scale_log2 = self.attention_scale * std::f32::consts::LOG2_E;
+        gpu::nano_sparse_prompt_attention_f32(
+            &q,
+            &selected,
+            &nsel_dev,
+            cache.k_table(),
+            cache.v_table(),
+            &mut attn_out,
+            t,
+            n_head,
+            top_k,
+            cache.chunk_size(),
+            scale_log2,
+            Some(stream),
+        )?;
+        if let Some(scratch) = w_scratch.as_mut() {
+            let mut y = DeviceBuf::<f32>::alloc(t * e)?;
+            l.output
+                .matmul_prompt_wmma(&attn_out, &mut y, t, scratch, Some(stream))?;
+            Ok(y)
+        } else {
+            self.quant_matmul(&attn_out, &l.output, t, e, n_head * vd, stream)
+        }
     }
 
     /// Run one sparse layer for `t` tokens and return only the layer update.

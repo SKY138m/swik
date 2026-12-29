@@ -23,7 +23,7 @@ use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
-use crate::nano_moe::{MoeTimings, NanoMoeModel, OverlapTimings};
+use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
 
@@ -418,6 +418,237 @@ impl NanoFullModel {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
         moe.end_token();
+        Ok(FullStep {
+            next_token,
+            logits,
+            timings,
+        })
+    }
+
+    /// Batched prompt chunk.  All tokens in `tokens` pass through the
+    /// model one layer at a time; GDP `long_batch` and sparse attention keep
+    /// their batch state, while MoE uses grouped IU8 WMMA over the union of
+    /// selected experts.  Only the final token's next-token/logits are
+    /// returned.  Token use counters and the prompt-boundary replan
+    /// are not updated by this path.
+    pub fn forward_prompt_chunk(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        want_next: bool,
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullStep, String> {
+        let n_tokens = tokens.len();
+        if n_tokens == 0 {
+            return Err("forward_prompt_chunk: empty token chunk".into());
+        }
+        let cfg = self.cfg.clone();
+        let n_embd = cfg.n_embd;
+        let n_stream = cfg.hyper_connections;
+        if self.state.pos >= self.max_tokens
+            || self.state.pos.saturating_add(n_tokens) > self.max_tokens
+        {
+            return Err(format!(
+                "prompt positions {}+{} exceed allocated max_tokens {}",
+                self.state.pos, n_tokens, self.max_tokens
+            ));
+        }
+        if self.state.pos.saturating_add(n_tokens) > cfg.context_length {
+            return Err(format!(
+                "prompt positions {}+{} exceed model context {}",
+                self.state.pos, n_tokens, cfg.context_length
+            ));
+        }
+        if self.state.kv.tokens() != self.state.pos {
+            return Err(format!(
+                "sparse cache has {} tokens but model position is {}",
+                self.state.kv.tokens(),
+                self.state.pos
+            ));
+        }
+
+        let NanoFullModel {
+            cpu,
+            gpu,
+            gdp,
+            sparse,
+            moe,
+            state,
+            next_idx_dev,
+            ..
+        } = self;
+
+        if timing {
+            stream.sync()?;
+        }
+        let token_start = Instant::now();
+        let mut timings = FullTimings::default();
+
+        // Host embedding lookup for the whole chunk, then one H2D transfer.
+        let t0 = Instant::now();
+        let mut host_streams =
+            Vec::with_capacity(n_tokens * n_stream * n_embd);
+        for &token in tokens {
+            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            for _ in 0..n_stream {
+                host_streams.extend_from_slice(&emb);
+            }
+        }
+        let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+        if timing {
+            stream.sync()?;
+            timings.other_s += t0.elapsed().as_secs_f64();
+        }
+
+        let used = cfg.n_expert_used;
+        let mut selected = vec![0u32; n_tokens * cfg.n_layer * used];
+        for il in 0..cfg.n_layer {
+            let shortcut = if cfg.is_moe(il) {
+                Some(gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?)
+            } else {
+                None
+            };
+
+            let attn_start = Instant::now();
+            let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
+            let update = if cfg.is_gdp(il) {
+                let gdp_state = state
+                    .gdp
+                    .get_mut(il)
+                    .and_then(|st| st.as_mut())
+                    .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
+                gdp.long_batch_prompt(il, &attn_x, n_tokens, gdp_state, stream)?
+            } else {
+                let cache = state
+                    .kv
+                    .layer_mut(il)
+                    .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
+                if n_tokens <= 16 {
+                    sparse.forward(il, &attn_x, n_tokens, cache, stream)?
+                } else {
+                    sparse.forward_prompt(il, &attn_x, n_tokens, cache, stream)?
+                }
+            };
+            streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
+            if timing {
+                stream.sync()?;
+                let dt = attn_start.elapsed().as_secs_f64();
+                if cfg.is_gdp(il) {
+                    timings.gdp_s += dt;
+                } else {
+                    timings.attention_s += dt;
+                }
+            }
+
+            if cfg.has_ffn(il) {
+                if cfg.is_moe(il) {
+                    let shortcut_ref = shortcut
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+                    let t0 = Instant::now();
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                    let mut batch_timings = BatchMoeTimings::default();
+                    let ffn_update = moe.moe_layer_batch(
+                        gpu,
+                        il,
+                        &ffn_x,
+                        shortcut_ref,
+                        n_tokens,
+                        stream,
+                        Some(selected.as_mut_slice()),
+                        cfg.n_layer,
+                        if timing { Some(&mut batch_timings) } else { None },
+                    )?;
+                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    if timing {
+                        stream.sync()?;
+                        timings.router_s += batch_timings.router_s;
+                        timings.copy_s += batch_timings.load_s;
+                        timings.experts_s +=
+                            batch_timings.expert_s + batch_timings.shared_s + batch_timings.combine_s;
+                        timings.other_s += batch_timings.other_s;
+                        let measured = batch_timings.router_s
+                            + batch_timings.shared_s
+                            + batch_timings.load_s
+                            + batch_timings.expert_s
+                            + batch_timings.combine_s
+                            + batch_timings.other_s;
+                        let wall = t0.elapsed().as_secs_f64();
+                        timings.experts_s += (wall - measured).max(0.0);
+                    }
+                } else {
+                    let t0 = Instant::now();
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                    let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
+                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    if timing {
+                        stream.sync()?;
+                        timings.other_s += t0.elapsed().as_secs_f64();
+                    }
+                }
+            }
+        }
+
+        // Advance the count clock token by token, after the grouped
+        // computation.  Each token's layer selections are now in `selected`.
+        for token in 0..n_tokens {
+            moe.begin_token();
+            for il in 0..cfg.n_layer {
+                if cfg.is_moe(il) {
+                    let off = (token * cfg.n_layer + il) * used;
+                    moe.observe_prompt_selections(il, &selected[off..off + used]);
+                }
+            }
+            moe.end_token();
+        }
+
+        let mut next_token = None;
+        let mut logits = None;
+        if want_next || want_logits {
+            let t0 = Instant::now();
+            let one = n_stream * n_embd;
+            let mut last_streams = DeviceBuf::<f32>::alloc(one)?;
+            gpu::memcpy_d2d(
+                &mut last_streams,
+                0,
+                &streams,
+                (n_tokens - 1) * one,
+                one,
+                Some(stream),
+            )?;
+            let result_norm = gpu.read_head(&last_streams, 1, false, stream)?;
+            let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
+            if want_next {
+                gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
+                let ids = next_idx_dev.to_vec(Some(stream))?;
+                next_token = Some(ids[0] as u32);
+            }
+            if want_logits {
+                logits = Some(logits_dev.to_vec(Some(stream))?);
+            }
+            if timing {
+                stream.sync()?;
+                timings.output_s += t0.elapsed().as_secs_f64();
+            }
+        }
+        state.pos += n_tokens;
+        if state.kv.tokens() != state.pos {
+            return Err(format!(
+                "batch prompt left sparse cache at {} tokens, model position {}",
+                state.kv.tokens(),
+                state.pos
+            ));
+        }
+        if timing {
+            timings.total_s = token_start.elapsed().as_secs_f64();
+            let accounted = timings.accounted();
+            if timings.total_s > accounted {
+                timings.other_s += timings.total_s - accounted;
+            }
+        } else {
+            timings.total_s = token_start.elapsed().as_secs_f64();
+        }
         Ok(FullStep {
             next_token,
             logits,

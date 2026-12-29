@@ -43,6 +43,8 @@ int32_t my_hip_malloc(void** ptr_out, size_t bytes);
 int32_t my_hip_free(void* ptr);
 int32_t my_hip_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, void* stream);
 int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, void* stream);
+int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void* stream);
+int32_t my_hip_wmma_gfx12_supported();
 
 int32_t my_hip_stream_create(void** stream_out);
 int32_t my_hip_stream_destroy(void* stream);
@@ -882,6 +884,7 @@ int32_t my_hip_nano_gdp_prep_f32(
     int32_t      h,
     float        l2_eps,
     float        decay_min,
+    int32_t      parallel,
     void*        stream
 );
 
@@ -1015,6 +1018,39 @@ int32_t my_hip_nano_sparse_attention_f32(
     int32_t index_stride,
     int32_t chunk_size,
     float scale,
+    void* stream
+);
+
+/// Read-only prompt attention over the selected cells (RDNA4 WMMA, 16 query
+/// heads, one 256-wide KV head).  `indices` is [queries][index_stride] and
+/// `n_selected[queries]` gives each query's selected-cell count.
+int32_t my_hip_nano_sparse_prompt_attention_f32(
+    const float* q,
+    const uint32_t* indices,
+    const int32_t* n_selected,
+    const uint64_t* k_table,
+    const uint64_t* v_table,
+    float* out,
+    int32_t queries,
+    int32_t n_head,
+    int32_t index_stride,
+    int32_t chunk_size,
+    float scale_log2,
+    void* stream
+);
+
+/// Read-only WMMA indexer scores for one 16-query tile.  `scores` is
+/// [queries][score_stride]; `idx_table` is the FP16 indexer-key chunk table.
+int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
+    const float* iq,
+    const float* iw,
+    const uint64_t* idx_table,
+    float* scores,
+    int32_t queries,
+    int32_t score_stride,
+    int32_t n_total,
+    int32_t chunk_size,
+    float indexer_scale,
     void* stream
 );
 
@@ -1386,6 +1422,50 @@ int32_t my_hip_compact_rows_f32(
     int32_t        n_keep,
     int32_t        row_len,
     void*          stream
+);
+
+/// Batch router for prompt chunks.  One block per token; exact
+/// per-token accumulation order matches my_hip_nano_moe_router_f32.
+int32_t my_hip_nano_moe_router_batch_f32(
+    const float* x,
+    const float* gate,
+    const float* bias,
+    float* topk_probs,
+    uint32_t* topk_ids,
+    int32_t tokens,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits,
+    void* stream
+);
+
+/// Gather rows selected by indices: dst[row] = src[indices[row]].
+int32_t my_hip_nano_moe_gather_rows_f32(
+    const float* src,
+    const uint32_t* indices,
+    float* dst,
+    int32_t rows,
+    int32_t cols,
+    void* stream
+);
+
+/// Add scaled rows into token-major output: dst[index[row]] += src[row]*weight[row].
+int32_t my_hip_nano_moe_scatter_add_scaled_rows_f32(
+    const float* src,
+    const uint32_t* indices,
+    const float* weights,
+    float* dst,
+    int32_t rows,
+    int32_t cols,
+    void* stream
+);
+
+/// Zero an F32 buffer.
+int32_t my_hip_nano_moe_zero_f32(
+    float* out,
+    int32_t n,
+    void* stream
 );
 
 #ifdef __cplusplus

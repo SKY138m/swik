@@ -28,6 +28,23 @@ int32_t my_hip_mem_free(size_t* free_bytes_out) {
     return static_cast<int32_t>(hipMemGetInfo(free_bytes_out, &total));
 }
 
+int32_t my_hip_wmma_gfx12_supported() {
+    static int32_t cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        hipDeviceProp_t prop;
+        memset(&prop, 0, sizeof(prop));
+        int32_t ok = 0;
+        if (hipGetDevice(&dev) == hipSuccess &&
+            hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            ok = (strncmp(prop.gcnArchName, "gfx1200", 7) == 0 ||
+                  strncmp(prop.gcnArchName, "gfx1201", 7) == 0) ? 1 : 0;
+        }
+        cached = ok;
+    }
+    return cached;
+}
+
 int32_t my_hip_pci_bus_id(int32_t device_id, char* buf, int32_t len) {
     return static_cast<int32_t>(hipDeviceGetPCIBusId(buf, len, device_id));
 }
@@ -144,6 +161,18 @@ int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, voi
         );
     }
     return static_cast<int32_t>(hipMemcpy(dst_host, src_dev, bytes, hipMemcpyDeviceToHost));
+}
+
+int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void* stream) {
+    if (bytes == 0) {
+        return static_cast<int32_t>(hipSuccess);
+    }
+    if (stream) {
+        return static_cast<int32_t>(
+            hipMemcpyAsync(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice, static_cast<hipStream_t>(stream))
+        );
+    }
+    return static_cast<int32_t>(hipMemcpy(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice));
 }
 
 int32_t my_hip_stream_create(void** stream_out) {

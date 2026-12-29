@@ -32,7 +32,7 @@ use swik::warehouse::{
 const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
 
 fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--hit-timeline] [--warmup] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--hit-timeline] [--warmup] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -505,6 +505,15 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let ctx_opt = get_opt(args, "--ctx")?
         .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
         .transpose()?;
+    let prefill_chunk = match get_opt(args, "--prefill-chunk")? {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --prefill-chunk: {v}"))?,
+        None => 8192,
+    };
+    if prefill_chunk == 0 {
+        return Err("--prefill-chunk must be >= 1".into());
+    }
 
     let t_load = Instant::now();
     let cpu = NanoCpuModel::open(Path::new(&model_path))?;
@@ -542,19 +551,42 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut decode_timings = TimingAccum::new();
     let prompt_start = Instant::now();
     let mut next_token = None;
-    for (i, &token) in prompt_tokens.iter().enumerate() {
-        let last = i + 1 == prompt_tokens.len();
-        let token = u32::try_from(token).map_err(|_| "prompt token id overflows u32")?;
-        let step = model.forward_token(token, false, last, timing, &stream)?;
-        if timing {
-            prompt_timings.add(&step.timings);
+    let batch_prompt = prompt_tokens.len() > 100
+        && !has_flag(args, "--cpu-experts")
+        && !has_flag(args, "--no-prefill-batch");
+    if batch_prompt {
+        let n_chunks = prompt_tokens.len().div_ceil(prefill_chunk);
+        for (ci, part) in prompt_tokens.chunks(prefill_chunk).enumerate() {
+            let last = ci + 1 == n_chunks;
+            let part_u32: Vec<u32> = part
+                .iter()
+                .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
+                .collect::<Result<_, _>>()?;
+            let step = model.forward_prompt_chunk(&part_u32, false, last, timing, &stream)?;
+            if timing {
+                prompt_timings.add(&step.timings);
+            }
+            if last {
+                next_token = step.next_token;
+            }
         }
-        if last {
-            next_token = step.next_token;
+    } else {
+        for (i, &token) in prompt_tokens.iter().enumerate() {
+            let last = i + 1 == prompt_tokens.len();
+            let token = u32::try_from(token).map_err(|_| "prompt token id overflows u32")?;
+            let step = model.forward_token(token, false, last, timing, &stream)?;
+            if timing {
+                prompt_timings.add(&step.timings);
+            }
+            if last {
+                next_token = step.next_token;
+            }
         }
     }
     let prompt_secs = prompt_start.elapsed().as_secs_f64();
+    let boundary_start = Instant::now();
     let replanned = model.moe.prompt_boundary(&stream)?;
+    let prompt_boundary_secs = boundary_start.elapsed().as_secs_f64();
     if replanned > 0 {
         eprintln!("[counts] prompt boundary replanned placement ({replanned} RAM experts loaded)");
     }
@@ -599,11 +631,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     }
     print_overlap_summary(&model);
     println!(
-        "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s decode_time={:.3}s decode_steps={}",
+        "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s prompt_boundary={:.3}s decode_time={:.3}s decode_steps={}",
         prompt_tokens.len(),
         answer_tokens.len(),
         stop_reason,
         prompt_secs,
+        prompt_boundary_secs,
         decode_secs,
         decode_steps
     );
@@ -633,6 +666,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "generated_text": generated_text,
             "timing": timing,
             "prompt_time_s": prompt_secs,
+            "prompt_boundary_s": prompt_boundary_secs,
+            "ttft_s": prompt_secs + prompt_boundary_secs,
             "decode_time_s": decode_secs,
             "decode_steps": decode_steps,
             "decode_avg_ms": timings_json(&decode_avg),
@@ -1067,6 +1102,180 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_prefill(args: &[String]) -> Result<(), String> {
+    let model_path = get_opt(args, "--model")?.ok_or("--model is required")?;
+    let tokens_path = get_opt(args, "--tokens")?.ok_or("--tokens is required")?;
+    let logits_out = get_opt(args, "--logits-out")?;
+    let slots = parse_usize(args, "--expert-slots", 5000)?;
+    let chunk = parse_usize(args, "--prefill-chunk", 1024)?;
+    if chunk == 0 {
+        return Err("--prefill-chunk must be >= 1".into());
+    }
+    let timing = has_flag(args, "--timing");
+    let no_prefill_batch = has_flag(args, "--no-prefill-batch");
+    let show_warehouse = has_flag(args, "--warehouse-status");
+    let ctx_opt = get_opt(args, "--ctx")?
+        .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
+        .transpose()?;
+    let prompt_opt = get_opt(args, "--prompt-tokens")?
+        .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --prompt-tokens: {v}")))
+        .transpose()?;
+    if has_flag(args, "--cpu-experts") {
+        return Err(
+            "prefill batch path is GPU-only; the CPU/PCIe split is not yet wired into prompt chunks"
+                .into(),
+        );
+    }
+    let text = fs::read_to_string(&tokens_path)
+        .map_err(|e| format!("failed to read {tokens_path}: {e}"))?;
+    let tokens_json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{tokens_path}: {e}"))?;
+    let mut all_tokens: Vec<u32> = tokens_json
+        .get("all_tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{tokens_path}: missing all_tokens"))?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("{tokens_path}: invalid token id"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if all_tokens.is_empty() {
+        return Err(format!("{tokens_path}: all_tokens is empty"));
+    }
+    if let Some(n) = prompt_opt {
+        if n == 0 || n > all_tokens.len() {
+            return Err(format!(
+                "--prompt-tokens {n} must be in 1..={} for this file",
+                all_tokens.len()
+            ));
+        }
+        all_tokens.truncate(n);
+    }
+    let max_tokens = match ctx_opt {
+        Some(v) if v < all_tokens.len() => {
+            return Err(format!(
+                "--ctx {v} is smaller than {} prompt tokens",
+                all_tokens.len()
+            ))
+        }
+        Some(v) => v,
+        None => all_tokens.len().saturating_add(1),
+    };
+
+    let t_load = Instant::now();
+    let cpu = NanoCpuModel::open(Path::new(&model_path))?;
+    let n_vocab = cpu.cfg.n_vocab;
+    let warehouse_cfg = warehouse_config(args, &cpu, false)?;
+    let stream = GpuStream::new()?;
+    let mut model = NanoFullModel::from_cpu(cpu, slots, max_tokens, warehouse_cfg, &stream)?;
+    let slot_bytes = model.moe.slot_bytes_total();
+    let free_bytes = swik::gpu::free_mem_bytes(0).unwrap_or(0);
+    println!(
+        "[model] loaded in {:.2}s, expert slots {} ({:.3} GiB), free VRAM {:.3} GiB, max_tokens {}, prompt {} tokens, chunk {}",
+        t_load.elapsed().as_secs_f64(),
+        model.moe.slot_total,
+        slot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        max_tokens,
+        all_tokens.len(),
+        chunk
+    );
+
+    let t_run = Instant::now();
+    let mut total = FullTimings::default();
+    let mut next_token = None;
+    let mut last_logits = None;
+    let n_chunks = if no_prefill_batch {
+        all_tokens.len()
+    } else {
+        all_tokens.len().div_ceil(chunk)
+    };
+    if no_prefill_batch {
+        for (ci, &token) in all_tokens.iter().enumerate() {
+            let last = ci + 1 == n_chunks;
+            let step = model.forward_token(
+                token,
+                last && logits_out.is_some(),
+                last,
+                timing,
+                &stream,
+            )?;
+            total.gdp_s += step.timings.gdp_s;
+            total.attention_s += step.timings.attention_s;
+            total.router_s += step.timings.router_s;
+            total.copy_s += step.timings.copy_s;
+            total.experts_s += step.timings.experts_s;
+            total.output_s += step.timings.output_s;
+            total.other_s += step.timings.other_s;
+            total.total_s += step.timings.total_s;
+            if last {
+                next_token = step.next_token;
+                last_logits = step.logits;
+            }
+        }
+    } else {
+        for (ci, part) in all_tokens.chunks(chunk).enumerate() {
+            let last = ci + 1 == n_chunks;
+            let step = model.forward_prompt_chunk(
+                part,
+                last && logits_out.is_some(),
+                last,
+                timing,
+                &stream,
+            )?;
+            total.gdp_s += step.timings.gdp_s;
+            total.attention_s += step.timings.attention_s;
+            total.router_s += step.timings.router_s;
+            total.copy_s += step.timings.copy_s;
+            total.experts_s += step.timings.experts_s;
+            total.output_s += step.timings.output_s;
+            total.other_s += step.timings.other_s;
+            total.total_s += step.timings.total_s;
+            if last {
+                next_token = step.next_token;
+                last_logits = step.logits;
+            }
+        }
+    }
+    stream.sync()?;
+    let run_secs = t_run.elapsed().as_secs_f64();
+    let tok_s = if run_secs > 0.0 {
+        all_tokens.len() as f64 / run_secs
+    } else {
+        0.0
+    };
+    if let Some(path) = logits_out.as_ref() {
+        let logits = last_logits.ok_or("last chunk produced no logits")?;
+        let last_prompt_token = *all_tokens.last().unwrap();
+        write_swiklog1(Path::new(path), &[last_prompt_token], n_vocab, &[Some(logits)])?;
+    }
+    model.moe.save_counts()?;
+    if timing {
+        print_timing("prompt", &total);
+    }
+    println!(
+        "[prefill] {} tokens in {:.3}s ({:.1} tok/s), chunks {}, next {}{}",
+        all_tokens.len(),
+        run_secs,
+        tok_s,
+        n_chunks,
+        next_token
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "none".into()),
+        logits_out
+            .as_ref()
+            .map(|p| format!(", logits {p}"))
+            .unwrap_or_default()
+    );
+    if show_warehouse {
+        print!("{}", model.moe.warehouse.format_status());
+        println!("{}", model.moe.warehouse.format_stats());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("");
@@ -1074,6 +1283,7 @@ fn main() -> Result<(), String> {
         "tokenize" => cmd_tokenize(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
         "eval-tokens" => cmd_eval_tokens(&args[2..]),
+        "prefill" => cmd_prefill(&args[2..]),
         "warehouse" => cmd_warehouse(&args[2..]),
         "-h" | "--help" | "help" | "" => {
             println!("{}", usage());

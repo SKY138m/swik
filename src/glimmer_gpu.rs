@@ -394,6 +394,42 @@ impl GpuQuantMatrix {
         }
     }
 
+    /// Prompt-path WMMA projection: dequantize the weight matrix to FP16 in
+    /// `w_f16_scratch` and multiply an F32 activation batch.  The caller sizes
+    /// the scratch for the largest matrix in the layer so allocation is shared.
+    pub(crate) fn matmul_prompt_wmma(
+        &self,
+        x: &DeviceBuf<f32>,
+        y: &mut DeviceBuf<f32>,
+        m: usize,
+        w_f16_scratch: &mut DeviceBuf<u16>,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let Some(stream) = stream else {
+            return Err("matmul_prompt_wmma requires a GPU stream".into());
+        };
+        if !crate::gpu::wmma_gfx12_supported() {
+            return Err("matmul_prompt_wmma requires gfx1200/gfx1201".into());
+        }
+        let n_elems = self
+            .rows
+            .checked_mul(self.cols)
+            .ok_or("matmul_prompt_wmma matrix size overflow")?;
+        if m == 0
+            || x.len() < m * self.cols
+            || y.len() < m * self.rows
+            || w_f16_scratch.len() < n_elems
+        {
+            return Err(format!(
+                "matmul_prompt_wmma size mismatch (m={m}, n={}, k={}, scratch={})",
+                self.rows,
+                self.cols,
+                w_f16_scratch.len()
+            ));
+        }
+        self.matmul_prefill(x, y, m, w_f16_scratch, Some(stream))
+    }
+
     fn matmul_q8_1(
         &self,
         x_q8_1: &DeviceBuf<u8>,

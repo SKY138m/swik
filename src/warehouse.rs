@@ -1047,6 +1047,25 @@ impl ExpertWarehouse {
         self.token_clock = 0;
     }
 
+    /// Record one token's selected experts for a single layer without moving
+    /// or re-observing residency.  Used after a grouped prompt chunk so the
+    /// decay clock still advances per token.
+    pub fn observe_selection_ids(&mut self, layer: u32, ids: &[u32]) {
+        // Match `ensure_experts` for decode: one layer selection advances the
+        // placement clock, so `last_use` keeps per-layer recency ordering.
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        for &id in ids {
+            if let Some(&idx) = self.lookup.get(&(layer, id)) {
+                let st = &mut self.states[idx];
+                st.use_count += 1;
+                st.last_use = clock;
+                st.fast += 1.0;
+                st.slow += 1.0;
+            }
+        }
+    }
+
     /// Start one model token.  The decay and periodic save happen in
     /// [`Self::end_token`] after the token's selections have been observed.
     pub fn begin_token(&mut self) {
@@ -1489,6 +1508,14 @@ impl ExpertWarehouse {
             .table_dev
             .as_ref()
             .ok_or_else(|| format!("layer {layer} has no device address table (dry run?)"))
+    }
+
+    /// Host mirror of one layer's expert address table.  `ensure_experts`
+    /// updates this alongside the device table, so batch kernels can
+    /// read the current slot base for a selected expert.
+    pub fn layer_table_host(&self, layer: u32) -> Option<&[u64]> {
+        let pos = *self.layer_pos.get(&layer)?;
+        Some(&self.layers[pos].table_host)
     }
 
     pub fn layer_slot_capacity(&self, layer: u32) -> Option<usize> {
@@ -2337,6 +2364,19 @@ impl ExpertWarehouse {
         self.ensure_experts_impl(layer, ids, stream, true, true)
     }
 
+    /// Prompt-batch residency: load a chunk of experts without
+    /// pretending each unique expert was selected by a single token.  Token
+    /// usage counts are not advanced here; `ensure_calls`/`vram_hits` still
+    /// reflect the actual residency work.
+    pub fn ensure_experts_prompt(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        self.ensure_experts_impl(layer, ids, stream, false, true)
+    }
+
     fn ensure_experts_impl(
         &mut self,
         layer: u32,
@@ -2784,6 +2824,27 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn prompt_observation_advances_clock_and_counts() {
+        let mut wh = small_model(0);
+        let before = wh.clock;
+        wh.ensure_experts_prompt(0, &[2, 5], None).unwrap();
+        for expert in [2u32, 5u32] {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            assert_eq!(wh.states[idx].use_count, 0);
+            assert_eq!(wh.states[idx].fast, 0.0);
+        }
+        wh.observe_selection_ids(0, &[2, 5]);
+        assert_eq!(wh.clock, before + 2);
+        for expert in [2u32, 5u32] {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            assert_eq!(wh.states[idx].use_count, 1);
+            assert_eq!(wh.states[idx].last_use, before + 2);
+            assert_eq!(wh.states[idx].fast, 1.0);
+            assert_eq!(wh.states[idx].slow, 1.0);
+        }
     }
 
     #[test]

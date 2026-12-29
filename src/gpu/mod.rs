@@ -225,6 +225,50 @@ pub fn memcpy_h2d_async(
 
 /// Copy pinned or pageable host memory from VRAM asynchronously (or
 /// synchronously when `stream` is `None`).
+/// Copy `count` elements between device buffers on `stream`.
+static WMMA_GFX12_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the current device is one of the RDNA4 parts with the WMMA
+/// instruction used by the prompt-only kernels.
+pub fn wmma_gfx12_supported() -> bool {
+    *WMMA_GFX12_SUPPORTED.get_or_init(|| unsafe {
+        ffi::my_hip_wmma_gfx12_supported() != 0
+    })
+}
+
+pub fn memcpy_d2d<T: GpuScalar>(
+    dst: &mut DeviceBuf<T>,
+    dst_offset: usize,
+    src: &DeviceBuf<T>,
+    src_offset: usize,
+    count: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let elem = std::mem::size_of::<T>();
+    if dst_offset.checked_add(count).is_none_or(|v| v > dst.len())
+        || src_offset.checked_add(count).is_none_or(|v| v > src.len())
+    {
+        return Err("memcpy_d2d range out of bounds".into());
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let bytes = count.checked_mul(elem).ok_or("memcpy_d2d byte overflow")?;
+    let dst_ptr = unsafe { (dst.as_mut_ptr() as *mut u8).add(dst_offset * elem) };
+    let src_ptr = unsafe { (src.as_ptr() as *const u8).add(src_offset * elem) };
+    check_hip(
+        unsafe {
+            ffi::my_hip_memcpy_d2d(
+                dst_ptr as *mut c_void,
+                src_ptr as *const c_void,
+                bytes,
+                stream_ptr(stream),
+            )
+        },
+        "memcpy_d2d",
+    )
+}
+
 pub fn memcpy_d2h_async(
     dst_host: *mut c_void,
     src_dev: *const c_void,
@@ -2204,6 +2248,7 @@ pub fn nano_gdp_prep_f32(
     h: usize,
     l2_eps: f32,
     decay_min: f32,
+    parallel: bool,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     const D: usize = 128;
@@ -2267,6 +2312,7 @@ pub fn nano_gdp_prep_f32(
                 i32::try_from(h).map_err(|_| "h overflow")?,
                 l2_eps,
                 decay_min,
+                i32::from(parallel),
                 stream_ptr(stream),
             )
         },
@@ -2628,7 +2674,7 @@ pub fn nano_sparse_indexer_scores_f32(
     const HEADS: usize = 4;
     const DIM: usize = 128;
     if queries == 0
-        || queries > 8
+        || queries > 16
         || n_total == 0
         || score_stride < n_total
         || chunk_size == 0
@@ -2777,6 +2823,114 @@ pub fn nano_sparse_attention_f32(
             )
         },
         "nano_sparse_attention_f32",
+    )
+}
+
+/// Read-only WMMA attention for prompt chunks.  The model's sparse layers have
+/// 16 query heads sharing one 256-wide KV head; one block owns one query.
+pub fn nano_sparse_prompt_attention_f32(
+    q: &DeviceBuf<f32>,
+    indices: &DeviceBuf<u32>,
+    n_selected: &DeviceBuf<i32>,
+    k_table: &DeviceBuf<u64>,
+    v_table: &DeviceBuf<u64>,
+    out: &mut DeviceBuf<f32>,
+    queries: usize,
+    n_head: usize,
+    index_stride: usize,
+    chunk_size: usize,
+    scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const DIM: usize = 256;
+    const TOP_K: usize = 2048;
+    if queries == 0
+        || n_head != 16
+        || index_stride < TOP_K
+        || chunk_size == 0
+        || q.len() < queries * n_head * DIM
+        || out.len() < queries * n_head * DIM
+        || indices.len() < queries * index_stride
+        || n_selected.len() < queries
+        || k_table.len() == 0
+        || v_table.len() == 0
+    {
+        return Err(format!(
+            "nano_sparse_prompt_attention_f32 buffer size mismatch (queries={queries}, heads={n_head})"
+        ));
+    }
+    if !wmma_gfx12_supported() {
+        return Err("nano_sparse_prompt_attention_f32 requires gfx1200/gfx1201".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_prompt_attention_f32(
+                q.as_ptr(),
+                indices.as_ptr(),
+                n_selected.as_ptr(),
+                k_table.as_ptr(),
+                v_table.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(n_head).map_err(|_| "n_head overflow")?,
+                i32::try_from(index_stride).map_err(|_| "index_stride overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_prompt_attention_f32",
+    )
+}
+
+/// Read-only WMMA indexer scores for a prompt micro-chunk (at most 16 queries).
+pub fn nano_sparse_indexer_scores_prompt_wmma_f32(
+    iq: &DeviceBuf<f32>,
+    iw: &DeviceBuf<f32>,
+    idx_table: &DeviceBuf<u64>,
+    scores: &mut DeviceBuf<f32>,
+    queries: usize,
+    score_stride: usize,
+    n_total: usize,
+    chunk_size: usize,
+    indexer_scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const HEADS: usize = 4;
+    const DIM: usize = 128;
+    if queries == 0
+        || queries > 16
+        || score_stride < n_total
+        || n_total == 0
+        || chunk_size == 0
+        || iq.len() < queries * HEADS * DIM
+        || iw.len() < queries * HEADS
+        || scores.len() < queries * score_stride
+        || idx_table.len() <= (n_total - 1) / chunk_size
+    {
+        return Err(format!(
+            "nano_sparse_indexer_scores_prompt_wmma_f32 size mismatch (queries={queries}, n={n_total})"
+        ));
+    }
+    if !wmma_gfx12_supported() {
+        return Err("nano_sparse_indexer_scores_prompt_wmma_f32 requires gfx1200/gfx1201".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
+                iq.as_ptr(),
+                iw.as_ptr(),
+                idx_table.as_ptr(),
+                scores.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(n_total).map_err(|_| "n_total overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                indexer_scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_indexer_scores_prompt_wmma_f32",
     )
 }
 
@@ -3057,6 +3211,205 @@ pub fn nano_moe_combine_f32(
             )
         },
         "nano_moe_combine_f32",
+    )
+}
+
+/// Batch router.  One block per token and the same per-token scalar
+/// accumulation order as [`nano_moe_router_f32`].
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_router_batch_f32(
+    x: &DeviceBuf<f32>,
+    gate: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    topk_probs: &mut DeviceBuf<f32>,
+    topk_ids: &mut DeviceBuf<u32>,
+    tokens: usize,
+    n_embd: usize,
+    n_expert: usize,
+    used: usize,
+    bias_on_logits: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if tokens == 0 || n_embd == 0 || n_expert == 0 || n_expert > 512
+        || used == 0 || used > n_expert
+        || x.len() < tokens * n_embd
+        || gate.len() < n_embd * n_expert
+        || bias.len() < n_expert
+        || topk_probs.len() < tokens * used
+        || topk_ids.len() < tokens * used
+    {
+        return Err(format!(
+            "nano_moe_router_batch_f32 size mismatch (tokens={tokens}, n_embd={n_embd}, n_expert={n_expert}, used={used})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_router_batch_f32(
+                x.as_ptr(),
+                gate.as_ptr(),
+                bias.as_ptr(),
+                topk_probs.as_mut_ptr(),
+                topk_ids.as_mut_ptr(),
+                i32::try_from(tokens).map_err(|_| "tokens overflow")?,
+                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
+                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                bias_on_logits as i32,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_router_batch_f32",
+    )
+}
+
+pub fn nano_moe_gather_rows_f32(
+    src: &DeviceBuf<f32>,
+    indices: &DeviceBuf<u32>,
+    dst: &mut DeviceBuf<f32>,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 || indices.len() < rows
+        || src.len() < cols || dst.len() < rows * cols
+    {
+        return Err("nano_moe_gather_rows_f32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_gather_rows_f32(
+                src.as_ptr(),
+                indices.as_ptr(),
+                dst.as_mut_ptr(),
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_gather_rows_f32",
+    )
+}
+
+pub fn nano_moe_scatter_add_scaled_rows_f32(
+    src: &DeviceBuf<f32>,
+    indices: &DeviceBuf<u32>,
+    weights: &DeviceBuf<f32>,
+    dst: &mut DeviceBuf<f32>,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 || indices.len() < rows || weights.len() < rows
+        || src.len() < rows * cols || dst.len() < cols
+    {
+        return Err("nano_moe_scatter_add_scaled_rows_f32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_scatter_add_scaled_rows_f32(
+                src.as_ptr(),
+                indices.as_ptr(),
+                weights.as_ptr(),
+                dst.as_mut_ptr(),
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(cols).map_err(|_| "cols overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_scatter_add_scaled_rows_f32",
+    )
+}
+
+pub fn nano_moe_zero_f32(
+    out: &mut DeviceBuf<f32>,
+    n: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n == 0 || out.len() < n {
+        return Err("nano_moe_zero_f32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_zero_f32(
+                out.as_mut_ptr(),
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_zero_f32",
+    )
+}
+
+/// Dequantize a raw row-major quantized matrix from a device pointer into
+/// per-256-block int8 + float32 scales.  Used for expert WMMA.
+#[allow(clippy::too_many_arguments)]
+pub fn dequantize_ptr_i8_blk256(
+    src: *const u8,
+    dst_i8: &mut DeviceBuf<i8>,
+    dst_scales: &mut DeviceBuf<f32>,
+    ggml_type: u32,
+    n_elems: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if src.is_null() || n_elems == 0 || n_elems % 256 != 0 {
+        return Err("dequantize_ptr_i8_blk256 invalid arguments".into());
+    }
+    if dst_i8.len() < n_elems || dst_scales.len() < n_elems / 256 {
+        return Err("dequantize_ptr_i8_blk256 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_dequantize_row_i8_blk256(
+                src,
+                dst_i8.as_mut_ptr(),
+                dst_scales.as_mut_ptr(),
+                ggml_type as i32,
+                i64::try_from(n_elems).map_err(|_| "n_elems overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "dequantize_ptr_i8_blk256",
+    )
+}
+
+/// Expert WMMA over an owned int8 weight scratch buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_wmma_i8_blk256_f32_i8(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    w_i8: &DeviceBuf<i8>,
+    w_scales: &DeviceBuf<f32>,
+    y: &mut DeviceBuf<f32>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || n == 0 || k == 0 || k % 256 != 0 {
+        return Err("matmul_wmma_i8_blk256_f32_i8 invalid dims".into());
+    }
+    let n_blk = k / 256;
+    if x_i8.len() < m * k || x_scales.len() < m * n_blk
+        || w_i8.len() < n * k || w_scales.len() < n * n_blk
+        || y.len() < m * n
+    {
+        return Err("matmul_wmma_i8_blk256_f32_i8 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_wmma_i8_blk256_f32(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                w_i8.as_ptr(),
+                w_scales.as_ptr(),
+                y.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_wmma_i8_blk256_f32_i8",
     )
 }
 

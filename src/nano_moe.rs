@@ -172,6 +172,19 @@ pub struct MoeTimings {
     pub expert_s: f64,
 }
 
+/// Prompt-batch phase breakdown.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchMoeTimings {
+    pub router_s: f64,
+    pub shared_s: f64,
+    /// Time spent loading expert chunks from SSD/RAM/PCIe.
+    pub load_s: f64,
+    /// WMMA, dequantization, gather/quant/scatter and latent projections.
+    pub expert_s: f64,
+    pub combine_s: f64,
+    pub other_s: f64,
+}
+
 /// CPU expert runtime chosen from the stored PC measurement (or an override).
 pub struct CpuExpertRuntime {
     pub kernel: CpuKernel,
@@ -733,6 +746,10 @@ impl NanoMoeModel {
 
     pub fn reset_counts(&mut self) {
         self.warehouse.reset_conversation_counts();
+    }
+
+    pub fn observe_prompt_selections(&mut self, layer: usize, ids: &[u32]) {
+        self.warehouse.observe_selection_ids(layer as u32, ids);
     }
 
     pub fn warehouse_stats(&self) -> WarehouseStats {
@@ -1805,6 +1822,327 @@ impl NanoMoeModel {
         // for this layer completed in ensure_experts, so evicting host RAM
         // here cannot race with an in-flight DMA.
         let _ = self.warehouse.apply_memory_pressure()?;
+        Ok(out)
+    }
+
+    /// Batched MoE layer for prompt chunks.  The router keeps the
+    /// token-by-token accumulation order, experts are grouped by expert id,
+    /// weights are dequantized once per group, and each group is multiplied
+    /// with RDNA4 IU8 WMMA.  The caller must use the GPU-only path; the
+    /// CPU/PCIe overlap ring is bypassed for prompt chunks.
+    pub fn moe_layer_batch(
+        &mut self,
+        gpu: &NanoGpuModel,
+        layer: usize,
+        x_shared: &DeviceBuf<f32>,
+        routed: &DeviceBuf<f32>,
+        tokens: usize,
+        stream: &GpuStream,
+        selected_out: Option<&mut [u32]>,
+        n_layers: usize,
+        timing: Option<&mut BatchMoeTimings>,
+    ) -> Result<DeviceBuf<f32>, String> {
+        const GROUP_CAP: usize = 256;
+        let measure = timing.is_some();
+        let mut tm = BatchMoeTimings::default();
+        let cfg = self.cfg.clone();
+        let n_embd = cfg.n_embd;
+        let n_expert = cfg.n_expert;
+        let used = cfg.n_expert_used;
+        let d = cfg.moe_latent_size;
+        if tokens == 0 {
+            return Err("moe_layer_batch: tokens must be positive".into());
+        }
+        if routed.len() < tokens * n_embd || x_shared.len() < tokens * n_embd {
+            return Err(format!(
+                "layer {layer}: batch MoE inputs need {} values",
+                tokens * n_embd
+            ));
+        }
+        if let Some(l) = self.layers.get(layer).and_then(|v| v.as_ref()) {
+            if l.up_dtype.type_size_bytes() == 0 || l.down_dtype.type_size_bytes() == 0 {
+                return Err(format!("layer {layer}: zero expert block size"));
+            }
+        } else {
+            return Err(format!("layer {layer} is not a MoE layer"));
+        }
+        let f = cfg.n_ff_exp[layer];
+        let up_elems = f
+            .checked_mul(d)
+            .ok_or("moe_layer_batch: expert size overflow")?;
+        if up_elems == 0 || up_elems % 256 != 0 || d % 256 != 0 || f % 256 != 0 {
+            return Err(format!(
+                "layer {layer}: expert dimensions {f}x{d} must be multiples of 256"
+            ));
+        }
+
+        let NanoMoeModel {
+            layers, warehouse, ..
+        } = self;
+        let l = layers
+            .get(layer)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a MoE layer"))?;
+
+        // The shared expert is independent of routing and can run first.
+        let shared_start = Instant::now();
+        let mut out = gpu.shared_expert(layer, x_shared, tokens, true, stream)?;
+        if measure {
+            stream.sync()?;
+            tm.shared_s += shared_start.elapsed().as_secs_f64();
+        }
+
+        // Router: exact per-token arithmetic, all tokens in one launch.
+        let router_start = Instant::now();
+        let mut ids_dev = DeviceBuf::<u32>::alloc(tokens * used)?;
+        let mut probs_dev = DeviceBuf::<f32>::alloc(tokens * used)?;
+        gpu::nano_moe_router_batch_f32(
+            routed,
+            &l.gate,
+            &l.bias,
+            &mut probs_dev,
+            &mut ids_dev,
+            tokens,
+            n_embd,
+            n_expert,
+            used,
+            cfg.router_bias_on_logits,
+            Some(stream),
+        )?;
+        let mut ids = vec![0u32; tokens * used];
+        let mut probs = vec![0.0f32; tokens * used];
+        ids_dev.copy_to_host(&mut ids, Some(stream))?;
+        probs_dev.copy_to_host(&mut probs, Some(stream))?;
+        stream.sync()?;
+        if measure {
+            tm.router_s += router_start.elapsed().as_secs_f64();
+        }
+        if let Some(sel) = selected_out {
+            let need = tokens
+                .checked_mul(n_layers)
+                .and_then(|v| v.checked_mul(used))
+                .ok_or("moe_layer_batch: selected buffer size overflow")?;
+            if sel.len() < need {
+                return Err(format!(
+                    "moe_layer_batch: selected buffer {} < {need}",
+                    sel.len()
+                ));
+            }
+            for token in 0..tokens {
+                let dst = (token * n_layers + layer) * used;
+                let src = token * used;
+                sel[dst..dst + used].copy_from_slice(&ids[src..src + used]);
+            }
+        }
+
+        let mut groups: Vec<Vec<(u32, f32)>> = (0..n_expert).map(|_| Vec::new()).collect();
+        for token in 0..tokens {
+            let raw = &probs[token * used..(token + 1) * used];
+            let weights = combine_weights(&cfg, raw);
+            for k in 0..used {
+                let expert = ids[token * used + k] as usize;
+                if expert >= n_expert {
+                    return Err(format!(
+                        "layer {layer}: router returned out-of-range expert {expert}"
+                    ));
+                }
+                groups[expert].push((token as u32, weights[k]));
+            }
+        }
+
+        // Latent down uses the batch-consistent Q8_1 path, so a row evaluated
+        // in this chunk is bitwise identical to evaluating it alone.
+        let mut latent = DeviceBuf::<f32>::alloc(tokens * d)?;
+        let latent_start = Instant::now();
+        quant_matmul_q8_1_consistent(
+            routed,
+            &l.latent_down,
+            &mut latent,
+            tokens,
+            d,
+            n_embd,
+            stream,
+        )?;
+
+        let mut routed_result = DeviceBuf::<f32>::alloc(tokens * d)?;
+        gpu::nano_moe_zero_f32(&mut routed_result, tokens * d, Some(stream))?;
+        if measure {
+            stream.sync()?;
+            tm.other_s += latent_start.elapsed().as_secs_f64();
+        }
+
+        let cap = GROUP_CAP.min(tokens.max(1));
+        let mut x_f32 = DeviceBuf::<f32>::alloc(cap * d)?;
+        let mut x_i8 = DeviceBuf::<i8>::alloc(cap * d)?;
+        let mut x_scales = DeviceBuf::<f32>::alloc(cap * d / 256)?;
+        let mut x_sum16 = DeviceBuf::<f32>::alloc(cap * d / 16)?;
+        let mut up_out = DeviceBuf::<f32>::alloc(cap * f)?;
+        let mut act_f32 = DeviceBuf::<f32>::alloc(cap * f)?;
+        let mut act_i8 = DeviceBuf::<i8>::alloc(cap * f)?;
+        let mut act_scales = DeviceBuf::<f32>::alloc(cap * f / 256)?;
+        let mut act_sum16 = DeviceBuf::<f32>::alloc(cap * f / 16)?;
+        let mut down_out = DeviceBuf::<f32>::alloc(cap * d)?;
+        let mut w_i8 = DeviceBuf::<i8>::alloc(up_elems)?;
+        let mut w_scales = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+
+        let active: Vec<u32> = (0..n_expert)
+            .filter(|&e| !groups[e].is_empty())
+            .map(|e| e as u32)
+            .collect();
+        let slot_capacity = warehouse
+            .layer_slot_capacity(layer as u32)
+            .ok_or_else(|| format!("layer {layer}: no slot pool"))?;
+        if slot_capacity < 2 {
+            return Err(format!(
+                "layer {layer}: batch prompt needs at least 2 VRAM slots, have {slot_capacity}"
+            ));
+        }
+        for chunk in active.chunks(slot_capacity) {
+            let load_start = Instant::now();
+            warehouse.ensure_experts_prompt(layer as u32, chunk, Some(stream))?;
+            if measure {
+                stream.sync()?;
+                tm.load_s += load_start.elapsed().as_secs_f64();
+            }
+            let compute_start = Instant::now();
+            let bases: Vec<u64> = {
+                let table = warehouse
+                    .layer_table_host(layer as u32)
+                    .ok_or_else(|| format!("layer {layer}: no host table"))?;
+                chunk
+                    .iter()
+                    .map(|&e| table.get(e as usize).copied().unwrap_or(0))
+                    .collect()
+            };
+            for (ci, &expert) in chunk.iter().enumerate() {
+                let base = bases[ci];
+                if base == 0 {
+                    return Err(format!(
+                        "layer {layer} expert {expert}: prompt chunk has no VRAM slot"
+                    ));
+                }
+                let rows = &groups[expert as usize];
+                for sub in rows.chunks(GROUP_CAP) {
+                    let m = sub.len();
+                    let token_idx: Vec<u32> = sub.iter().map(|r| r.0).collect();
+                    let weights: Vec<f32> = sub.iter().map(|r| r.1).collect();
+                    let idx_dev = DeviceBuf::<u32>::from_slice(&token_idx, Some(stream))?;
+                    let w_dev = DeviceBuf::<f32>::from_slice(&weights, Some(stream))?;
+
+                    gpu::nano_moe_gather_rows_f32(
+                        &latent,
+                        &idx_dev,
+                        &mut x_f32,
+                        m,
+                        d,
+                        Some(stream),
+                    )?;
+                    gpu::quantize_f32_to_i8_blk256_sum16(
+                        &x_f32,
+                        &mut x_i8,
+                        &mut x_scales,
+                        &mut x_sum16,
+                        m * d,
+                        Some(stream),
+                    )?;
+                    gpu::dequantize_ptr_i8_blk256(
+                        base as *const u8,
+                        &mut w_i8,
+                        &mut w_scales,
+                        l.up_dtype.to_u32(),
+                        up_elems,
+                        Some(stream),
+                    )?;
+                    gpu::matmul_wmma_i8_blk256_f32_i8(
+                        &x_i8,
+                        &x_scales,
+                        &w_i8,
+                        &w_scales,
+                        &mut up_out,
+                        m,
+                        f,
+                        d,
+                        Some(stream),
+                    )?;
+                    gpu::nano_relu_sqr_f32(&up_out, &mut act_f32, m * f, Some(stream))?;
+                    gpu::quantize_f32_to_i8_blk256_sum16(
+                        &act_f32,
+                        &mut act_i8,
+                        &mut act_scales,
+                        &mut act_sum16,
+                        m * f,
+                        Some(stream),
+                    )?;
+                    gpu::dequantize_ptr_i8_blk256(
+                        (base + l.down_offset as u64) as *const u8,
+                        &mut w_i8,
+                        &mut w_scales,
+                        l.down_dtype.to_u32(),
+                        up_elems,
+                        Some(stream),
+                    )?;
+                    gpu::matmul_wmma_i8_blk256_f32_i8(
+                        &act_i8,
+                        &act_scales,
+                        &w_i8,
+                        &w_scales,
+                        &mut down_out,
+                        m,
+                        d,
+                        f,
+                        Some(stream),
+                    )?;
+                    gpu::nano_moe_scatter_add_scaled_rows_f32(
+                        &down_out,
+                        &idx_dev,
+                        &w_dev,
+                        &mut routed_result,
+                        m,
+                        d,
+                        Some(stream),
+                    )?;
+                }
+            }
+            if measure {
+                stream.sync()?;
+                tm.expert_s += compute_start.elapsed().as_secs_f64();
+            }
+        }
+
+        let combine_start = Instant::now();
+        let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
+        gpu::rms_norm_f32(
+            &routed_result,
+            &l.routed_norm,
+            &mut routed_norm_out,
+            tokens,
+            d,
+            cfg.rms_eps,
+            Some(stream),
+        )?;
+        let mut latent_up_out = DeviceBuf::<f32>::alloc(tokens * n_embd)?;
+        quant_matmul_q8_1_consistent(
+            &routed_norm_out,
+            &l.latent_up,
+            &mut latent_up_out,
+            tokens,
+            n_embd,
+            d,
+            stream,
+        )?;
+        gpu::add_inplace_f32(&mut out, &latent_up_out, Some(stream))?;
+        if measure {
+            stream.sync()?;
+            tm.combine_s += combine_start.elapsed().as_secs_f64();
+        }
+        let pressure_start = Instant::now();
+        let _ = warehouse.apply_memory_pressure()?;
+        if measure {
+            tm.other_s += pressure_start.elapsed().as_secs_f64();
+            if let Some(dst) = timing {
+                *dst = tm;
+            }
+        }
         Ok(out)
     }
 

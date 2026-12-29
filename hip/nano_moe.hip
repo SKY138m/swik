@@ -587,6 +587,122 @@ __global__ void __launch_bounds__(256) nano_moe_combine_split_kernel(
     out[i] = acc;
 }
 
+
+// Batch helpers.  The router keeps the exact per-token scalar
+// accumulation order of nano_moe_router_kernel; the gather/scatter/zero
+// helpers support the grouped IU8 WMMA expert path.
+__global__ void __launch_bounds__(512) nano_moe_router_batch_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gate,
+    const float* __restrict__ bias,
+    float* __restrict__ topk_probs,
+    uint32_t* __restrict__ topk_ids,
+    int32_t tokens,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits
+) {
+    const int32_t token = blockIdx.x;
+    if (token >= tokens) return;
+    extern __shared__ unsigned char smem_raw[];
+    float* s_x = reinterpret_cast<float*>(smem_raw);
+    float* s_sel = s_x + n_embd;
+    float* s_prob = s_sel + n_expert;
+    uint8_t* s_used = reinterpret_cast<uint8_t*>(s_prob + n_expert);
+
+    const int32_t tid = threadIdx.x;
+    const float* xt = x + static_cast<size_t>(token) * n_embd;
+    for (int32_t i = tid; i < n_embd; i += blockDim.x) {
+        s_x[i] = xt[i];
+    }
+    __syncthreads();
+
+    if (tid < n_expert) {
+        const float* row = gate + static_cast<size_t>(tid) * n_embd;
+        float acc = 0.0f;
+        for (int32_t j = 0; j < n_embd; ++j) {
+            acc = __fadd_rn(acc, __fmul_rn(row[j], s_x[j]));
+        }
+        const float e = expf(-acc);
+        const float prob = __fdiv_rn(1.0f, __fadd_rn(1.0f, e));
+        const float sel = bias_on_logits
+            ? __fadd_rn(acc, bias[tid])
+            : __fadd_rn(prob, bias[tid]);
+        s_prob[tid] = prob;
+        s_sel[tid] = sel;
+        s_used[tid] = 0;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float* out_probs = topk_probs + static_cast<size_t>(token) * used;
+        uint32_t* out_ids = topk_ids + static_cast<size_t>(token) * used;
+        for (int32_t t = 0; t < used; ++t) {
+            int32_t best = -1;
+            float best_score = -INFINITY;
+            for (int32_t i = 0; i < n_expert; ++i) {
+                if (s_used[i]) {
+                    continue;
+                }
+                const float sc = s_sel[i];
+                if (best < 0 || sc > best_score ||
+                    (sc == best_score && i < best)) {
+                    best = i;
+                    best_score = sc;
+                }
+            }
+            if (best < 0) {
+                best = 0;
+            }
+            s_used[best] = 1;
+            out_ids[t] = static_cast<uint32_t>(best);
+            out_probs[t] = s_prob[best];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) nano_moe_gather_rows_kernel(
+    const float* __restrict__ src,
+    const uint32_t* __restrict__ indices,
+    float* __restrict__ dst,
+    int32_t rows,
+    int32_t cols
+) {
+    const int32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t row = blockIdx.y;
+    if (row >= rows || col >= cols) return;
+    const uint32_t src_row = indices[row];
+    dst[static_cast<size_t>(row) * cols + col] =
+        src[static_cast<size_t>(src_row) * cols + col];
+}
+
+__global__ void __launch_bounds__(256) nano_moe_scatter_add_scaled_rows_kernel(
+    const float* __restrict__ src,
+    const uint32_t* __restrict__ indices,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int32_t rows,
+    int32_t cols
+) {
+    const int32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t row = blockIdx.y;
+    if (row >= rows || col >= cols) return;
+    const size_t out_off = static_cast<size_t>(indices[row]) * cols + col;
+    dst[out_off] = __fadd_rn(
+        dst[out_off],
+        __fmul_rn(src[static_cast<size_t>(row) * cols + col], weights[row])
+    );
+}
+
+__global__ void __launch_bounds__(256) nano_moe_zero_f32_kernel(
+    float* __restrict__ out,
+    int32_t n
+) {
+    const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = 0.0f;
+}
+
 } // namespace
 
 extern "C" {
@@ -802,6 +918,113 @@ int32_t my_hip_nano_moe_flag_release(
         nano_moe_flag_release_kernel,
         dim3(1), dim3(1), 0, static_cast<hipStream_t>(stream),
         flag, value
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+
+int32_t my_hip_nano_moe_router_batch_f32(
+    const float* x,
+    const float* gate,
+    const float* bias,
+    float* topk_probs,
+    uint32_t* topk_ids,
+    int32_t tokens,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits,
+    void* stream
+) {
+    if (x == nullptr || gate == nullptr || bias == nullptr ||
+        topk_probs == nullptr || topk_ids == nullptr ||
+        tokens <= 0 || n_embd <= 0 || n_expert <= 0 || n_expert > kMaxExperts ||
+        used <= 0 || used > n_expert) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const size_t shared_bytes =
+        (static_cast<size_t>(n_embd) + 2 * static_cast<size_t>(n_expert)) *
+            sizeof(float) +
+        static_cast<size_t>(n_expert);
+    if (shared_bytes > 65536u) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(n_expert);
+    const dim3 grid(tokens);
+    hipLaunchKernelGGL(
+        nano_moe_router_batch_kernel,
+        grid, block, shared_bytes, static_cast<hipStream_t>(stream),
+        x, gate, bias, topk_probs, topk_ids, tokens, n_embd, n_expert,
+        used, bias_on_logits
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_gather_rows_f32(
+    const float* src,
+    const uint32_t* indices,
+    float* dst,
+    int32_t rows,
+    int32_t cols,
+    void* stream
+) {
+    if (src == nullptr || indices == nullptr || dst == nullptr ||
+        rows <= 0 || cols <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid(
+        static_cast<unsigned int>((cols + 255) / 256),
+        static_cast<unsigned int>(rows)
+    );
+    hipLaunchKernelGGL(
+        nano_moe_gather_rows_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        src, indices, dst, rows, cols
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_scatter_add_scaled_rows_f32(
+    const float* src,
+    const uint32_t* indices,
+    const float* weights,
+    float* dst,
+    int32_t rows,
+    int32_t cols,
+    void* stream
+) {
+    if (src == nullptr || indices == nullptr || weights == nullptr ||
+        dst == nullptr || rows <= 0 || cols <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid(
+        static_cast<unsigned int>((cols + 255) / 256),
+        static_cast<unsigned int>(rows)
+    );
+    hipLaunchKernelGGL(
+        nano_moe_scatter_add_scaled_rows_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        src, indices, weights, dst, rows, cols
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_zero_f32(
+    float* out,
+    int32_t n,
+    void* stream
+) {
+    if (out == nullptr || n <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>((n + 255) / 256));
+    hipLaunchKernelGGL(
+        nano_moe_zero_f32_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        out, n
     );
     return static_cast<int32_t>(hipGetLastError());
 }

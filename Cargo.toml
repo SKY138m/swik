@@ -54,6 +54,11 @@ path = "src/bin/nano_gdp_drift.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_gdp_prep_check"
+path = "src/bin/nano_gdp_prep_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_sparse_check"
 path = "src/bin/nano_sparse_check.rs"
 required-features = ["hip"]

@@ -39,6 +39,15 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_wmma_gfx12_supported() -> i32;
+
+    pub fn my_hip_memcpy_d2d(
+        dst_dev: *mut c_void,
+        src_dev: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
     pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
@@ -642,6 +651,7 @@ unsafe extern "C" {
         h: i32,
         l2_eps: f32,
         decay_min: f32,
+        parallel: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -760,6 +770,34 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_prompt_attention_f32(
+        q: *const f32,
+        indices: *const u32,
+        n_selected: *const i32,
+        k_table: *const u64,
+        v_table: *const u64,
+        out: *mut f32,
+        queries: i32,
+        n_head: i32,
+        index_stride: i32,
+        chunk_size: i32,
+        scale_log2: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
+        iq: *const f32,
+        iw: *const f32,
+        idx_table: *const u64,
+        scores: *mut f32,
+        queries: i32,
+        score_stride: i32,
+        n_total: i32,
+        chunk_size: i32,
+        indexer_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_quantize_q8k_f32(
         x: *const f32,
         out: *mut u8,
@@ -810,6 +848,45 @@ unsafe extern "C" {
         n_expert: i32,
         used: i32,
         bias_on_logits: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_router_batch_f32(
+        x: *const f32,
+        gate: *const f32,
+        bias: *const f32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
+        tokens: i32,
+        n_embd: i32,
+        n_expert: i32,
+        used: i32,
+        bias_on_logits: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_gather_rows_f32(
+        src: *const f32,
+        indices: *const u32,
+        dst: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_scatter_add_scaled_rows_f32(
+        src: *const f32,
+        indices: *const u32,
+        weights: *const f32,
+        dst: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_zero_f32(
+        out: *mut f32,
+        n: i32,
         stream: *mut c_void,
     ) -> i32;
 

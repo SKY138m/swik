@@ -10,7 +10,8 @@
 //!   long  exact top-k at contexts 2K through 262,144
 //!   timing, detail  sparse-layer and component timings
 //!   batch  T=8 batch vs sequential single-token decode
-//!   all    cache, topk, indexer and attention checks
+//!   prompt WMMA prompt attention/indexer against the scalar reference
+//!   all    cache, topk, indexer, attention and prompt WMMA checks
 
 use std::collections::HashMap;
 use std::fs;
@@ -638,6 +639,157 @@ fn run_attention() -> Result<(), String> {
     }
     println!(
         "attention dense=100,dense=2048,dense=2000,selected=2048 max_rel_l2={worst:.3e}"
+    );
+    Ok(())
+}
+
+// Direct checks for the prompt-only WMMA kernels.  The cache is filled in two
+// appends (first_pos > 0), selected-cell counts are not multiples of the
+// 32-cell tile, and the query counts are not multiples of 16.  K/V/indexer
+// values are the FP16-rounded cache values so the scalar CPU reference and the
+// WMMA kernel see the same inputs.
+fn run_prompt_wmma() -> Result<(), String> {
+    let stream = GpuStream::new()?;
+    let n_total = 9200usize;
+    let split = 4200usize;
+    let k_top = 2048usize;
+    let mut cache =
+        SparseKvLayerCache::new(256, 256, 128, n_total, KvFormat::F16, &stream)?;
+
+    let k_f32: Vec<f32> = random_values(n_total * 256, 0x9101)
+        .into_iter()
+        .map(|v| f16::from_f32(v).to_f32())
+        .collect();
+    let v_f32: Vec<f32> = random_values(n_total * 256, 0x9102)
+        .into_iter()
+        .map(|v| f16::from_f32(v).to_f32())
+        .collect();
+    let idx_f32: Vec<f32> = random_values(n_total * 128, 0x9103)
+        .into_iter()
+        .map(|v| f16::from_f32(v).to_f32())
+        .collect();
+    let idx_raw = random_values(n_total * 128, 0x9103);
+    for (a, b) in [(0usize, split), (split, n_total)] {
+        let k_dev = DeviceBuf::from_slice(&k_f32[a * 256..b * 256], Some(&stream))?;
+        let v_dev = DeviceBuf::from_slice(&v_f32[a * 256..b * 256], Some(&stream))?;
+        let i_dev = DeviceBuf::from_slice(&idx_raw[a * 128..b * 128], Some(&stream))?;
+        cache.append_device(&k_dev, &v_dev, &i_dev, &stream)?;
+    }
+
+    let iq_queries = 5usize;
+    let iq = random_values(iq_queries * 4 * 128, 0x9104);
+    let iw = random_values(iq_queries * 4, 0x9105);
+    let weight_scale = 1.0f32 / 512.0f32.sqrt();
+    let iq_dev = DeviceBuf::from_slice(&iq, Some(&stream))?;
+    let iw_dev = DeviceBuf::from_slice(&iw, Some(&stream))?;
+    let mut scores_dev = DeviceBuf::<f32>::alloc(iq_queries * n_total)?;
+    gpu::nano_sparse_indexer_scores_prompt_wmma_f32(
+        &iq_dev,
+        &iw_dev,
+        cache.idx_table(),
+        &mut scores_dev,
+        iq_queries,
+        n_total,
+        n_total,
+        cache.chunk_size(),
+        weight_scale,
+        Some(&stream),
+    )?;
+    let scores = scores_dev.to_vec(Some(&stream))?;
+    let mut indexer_rel = 0.0f32;
+    let mut indexer_abs = 0.0f32;
+    for qi in 0..iq_queries {
+        let scaled: Vec<f32> = iw[qi * 4..(qi + 1) * 4]
+            .iter()
+            .map(|&v| v * weight_scale)
+            .collect();
+        let expected = sparse::lightning_indexer_scores(
+            &iq[qi * 512..(qi + 1) * 512],
+            &idx_f32,
+            &scaled,
+            4,
+            128,
+        )?;
+        let got = &scores[qi * n_total..(qi + 1) * n_total];
+        indexer_rel = indexer_rel.max(rel_l2(got, &expected));
+        for (g, e) in got.iter().zip(&expected) {
+            indexer_abs = indexer_abs.max((g - e).abs());
+        }
+    }
+    if indexer_rel > 1e-4 {
+        return Err(format!(
+            "prompt WMMA indexer rel_l2={indexer_rel:.3e} exceeds 1e-4"
+        ));
+    }
+    println!(
+        "prompt WMMA indexer n={n_total} queries={iq_queries} chunks=3 max_rel_l2={indexer_rel:.3e} max_abs={indexer_abs:.3e}"
+    );
+
+    let queries = 7usize;
+    let selected: Vec<Vec<u32>> = vec![
+        vec![0],
+        (1..32).collect(),
+        (0..32).collect(),
+        (0..33).collect(),
+        (0..63).collect(),
+        (4090..4190).collect(),
+        (0..2048).map(|i| 1000 + 4 * i as u32).collect(),
+    ];
+    let n_selected: Vec<i32> = selected.iter().map(|s| s.len() as i32).collect();
+    let mut indices = vec![0u32; queries * k_top];
+    for (qi, sel) in selected.iter().enumerate() {
+        indices[qi * k_top..qi * k_top + sel.len()].copy_from_slice(sel);
+    }
+    let q = random_values(queries * 16 * 256, 0x9106);
+    let scale = 1.0f32 / 256.0f32.sqrt();
+    let mut expected = Vec::with_capacity(queries);
+    for qi in 0..queries {
+        expected.push(sparse::sparse_attention_indices(
+            &q[qi * 16 * 256..(qi + 1) * 16 * 256],
+            &k_f32,
+            &v_f32,
+            16,
+            256,
+            256,
+            scale,
+            &selected[qi],
+        )?);
+    }
+    let q_dev = DeviceBuf::from_slice(&q, Some(&stream))?;
+    let idx_dev = DeviceBuf::from_slice(&indices, Some(&stream))?;
+    let nsel_dev = DeviceBuf::from_slice(&n_selected, Some(&stream))?;
+    let mut out = DeviceBuf::<f32>::alloc(queries * 16 * 256)?;
+    gpu::nano_sparse_prompt_attention_f32(
+        &q_dev,
+        &idx_dev,
+        &nsel_dev,
+        cache.k_table(),
+        cache.v_table(),
+        &mut out,
+        queries,
+        16,
+        k_top,
+        cache.chunk_size(),
+        scale * std::f32::consts::LOG2_E,
+        Some(&stream),
+    )?;
+    let got = out.to_vec(Some(&stream))?;
+    let mut attn_rel = 0.0f32;
+    let mut attn_abs = 0.0f32;
+    for qi in 0..queries {
+        let g = &got[qi * 16 * 256..(qi + 1) * 16 * 256];
+        attn_rel = attn_rel.max(rel_l2(g, &expected[qi]));
+        for (a, b) in g.iter().zip(&expected[qi]) {
+            attn_abs = attn_abs.max((a - b).abs());
+        }
+    }
+    if attn_rel > 1e-4 {
+        return Err(format!(
+            "prompt WMMA attention rel_l2={attn_rel:.3e} exceeds 1e-4"
+        ));
+    }
+    println!(
+        "prompt WMMA attention queries={queries} cells=1,31,32,33,63,100,2048 chunks=3 max_rel_l2={attn_rel:.3e} max_abs={attn_abs:.3e}"
     );
     Ok(())
 }
@@ -1871,6 +2023,7 @@ fn run() -> Result<(), String> {
             run_batch_topk()?;
             run_indexer()?;
             run_attention()?;
+            run_prompt_wmma()?;
         }
         Some("cache") => run_cache()?,
         Some("topk") => {
@@ -1879,6 +2032,7 @@ fn run() -> Result<(), String> {
         }
         Some("indexer") => run_indexer()?,
         Some("attention") => run_attention()?,
+        Some("prompt") => run_prompt_wmma()?,
         Some("model") => run_model(&args[1..])?,
         Some("long") => run_long(&args[1..])?,
         Some("timing") => run_timing(&args[1..])?,
@@ -1887,7 +2041,7 @@ fn run() -> Result<(), String> {
         Some("cross") => run_cross(&args[1..])?,
         Some(other) => {
             return Err(format!(
-                "unknown mode `{other}` (use cache, topk, indexer, attention, model, long, timing, detail, batch, cross or all)"
+                "unknown mode `{other}` (use cache, topk, indexer, attention, prompt, model, long, timing, detail, batch, cross or all)"
             ))
         }
     }

@@ -19,7 +19,7 @@ constexpr int32_t kValDim = 256;
 constexpr int32_t kIdxDim = 128;
 constexpr int32_t kIndexerHeads = 4;
 constexpr int32_t kTopK = 2048;
-constexpr int32_t kMaxQueries = 8;
+constexpr int32_t kMaxQueries = 16;
 constexpr int32_t kKeyBlock = 512;
 constexpr int32_t kTopKBlock = 256;
 constexpr int32_t kSortBlock = 1024;
@@ -645,6 +645,452 @@ __global__ void __launch_bounds__(256) nano_sparse_attention_kernel(
     out[q_base + tid] = acc;
 }
 
+// Read-only prompt attention over the indexer-selected cells.  The layout
+// follows the RDNA4 prompt-attention design used by Strata's QSA path, adapted
+// to this model's geometry (16 query heads sharing one 256-wide KV head):
+// one block per query, four waves each owning 64 dimensions, and the 16 query
+// heads in one 16x16 WMMA tile.  A 32-cell tile is scored by q.k WMMA, an
+// online softmax produces p, and p.v WMMA accumulates the output.  q and p are
+// split into FP16 hi+lo parts so the result keeps about 22 bits; K/V are the
+// cache's existing FP16 rows.  The selected-cell list and the K/V tables are
+// read only.
+constexpr int32_t kPromptCells = 32;
+typedef _Float16 nano_pa_h8_t __attribute__((ext_vector_type(8)));
+typedef float nano_pa_f8_t __attribute__((ext_vector_type(8)));
+
+struct alignas(16) NanoPromptAttnSmem {
+    float part[4][16][kPromptCells + 1];
+    float p[16][kPromptCells + 1];
+    _Float16 v[4][kPromptCells][64];
+    int32_t valid[kPromptCells];
+    float qmax[4];
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+};
+
+__device__ __forceinline__ nano_pa_f8_t nano_pa_wmma(
+    nano_pa_h8_t a,
+    nano_pa_h8_t b,
+    nano_pa_f8_t c
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    __builtin_trap();
+    return c;
+#endif
+}
+
+__global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ indices,
+    const int32_t* __restrict__ n_selected,
+    const uint64_t* __restrict__ k_table,
+    const uint64_t* __restrict__ v_table,
+    float* __restrict__ out,
+    int32_t index_stride,
+    int32_t chunk_size,
+    int32_t top_k,
+    float scale_log2
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t qi = static_cast<int64_t>(blockIdx.x);
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+    const int32_t col16 = lane & 15;
+    const int32_t half = lane >> 4;
+    const int32_t dim0 = warp * 64;
+    int32_t n = __ldg(n_selected + qi);
+    if (n > top_k) {
+        n = top_k;
+    }
+    const size_t q_base = static_cast<size_t>(qi) * 16 * 256;
+    const float* qp = q + q_base;
+    if (n <= 0) {
+        for (int32_t i = tid; i < 16 * 256; i += 128) {
+            out[q_base + i] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ NanoPromptAttnSmem S;
+    float qm = 0.0f;
+    for (int32_t i = tid; i < 16 * 256; i += 128) {
+        qm = fmaxf(qm, fabsf(qp[i]));
+    }
+    for (int32_t o = 16; o > 0; o >>= 1) {
+        qm = fmaxf(qm, __shfl_xor(qm, o));
+    }
+    if (lane == 0) {
+        S.qmax[warp] = qm;
+    }
+    if (tid < 16) {
+        S.mrow[tid] = -INFINITY;
+        S.lsum[tid] = 0.0f;
+    }
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int32_t qe = 0;
+    if (qm > 0.0f) {
+        frexpf(qm, &qe);
+    }
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(scale_log2, qe - 14);
+
+    nano_pa_h8_t qh[4];
+    nano_pa_h8_t ql[4];
+#pragma unroll
+    for (int32_t kk = 0; kk < 4; ++kk) {
+        float x[8];
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            x[i] = qp[col16 * 256 + dim0 + kk * 16 + half * 8 + i];
+        }
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            const float v = x[i] * qup;
+            const _Float16 hi = (_Float16) v;
+            qh[kk][i] = hi;
+            ql[kk][i] = (_Float16) (v - static_cast<float>(hi));
+        }
+    }
+
+    nano_pa_f8_t acc[4];
+#pragma unroll
+    for (int32_t j = 0; j < 4; ++j) {
+        acc[j] = nano_pa_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    const int32_t n_chunks = (n + kPromptCells - 1) / kPromptCells;
+    for (int32_t ci = 0; ci < n_chunks; ++ci) {
+        const int32_t c0 = ci * kPromptCells;
+        const uint32_t* ids = indices + static_cast<size_t>(qi) * index_stride + c0;
+
+        // Stage this wave's 64 V values for all 32 cells.
+        {
+            const int32_t c = c0 + lane;
+            const bool valid = c < n;
+            if (warp == 0) {
+                S.valid[lane] = valid ? 1 : 0;
+            }
+            uint4* dst = reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
+            if (valid) {
+                const uint32_t cell = ids[lane];
+                const int32_t chunk = static_cast<int32_t>(cell) / chunk_size;
+                const int32_t off = static_cast<int32_t>(cell) - chunk * chunk_size;
+                const __half* vrow =
+                    reinterpret_cast<const __half*>(v_table[chunk]) +
+                    static_cast<size_t>(off) * 256 + dim0;
+                const uint4* src = reinterpret_cast<const uint4*>(vrow);
+#pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    dst[j] = src[j];
+                }
+            } else {
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    dst[j] = zero;
+                }
+            }
+        }
+
+        // Fetch this lane's K fragments for the two 16-cell halves.
+        nano_pa_h8_t kf[2][4];
+#pragma unroll
+        for (int32_t nt = 0; nt < 2; ++nt) {
+            const int32_t c = c0 + nt * 16 + col16;
+            const bool valid = c < n;
+            const __half* krow = nullptr;
+            if (valid) {
+                const uint32_t cell = indices[static_cast<size_t>(qi) * index_stride + c];
+                const int32_t chunk = static_cast<int32_t>(cell) / chunk_size;
+                const int32_t off = static_cast<int32_t>(cell) - chunk * chunk_size;
+                krow = reinterpret_cast<const __half*>(k_table[chunk]) +
+                       static_cast<size_t>(off) * 256 + dim0;
+            }
+#pragma unroll
+            for (int32_t kk = 0; kk < 4; ++kk) {
+                nano_pa_h8_t kv;
+                if (valid) {
+                    union {
+                        uint4 u;
+                        nano_pa_h8_t h;
+                    } tmp;
+                    tmp.u = *reinterpret_cast<const uint4*>(krow + kk * 16 + half * 8);
+                    kv = tmp.h;
+                } else {
+#pragma unroll
+                    for (int32_t i = 0; i < 8; ++i) {
+                        kv[i] = 0;
+                    }
+                }
+                kf[nt][kk] = kv;
+            }
+        }
+
+        // q.k, per wave (64 dimensions), with q hi+lo splitting.
+#pragma unroll
+        for (int32_t nt = 0; nt < 2; ++nt) {
+            nano_pa_f8_t s = nano_pa_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int32_t kk = 0; kk < 4; ++kk) {
+                s = nano_pa_wmma(qh[kk], kf[nt][kk], s);
+                s = nano_pa_wmma(ql[kk], kf[nt][kk], s);
+            }
+#pragma unroll
+            for (int32_t i = 0; i < 8; ++i) {
+                S.part[warp][half * 8 + i][nt * 16 + col16] = s[i];
+            }
+        }
+        __syncthreads();
+
+        // Online softmax over the 32 cells for the 16 query heads.
+        {
+            const int32_t r = tid >> 3;
+            const int32_t sub = tid & 7;
+            float x[4];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                const int32_t c = sub * 4 + j;
+                x[j] = S.valid[c]
+                    ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) +
+                       S.part[3][r][c]) * qdown
+                    : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int32_t o = 1; o < 8; o <<= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, o));
+            }
+            const float m_old = S.mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                const float e = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - m_new);
+                S.p[r][sub * 4 + j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int32_t o = 1; o < 8; o <<= 1) {
+                sum += __shfl_xor(sum, o);
+            }
+            if (sub == 0) {
+                const float a = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                S.alpha[r] = a;
+                S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // p.v: p hi+lo against the FP16 V rows, four 16-dim tiles.
+        nano_pa_f8_t tmp[4];
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+            tmp[j] = nano_pa_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+#pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t cb = ks * 16 + half * 8;
+            nano_pa_h8_t ah;
+            nano_pa_h8_t al;
+#pragma unroll
+            for (int32_t i = 0; i < 8; ++i) {
+                const float pv = S.p[col16][cb + i];
+                const _Float16 hi = (_Float16) pv;
+                ah[i] = hi;
+                al[i] = (_Float16) (pv - static_cast<float>(hi));
+            }
+#pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                const int32_t d = j * 16 + col16;
+                nano_pa_h8_t b;
+#pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    b[i] = S.v[warp][cb + i][d];
+                }
+                tmp[j] = nano_pa_wmma(ah, b, tmp[j]);
+                tmp[j] = nano_pa_wmma(al, b, tmp[j]);
+            }
+        }
+        float a[8];
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            a[i] = S.alpha[half * 8 + i];
+        }
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int32_t i = 0; i < 8; ++i) {
+                acc[j][i] = fmaf(acc[j][i], a[i], tmp[j][i]);
+            }
+        }
+    }
+
+    float inv[8];
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+        const float l = S.lsum[half * 8 + i];
+        inv[i] = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    }
+#pragma unroll
+    for (int32_t j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            const int32_t row = half * 8 + i;
+            out[q_base + static_cast<size_t>(row) * 256 + dim0 + j * 16 + col16] =
+                acc[j][i] * inv[i];
+        }
+    }
+#endif
+}
+
+// Read-only WMMA indexer scores for a 16-query tile.  Each block scores 128
+// keys (eight 16-key WMMA tiles); four waves own the four indexer heads, so
+// the same staged FP16 key tile feeds all heads.  Scores have the exact
+// reLU-per-head-weighted-sum form of the scalar indexer; q is split into FP16
+// hi+lo parts and the FP16 indexer-key cache is read as is.
+struct alignas(16) NanoIndexerPromptSmem {
+    float part[4][16][17];
+    float w[16][4];
+    _Float16 k[16][128];
+    float qmax[4];
+};
+
+__global__ __launch_bounds__(128) void nano_sparse_indexer_scores_prompt_wmma_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw,
+    const uint64_t* __restrict__ idx_table,
+    float* __restrict__ scores,
+    int32_t queries,
+    int32_t score_stride,
+    int32_t n_total,
+    int32_t chunk_size,
+    float indexer_scale
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    if (queries <= 0 || queries > 16) {
+        return;
+    }
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+    const int32_t col16 = lane & 15;
+    const int32_t half = lane >> 4;
+
+    __shared__ NanoIndexerPromptSmem S;
+    float qm = 0.0f;
+    for (int32_t i = tid; i < queries * 4 * 128; i += 128) {
+        qm = fmaxf(qm, fabsf(iq[i]));
+    }
+    for (int32_t o = 16; o > 0; o >>= 1) {
+        qm = fmaxf(qm, __shfl_xor(qm, o));
+    }
+    if (lane == 0) {
+        S.qmax[warp] = qm;
+    }
+    if (tid < 64) {
+        S.w[tid >> 2][tid & 3] = (tid >> 2 < queries) ? iw[tid] : 0.0f;
+    }
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int32_t qe = 0;
+    if (qm > 0.0f) {
+        frexpf(qm, &qe);
+    }
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(indexer_scale, qe - 14);
+
+    nano_pa_h8_t qh[8];
+    nano_pa_h8_t ql[8];
+    const int32_t head = warp;
+#pragma unroll
+    for (int32_t kk = 0; kk < 8; ++kk) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            float v = 0.0f;
+            if (col16 < queries) {
+                v = iq[(static_cast<size_t>(col16) * 4 + head) * 128 +
+                       kk * 16 + half * 8 + i];
+            }
+            v *= qup;
+            const _Float16 hi = (_Float16) v;
+            qh[kk][i] = hi;
+            ql[kk][i] = (_Float16) (v - static_cast<float>(hi));
+        }
+    }
+
+    const int32_t key_base0 = static_cast<int32_t>(blockIdx.x) * 128;
+    for (int32_t tile = 0; tile < 8; ++tile) {
+        const int32_t base = key_base0 + tile * 16;
+        if (base >= n_total) {
+            break;
+        }
+        // Vectorized stage of 16 FP16 key rows (128 dims each).
+        {
+            const int32_t key = tid >> 3;
+            const int32_t part = tid & 7;
+            const int32_t gkey = base + key;
+            _Float16* dst0 = &S.k[key][part * 16];
+            _Float16* dst1 = &S.k[key][part * 16 + 8];
+            if (gkey < n_total) {
+                const int32_t chunk = gkey / chunk_size;
+                const int32_t off = gkey - chunk * chunk_size;
+                const __half* src =
+                    reinterpret_cast<const __half*>(idx_table[chunk]) +
+                    static_cast<size_t>(off) * 128 + part * 16;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(src);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8);
+                *reinterpret_cast<uint4*>(dst0) = v0;
+                *reinterpret_cast<uint4*>(dst1) = v1;
+            } else {
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(dst0) = zero;
+                *reinterpret_cast<uint4*>(dst1) = zero;
+            }
+        }
+        __syncthreads();
+        nano_pa_f8_t s = nano_pa_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int32_t kk = 0; kk < 8; ++kk) {
+            union {
+                uint4 u;
+                nano_pa_h8_t h;
+            } kt;
+            kt.u = *reinterpret_cast<const uint4*>(
+                &S.k[col16][kk * 16 + half * 8]
+            );
+            s = nano_pa_wmma(qh[kk], kt.h, s);
+            s = nano_pa_wmma(ql[kk], kt.h, s);
+        }
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            S.part[head][half * 8 + i][col16] = s[i];
+        }
+        __syncthreads();
+        for (int32_t idx = tid; idx < 256; idx += 128) {
+            const int32_t qr = idx >> 4;
+            const int32_t kc = idx & 15;
+            if (qr < queries && base + kc < n_total) {
+                float score = 0.0f;
+#pragma unroll
+                for (int32_t h = 0; h < 4; ++h) {
+                    score += fmaxf(S.part[h][qr][kc], 0.0f) * S.w[qr][h];
+                }
+                scores[static_cast<size_t>(qr) * score_stride + base + kc] =
+                    score * qdown;
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
 } // namespace
 
 extern "C" {
@@ -859,6 +1305,65 @@ int32_t my_hip_nano_sparse_attention_f32(
         q, indices, n_selected, fixed_n_selected,
         k_table, v_table, out,
         queries, n_head, index_stride, chunk_size, scale
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_sparse_prompt_attention_f32(
+    const float* q,
+    const uint32_t* indices,
+    const int32_t* n_selected,
+    const uint64_t* k_table,
+    const uint64_t* v_table,
+    float* out,
+    int32_t queries,
+    int32_t n_head,
+    int32_t index_stride,
+    int32_t chunk_size,
+    float scale_log2,
+    void* stream
+) {
+    if (q == nullptr || indices == nullptr || n_selected == nullptr ||
+        k_table == nullptr || v_table == nullptr || out == nullptr ||
+        queries <= 0 || n_head != 16 || index_stride < kTopK ||
+        chunk_size <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(128);
+    const dim3 grid(static_cast<unsigned int>(queries));
+    hipLaunchKernelGGL(
+        nano_sparse_prompt_attention_wmma_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q, indices, n_selected, k_table, v_table, out,
+        index_stride, chunk_size, kTopK, scale_log2
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
+    const float* iq,
+    const float* iw,
+    const uint64_t* idx_table,
+    float* scores,
+    int32_t queries,
+    int32_t score_stride,
+    int32_t n_total,
+    int32_t chunk_size,
+    float indexer_scale,
+    void* stream
+) {
+    if (iq == nullptr || iw == nullptr || idx_table == nullptr ||
+        scores == nullptr || queries <= 0 || queries > 16 ||
+        score_stride < n_total || n_total <= 0 || chunk_size <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(128);
+    const dim3 grid(static_cast<unsigned int>((n_total + 127) / 128));
+    hipLaunchKernelGGL(
+        nano_sparse_indexer_scores_prompt_wmma_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        iq, iw, idx_table, scores, queries, score_stride, n_total,
+        chunk_size, indexer_scale
     );
     return static_cast<int32_t>(hipGetLastError());
 }
