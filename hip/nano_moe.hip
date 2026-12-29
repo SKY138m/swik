@@ -89,6 +89,46 @@ __device__ __forceinline__ int32_t signed_mag(uint32_t mag, uint32_t signs, int 
     return (signs & (1u << bit)) ? -m : m;
 }
 
+__device__ __forceinline__ int32_t nano_moe_sdot4(int32_t a, int32_t b, int32_t c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    const int8_t* pa = reinterpret_cast<const int8_t*>(&a);
+    const int8_t* pb = reinterpret_cast<const int8_t*>(&b);
+    return c + pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3];
+#endif
+}
+
+__device__ __forceinline__ int32_t nano_moe_dot8_i8(
+    int32_t w0, int32_t w1, int32_t x0, int32_t x1
+) {
+    // Two RDNA4 signed byte-dot instructions replace eight scalar
+    // sign-extend/multiply/add sequences.  The integer product is exact and
+    // associative, so the per-block sum is unchanged.
+    return nano_moe_sdot4(w1, x1, nano_moe_sdot4(w0, x0, 0));
+}
+
+__device__ __forceinline__ int32_t nano_moe_sum8_i8(int32_t x0, int32_t x1) {
+    return nano_moe_sdot4(
+        0x01010101, x1, nano_moe_sdot4(0x01010101, x0, 0)
+    );
+}
+
+// Force a standalone IEEE round-to-nearest multiply.  The HIP compiler
+// contracts an adjacent `__fmul_rn` + `__fadd_rn` into an FMA even with the
+// file's fp-contract pragma, which changed the last bit of the Q8_K row sum.
+// The explicit instruction keeps the multiply rounded on its own, matching
+// the CPU reference and the previous expert kernel.
+__device__ __forceinline__ float nano_moe_mul_rn_sep(float a, float b) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float out;
+    asm volatile("v_mul_f32 %0, %1, %2" : "=v"(out) : "v"(a), "v"(b));
+    return out;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+
 __device__ __forceinline__ float dot_block_iq2xxs(
     const uint8_t* b,
     const int8_t* q8,
@@ -452,7 +492,32 @@ __global__ void __launch_bounds__(256) nano_moe_relu_sqr_q8k_kernel(
     ob[4 + tid] = static_cast<uint8_t>(static_cast<int8_t>(q));
 }
 
-__global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
+__device__ __forceinline__ int32_t nano_moe_warp_sum_i32(int32_t v) {
+    v += __shfl_down(v, 16);
+    v += __shfl_down(v, 8);
+    v += __shfl_down(v, 4);
+    v += __shfl_down(v, 2);
+    v += __shfl_down(v, 1);
+    return v;
+}
+
+__device__ __forceinline__ int32_t nano_moe_apply_sign4(uint32_t g, uint32_t sg4) {
+    const uint32_t add4 = ((sg4 * 0x10204080u) & 0x80808080u) >> 7;
+    const uint32_t xor4 = add4 * 0xFFu;
+    return static_cast<int32_t>((g ^ xor4) + add4);
+}
+
+// Warp-cooperative routed-expert GEMV.  The old kernel assigned one
+// complete row to one thread; adjacent lanes then read 32 different rows with
+// a ~200-1400 byte stride, so almost every byte touched a separate cache line
+// and the effective bandwidth stayed near 100 GB/s.  Here one warp owns one
+// row: lane = (ib32<<2)|l covers the same 8 weights of a 256-element block
+// that the batch matmul uses, the lane products are reduced as integers per
+// block, and lane 0 performs the same float scaling and block accumulation as
+// `dot_block`.  Integer addition is associative, so the output stays bitwise
+// equal to the CPU/GGML Q8_K rule while weight reads become coalesced.
+template <int QT, int BLK_BYTES>
+__global__ void __launch_bounds__(256) nano_moe_expert_dot_warp_kernel(
     const uint8_t* __restrict__ q8_blocks,
     const uint64_t* __restrict__ table,
     const uint32_t* __restrict__ ids,
@@ -460,19 +525,17 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     int32_t used,
     int32_t rows,
     int32_t n_blocks,
-    int32_t weight_type,
-    int32_t block_bytes,
     int32_t down_offset,
     int32_t q8_choice_stride_blocks,
     uint64_t choice_mask
 ) {
-    const int32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t wave = threadIdx.x >> 5;
+    const int32_t row = blockIdx.x * 8 + wave;
     const int32_t choice = blockIdx.y;
     if (choice >= used || row >= rows) {
         return;
     }
-    // Masked experts are packed in increasing original-choice order.  A
-    // single-bit test also keeps the full-choice path behaving as before.
     if (((choice_mask >> choice) & 1ull) == 0ull) {
         return;
     }
@@ -482,35 +545,148 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     const int32_t packed_choice = __popcll(choice_mask & lower_bits);
     const uint64_t base = table[ids[choice]];
     if (base == 0) {
-        out[static_cast<size_t>(packed_choice) * rows + row] = 0.0f;
+        if (lane == 0) {
+            out[static_cast<size_t>(packed_choice) * rows + row] = 0.0f;
+        }
         return;
     }
     const uint8_t* matrix =
         reinterpret_cast<const uint8_t*>(base) + static_cast<size_t>(down_offset);
-    const size_t row_bytes = static_cast<size_t>(n_blocks) * block_bytes;
+    const size_t row_bytes = static_cast<size_t>(n_blocks) * BLK_BYTES;
     const uint8_t* row_ptr = matrix + static_cast<size_t>(row) * row_bytes;
-    // A zero stride means every expert choice shares the same Q8_K row; the
-    // down product passes n_blocks so each packed choice has its own row.
     const uint8_t* q8_choice =
         q8_blocks + static_cast<size_t>(packed_choice) *
             static_cast<size_t>(q8_choice_stride_blocks) * kQ8KBlockBytes;
 
+    const int32_t ib32 = lane >> 2;
+    const int32_t l = lane & 3;
+    const int32_t q8_off = ib32 * 32 + l * 8;
     float acc = 0.0f;
     for (int32_t ib = 0; ib < n_blocks; ++ib) {
-        const uint8_t* b = row_ptr + static_cast<size_t>(ib) * block_bytes;
+        const uint8_t* b = row_ptr + static_cast<size_t>(ib) * BLK_BYTES;
         const uint8_t* q8_block =
             q8_choice + static_cast<size_t>(ib) * kQ8KBlockBytes;
         const float dx = __uint_as_float(rd_u32(q8_block, 0));
-        const int8_t* qs = reinterpret_cast<const int8_t*>(q8_block + 4);
-        const float block = dot_block(weight_type, b, qs, dx);
-        acc = __fadd_rn(acc, block);
+        const uint8_t* qs = q8_block + 4;
+        const int32_t x0 = rd_u32(qs, q8_off);
+        const int32_t x1 = rd_u32(qs, q8_off + 4);
+
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        int32_t ls = 1;
+        int32_t delta = 1;
+        int32_t c1 = 0;
+        int32_t c2 = 0;
+        if constexpr (QT == kIQ3S) {
+            const uint8_t sc = b[106 + (ib32 >> 1)];
+            ls = 1 + 2 * ((ib32 & 1) ? (sc >> 4) : (sc & 15));
+            const uint8_t qh = b[66 + ib32];
+            const uint8_t sg = b[74 + 4 * ib32 + l];
+            const uint16_t qs2 = rd_u16(b, 2 + 8 * ib32 + 2 * l);
+            const uint32_t g1 = iq3s_grid[(qs2 & 0xFFu) |
+                ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = iq3s_grid[(qs2 >> 8) |
+                ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u)];
+            w0 = nano_moe_apply_sign4(g1, sg & 15u);
+            w1 = nano_moe_apply_sign4(g2, sg >> 4);
+            c1 = nano_moe_dot8_i8(w0, w1, x0, x1) * ls;
+        } else if constexpr (QT == kIQ3XXS) {
+            const uint32_t aux = rd_u32(b, 66 + 4 * ib32);
+            ls = 2 * static_cast<int32_t>(aux >> 28) + 1;
+            const uint16_t qs2 = rd_u16(b, 2 + 8 * ib32 + 2 * l);
+            iq_sign_pair_from_s7(
+                (aux >> (7 * l)) & 127u,
+                iq3xxs_grid[qs2 & 0xFFu],
+                iq3xxs_grid[qs2 >> 8],
+                w0, w1);
+            c1 = nano_moe_dot8_i8(w0, w1, x0, x1) * ls;
+        } else if constexpr (QT == kIQ2S) {
+            const uint8_t sc = b[74 + ib32];
+            ls = 1 + 2 * ((l < 2) ? (sc & 15) : (sc >> 4));
+            const uint8_t qh = b[66 + ib32];
+            const uint32_t gidx = static_cast<uint32_t>(b[2 + 4 * ib32 + l])
+                | ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
+            const uint64_t g64 = iq2s_grid[gidx];
+            const uint8_t sg = b[34 + 4 * ib32 + l];
+            w0 = nano_moe_apply_sign4(static_cast<uint32_t>(g64), sg & 15u);
+            w1 = nano_moe_apply_sign4(static_cast<uint32_t>(g64 >> 32), sg >> 4);
+            c1 = nano_moe_dot8_i8(w0, w1, x0, x1) * ls;
+        } else if constexpr (QT == kIQ2XS) {
+            const uint8_t sc = b[66 + ib32];
+            ls = 1 + 2 * ((l < 2) ? (sc & 15) : (sc >> 4));
+            const uint16_t q = rd_u16(b, 2 + 8 * ib32 + 2 * l);
+            const uint64_t g64 = iq2xs_grid[q & 511u];
+            iq_sign_pair_from_s7(
+                q >> 9,
+                static_cast<uint32_t>(g64),
+                static_cast<uint32_t>(g64 >> 32),
+                w0, w1);
+            c1 = nano_moe_dot8_i8(w0, w1, x0, x1) * ls;
+        } else if constexpr (QT == kIQ2XXS) {
+            const uint32_t aux0 = rd_u32(b, 2 + 8 * ib32);
+            const uint32_t aux1 = rd_u32(b, 6 + 8 * ib32);
+            ls = 2 * static_cast<int32_t>(aux1 >> 28) + 1;
+            const uint64_t g64 = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+            iq_sign_pair_from_s7(
+                (aux1 >> (7 * l)) & 127u,
+                static_cast<uint32_t>(g64),
+                static_cast<uint32_t>(g64 >> 32),
+                w0, w1);
+            c1 = nano_moe_dot8_i8(w0, w1, x0, x1) * ls;
+        } else if constexpr (QT == kIQ1M) {
+            const uint8_t qh_byte = b[32 + 2 * ib32 + (l >> 1)];
+            delta = (qh_byte & ((l & 1) ? 0x80u : 0x08u)) ? -1 : 1;
+            const uint16_t gidx = static_cast<uint16_t>(b[4 * ib32 + l]) |
+                ((static_cast<uint16_t>(qh_byte) << (8 - 4 * (l & 1))) & 0x700u);
+            const uint64_t g = iq1s_grid[gidx];
+            const int32_t sum1 = nano_moe_dot8_i8(
+                static_cast<int32_t>(g), static_cast<int32_t>(g >> 32), x0, x1);
+            const int32_t sum2 = nano_moe_sum8_i8(x0, x1);
+            const uint16_t scv = rd_u16(b, 48 + 2 * (ib32 >> 1));
+            const int sh = 6 * (ib32 & 1);
+            const int32_t ls1 = 2 * static_cast<int32_t>((scv >> sh) & 7) + 1;
+            const int32_t ls2 = 2 * static_cast<int32_t>((scv >> (sh + 3)) & 7) + 1;
+            ls = (l < 2) ? ls1 : ls2;
+            c1 = sum1 * ls;
+            c2 = sum2 * delta * ls;
+        }
+
+        if constexpr (QT == kIQ1M) {
+            const int32_t sumi1 = nano_moe_warp_sum_i32(c1);
+            const int32_t sumi2 = nano_moe_warp_sum_i32(c2);
+            if (lane == 0) {
+                const uint16_t sc0 = rd_u16(b, 48);
+                const uint16_t sc1 = rd_u16(b, 50);
+                const uint16_t sc2 = rd_u16(b, 52);
+                const uint16_t sc3 = rd_u16(b, 54);
+                const uint16_t s16 = static_cast<uint16_t>(
+                    (sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) |
+                    ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+                const float d = __fmul_rn(f16_bits_to_f32(s16), dx);
+                const float delta_sum = __fadd_rn(
+                    static_cast<float>(sumi1),
+                    nano_moe_mul_rn_sep(0.125f, static_cast<float>(sumi2))
+                );
+                const float block = nano_moe_mul_rn_sep(d, delta_sum);
+                acc = __fadd_rn(acc, block);
+            }
+        } else {
+            const int32_t bsum = nano_moe_warp_sum_i32(c1);
+            if (lane == 0) {
+                const float d = __fmul_rn(f16_bits_to_f32(rd_u16(b, 0)), dx);
+                const float block = nano_moe_mul_rn_sep(d, static_cast<float>(bsum));
+                acc = __fadd_rn(acc, block);
+            }
+        }
     }
-    if (weight_type == kIQ2XXS || weight_type == kIQ2XS || weight_type == kIQ2S) {
-        acc = __fmul_rn(acc, 0.125f);
-    } else if (weight_type == kIQ3XXS) {
-        acc = __fmul_rn(acc, 0.25f);
+    if (lane == 0) {
+        if constexpr (QT == kIQ2XXS || QT == kIQ2XS || QT == kIQ2S) {
+            acc = __fmul_rn(acc, 0.125f);
+        } else if constexpr (QT == kIQ3XXS) {
+            acc = __fmul_rn(acc, 0.25f);
+        }
+        out[static_cast<size_t>(packed_choice) * rows + row] = acc;
     }
-    out[static_cast<size_t>(packed_choice) * rows + row] = acc;
 }
 
 __global__ void nano_moe_flag_release_kernel(int32_t* flag, int32_t value) {
@@ -795,7 +971,7 @@ __global__ void __launch_bounds__(256) nano_moe_combine_split_kernel(
 // helpers support the grouped IU8 WMMA expert path.
 __global__ void __launch_bounds__(512) nano_moe_router_batch_kernel(
     const float* __restrict__ x,
-    const float* __restrict__ gate,
+    const float* __restrict__ gate_t,
     const float* __restrict__ bias,
     float* __restrict__ topk_probs,
     uint32_t* __restrict__ topk_ids,
@@ -821,10 +997,12 @@ __global__ void __launch_bounds__(512) nano_moe_router_batch_kernel(
     __syncthreads();
 
     if (tid < n_expert) {
-        const float* row = gate + static_cast<size_t>(tid) * n_embd;
         float acc = 0.0f;
         for (int32_t j = 0; j < n_embd; ++j) {
-            acc = __fadd_rn(acc, __fmul_rn(row[j], s_x[j]));
+            acc = __fadd_rn(
+                acc,
+                __fmul_rn(gate_t[static_cast<size_t>(j) * n_expert + tid], s_x[j])
+            );
         }
         const float e = expf(-acc);
         const float prob = __fdiv_rn(1.0f, __fadd_rn(1.0f, e));
@@ -976,14 +1154,17 @@ int32_t my_hip_nano_moe_expert_dot_f32(
     const uint64_t choice_mask =
         (used == 64) ? ~0ull : ((1ull << used) - 1ull);
     const dim3 block(256);
-    const dim3 grid((rows + 255) / 256, used);
-    hipLaunchKernelGGL(
-        nano_moe_expert_dot_kernel,
-        grid, block, 0, static_cast<hipStream_t>(stream),
-        q8_blocks, table, ids, out, used, rows, n_blocks,
-        weight_type, block_bytes, down_offset, q8_choice_stride_blocks,
-        choice_mask
-    );
+    const dim3 grid((rows + 7) / 8, used);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (weight_type) {
+        case kIQ2XXS: hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2XXS, 66>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ2XS:  hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2XS, 74>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ3XXS: hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ3XXS, 98>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ3S:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ3S, 110>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ2S:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2S, 82>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ1M:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ1M, 56>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        default:      return static_cast<int32_t>(hipErrorInvalidValue);
+    }
     return static_cast<int32_t>(hipGetLastError());
 }
 
@@ -1014,14 +1195,17 @@ int32_t my_hip_nano_moe_expert_dot_masked_f32(
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     const dim3 block(256);
-    const dim3 grid((rows + 255) / 256, used);
-    hipLaunchKernelGGL(
-        nano_moe_expert_dot_kernel,
-        grid, block, 0, static_cast<hipStream_t>(stream),
-        q8_blocks, table, ids, out, used, rows, n_blocks,
-        weight_type, block_bytes, down_offset, q8_choice_stride_blocks,
-        choice_mask
-    );
+    const dim3 grid((rows + 7) / 8, used);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (weight_type) {
+        case kIQ2XXS: hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2XXS, 66>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ2XS:  hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2XS, 74>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ3XXS: hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ3XXS, 98>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ3S:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ3S, 110>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ2S:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ2S, 82>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        case kIQ1M:   hipLaunchKernelGGL((nano_moe_expert_dot_warp_kernel<kIQ1M, 56>), grid, block, 0, s, q8_blocks, table, ids, out, used, rows, n_blocks, down_offset, q8_choice_stride_blocks, choice_mask); break;
+        default:      return static_cast<int32_t>(hipErrorInvalidValue);
+    }
     return static_cast<int32_t>(hipGetLastError());
 }
 

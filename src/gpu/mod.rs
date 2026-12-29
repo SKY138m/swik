@@ -2180,6 +2180,46 @@ pub fn nano_write_streams_f32(
     )
 }
 
+/// In-place hyper-connection write for the prompt path.  All input stream
+/// values for a position are read before the outputs overwrite them.
+pub fn nano_write_streams_inplace_f32(
+    streams: &mut DeviceBuf<f32>,
+    mix: &DeviceBuf<f32>,
+    write_w: &DeviceBuf<f32>,
+    update: &DeviceBuf<f32>,
+    m: usize,
+    n_streams: usize,
+    dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0
+        || n_streams == 0
+        || n_streams > 8
+        || dim == 0
+        || streams.len() < m * n_streams * dim
+        || mix.len() != n_streams * n_streams
+        || write_w.len() != n_streams
+        || update.len() < m * dim
+    {
+        return Err("nano_write_streams_inplace_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_write_streams_inplace_f32(
+                streams.as_mut_ptr(),
+                mix.as_ptr(),
+                write_w.as_ptr(),
+                update.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_streams).map_err(|_| "n_streams overflow")?,
+                i32::try_from(dim).map_err(|_| "dim overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_write_streams_inplace_f32",
+    )
+}
+
 /// NemoChonk relu-square activation `relu(16*tanh(x/16))^2`.
 pub fn nano_relu_sqr_f32(
     x: &DeviceBuf<f32>,
@@ -4497,6 +4537,175 @@ pub fn copy_prefix_h2d<T: GpuScalar>(
         },
         "copy_prefix_h2d",
     )
+}
+
+/// Copy `src` into the first `src.len()` elements of `dst` through a bounded
+/// pinned staging buffer.  The GPU copy only ever reads pinned host memory;
+/// the staging buffer is reused only after the preceding copy has completed
+/// and is synchronized before it is freed.  Chunks are at most 64 MiB.
+fn copy_slice_pinned<T: GpuScalar>(
+    dst: &mut DeviceBuf<T>,
+    src: &[T],
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let element_bytes = std::mem::size_of::<T>();
+    if src.is_empty() {
+        return Ok(());
+    }
+    const CHUNK: usize = 64 * 1024 * 1024;
+    let chunk_elems = (CHUNK / element_bytes).max(1);
+    let mut staging =
+        HostPinnedBuf::alloc(src.len().min(chunk_elems) * element_bytes, false)?;
+    let mut pending: Option<GpuEvent> = None;
+    let result = (|| -> Result<(), String> {
+        for (i, chunk) in src.chunks(chunk_elems).enumerate() {
+            if let Some(ev) = pending.take() {
+                ev.synchronize()?;
+            }
+            let bytes = chunk.len() * element_bytes;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr() as *const u8,
+                    staging.as_mut_ptr(),
+                    bytes,
+                );
+            }
+            let ev = GpuEvent::new()?;
+            memcpy_h2d_async(
+                unsafe { dst.as_mut_ptr().add(i * chunk_elems) } as *mut c_void,
+                staging.as_ptr() as *const c_void,
+                bytes,
+                stream,
+            )?;
+            if let Err(e) = ev.record(stream) {
+                if let Some(s) = stream {
+                    let _ = s.sync();
+                }
+                return Err(e);
+            }
+            pending = Some(ev);
+        }
+        Ok(())
+    })();
+    if let Some(ev) = pending {
+        let _ = ev.synchronize();
+    }
+    result
+}
+
+/// Copy a typed slice into a new device buffer through pinned staging.
+pub fn upload_slice_pinned<T: GpuScalar>(
+    src: &[T],
+    stream: Option<&GpuStream>,
+) -> Result<DeviceBuf<T>, String> {
+    let mut dst = DeviceBuf::<T>::alloc(src.len())?;
+    copy_slice_pinned(&mut dst, src, stream)?;
+    Ok(dst)
+}
+
+/// Overwrite the leading elements of an existing device buffer through pinned
+/// staging.  The call waits for the staged copies before returning, so a
+/// short-lived staging buffer is safe; callers that need the copy ordered on
+/// the stream without a host wait should keep a persistent pinned buffer.
+pub fn copy_from_host_pinned<T: GpuScalar>(
+    dst: &mut DeviceBuf<T>,
+    src: &[T],
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if src.len() > dst.len() {
+        return Err("copy_from_host_pinned: host_data exceeds device buffer".into());
+    }
+    copy_slice_pinned(dst, src, stream)
+}
+
+/// Copy a byte slice into a new device buffer through a bounded pinned
+/// staging buffer.  The source may be an mmap'd tensor or ordinary pageable
+/// memory; the GPU copy only ever reads pinned host memory.
+pub fn upload_bytes_pinned(
+    src: &[u8],
+    stream: Option<&GpuStream>,
+) -> Result<DeviceBuf<u8>, String> {
+    upload_slice_pinned(src, stream)
+}
+
+/// Pinned host staging whose lifetime outlives an asynchronous H2D copy.
+///
+/// Copy the source into [`stage`](Self::stage), issue the H2D copy, then
+/// [`record`](Self::record) after the copy.  The guard does not wait before
+/// returning, so kernels enqueued after the copy keep the GPU busy; its
+/// `Drop` waits for the recorded event before freeing the pinned buffers.
+/// Recording again replaces the event position, and the last recorded copy
+/// implies all earlier same-stream copies have completed.
+pub struct PinnedUpload {
+    hosts: Vec<HostPinnedBuf>,
+    event: Option<GpuEvent>,
+    recorded: bool,
+}
+
+impl PinnedUpload {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            hosts: Vec::new(),
+            event: None,
+            recorded: false,
+        })
+    }
+
+    /// Copy `src` into a newly allocated pinned host buffer owned by this
+    /// guard and return its pointer for the H2D copy.
+    pub fn stage<T: GpuScalar>(&mut self, src: &[T]) -> Result<*const c_void, String> {
+        let bytes = src
+            .len()
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or("PinnedUpload size overflow")?;
+        let mut host = HostPinnedBuf::alloc(bytes.max(1), false)?;
+        if bytes > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr() as *const u8,
+                    host.as_mut_ptr(),
+                    bytes,
+                );
+            }
+        }
+        // Create the event only when staging is used.  Decode passes through
+        // this guard with no selection arrays, so it should not create an
+        // unused HIP event on every layer.
+        if self.event.is_none() {
+            self.event = Some(GpuEvent::new()?);
+        }
+        let ptr = host.as_ptr() as *const c_void;
+        self.hosts.push(host);
+        Ok(ptr)
+    }
+
+    /// Record the completion event after the most recently issued copy.
+    pub fn record(&mut self, stream: Option<&GpuStream>) -> Result<(), String> {
+        let event = self
+            .event
+            .as_ref()
+            .ok_or("PinnedUpload::record called before stage")?;
+        if let Err(e) = event.record(stream) {
+            // The copy may already be in flight; wait for the stream before
+            // the caller's error path releases the pinned buffers.
+            if let Some(s) = stream {
+                let _ = s.sync();
+            }
+            return Err(e);
+        }
+        self.recorded = true;
+        Ok(())
+    }
+}
+
+impl Drop for PinnedUpload {
+    fn drop(&mut self) {
+        if self.recorded {
+            if let Some(event) = self.event.as_ref() {
+                let _ = event.synchronize();
+            }
+        }
+    }
 }
 
 /// Batched F16 embedding lookup for `m` token IDs stored in `token_ids_dev`.

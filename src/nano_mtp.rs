@@ -412,14 +412,14 @@ impl NanoMtpModel {
         let up_expert_bytes = f * up_row_bytes;
         let down_expert_bytes = d * down_row_bytes;
 
-        let (expert_ids, gate, bias) = if options.calibration {
+        let (expert_ids, gate_rows, bias_rows) = if options.calibration {
             if !options.expert_ids.is_empty() {
                 return Err("MTP calibration cannot use a fixed resident expert list".into());
             }
             (
                 Vec::new(),
-                DeviceBuf::from_slice(&gate_all, Some(stream))?,
-                DeviceBuf::from_slice(&bias_all, Some(stream))?,
+                gate_all,
+                bias_all,
             )
         } else {
             let ids = if options.expert_ids.is_empty() {
@@ -451,13 +451,17 @@ impl NanoMtpModel {
                 gate.extend_from_slice(&gate_all[off..off + e]);
                 bias.push(bias_all[id as usize]);
             }
-            (
-                ids,
-                DeviceBuf::from_slice(&gate, Some(stream))?,
-                DeviceBuf::from_slice(&bias, Some(stream))?,
-            )
+            (ids, gate, bias)
         };
-        let n_expert_router = gate.len() / e;
+        let n_expert_router = gate_rows.len() / e;
+        let mut gate_t = vec![0.0f32; gate_rows.len()];
+        for expert in 0..n_expert_router {
+            for j in 0..e {
+                gate_t[j * n_expert_router + expert] = gate_rows[expert * e + j];
+            }
+        }
+        let gate = DeviceBuf::from_slice(&gate_t, Some(stream))?;
+        let bias = DeviceBuf::from_slice(&bias_rows, Some(stream))?;
 
         let resident_slots = if options.calibration {
             used

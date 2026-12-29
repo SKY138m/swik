@@ -27,24 +27,32 @@ struct GroupStat {
 
 struct Span {
     name: &'static str,
-    start: GpuEvent,
-    end: GpuEvent,
+    start: usize,
+    end: usize,
+    depth: usize,
 }
 
 struct OpenSpan {
     name: &'static str,
-    start: GpuEvent,
+    start: usize,
 }
 
 #[derive(Default)]
 struct ProfileData {
     token_active: bool,
     token_start: Option<Instant>,
-    open: Option<OpenSpan>,
+    open: Vec<OpenSpan>,
     spans: Vec<Span>,
     token_kernel_counts: BTreeMap<String, u64>,
     kernel_totals: BTreeMap<String, u64>,
     group_totals: BTreeMap<&'static str, GroupStat>,
+    host_totals: BTreeMap<&'static str, (u64, f64)>,
+    // One pair of events per span is created once and then re-recorded for
+    // every token.  Creating and destroying two HIP events for each of the
+    // ~900 decode spans cost several milliseconds of host time per token and
+    // showed up as GPU idle bubbles inside the measured spans.
+    event_pool: Vec<GpuEvent>,
+    events_used: usize,
     tokens: u64,
     total_wall_s: f64,
     total_gpu_s: f64,
@@ -59,6 +67,31 @@ fn is_kernel_name(name: &str) -> bool {
         || name.starts_with("stream_")
         || name.starts_with("memcpy")
         || name.starts_with("hip_"))
+}
+
+fn top_only_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SWIK_NANO_PROFILE_TOP_ONLY")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+fn record_pooled(data: &mut ProfileData, stream: &GpuStream) -> Option<usize> {
+    let index = data.events_used;
+    if index < data.event_pool.len() {
+        if data.event_pool[index].record(Some(stream)).is_ok() {
+            data.events_used += 1;
+            return Some(index);
+        }
+        return None;
+    }
+    let event = GpuEvent::new().ok()?;
+    event.record(Some(stream)).ok()?;
+    data.event_pool.push(event);
+    data.events_used += 1;
+    Some(index)
 }
 
 /// Turn on profiling and discard any earlier samples.
@@ -80,26 +113,35 @@ pub fn begin_token() {
         let mut data = data.borrow_mut();
         data.token_active = true;
         data.token_start = Some(Instant::now());
-        data.open = None;
+        data.open.clear();
         data.spans.clear();
+        data.events_used = 0;
         data.token_kernel_counts.clear();
     });
 }
 
-/// Start a GPU-only group span.  Nested spans are ignored.
+/// Start a GPU-only group span.  Spans may be nested; each pair is recorded
+/// separately so a parent group can be broken down without changing callers.
 pub fn span_begin(name: &'static str, stream: &GpuStream) {
     if !is_enabled() {
         return;
     }
     DATA.with(|data| {
         let mut data = data.borrow_mut();
-        if !data.token_active || data.open.is_some() {
+        if !data.token_active || data.open.len() >= 64 {
             return;
         }
-        if let Ok(event) = GpuEvent::new()
-            && event.record(Some(stream)).is_ok()
-        {
-            data.open = Some(OpenSpan { name, start: event });
+        if top_only_enabled() && !data.open.is_empty() {
+            // Keep the span stack balanced without recording an event pair
+            // for a nested span.
+            data.open.push(OpenSpan {
+                name,
+                start: usize::MAX,
+            });
+            return;
+        }
+        if let Some(start) = record_pooled(&mut data, stream) {
+            data.open.push(OpenSpan { name, start });
         }
     });
 }
@@ -111,18 +153,38 @@ pub fn span_end(stream: &GpuStream) {
     }
     DATA.with(|data| {
         let mut data = data.borrow_mut();
-        let Some(open) = data.open.take() else {
+        let Some(open) = data.open.pop() else {
             return;
         };
-        if let Ok(end) = GpuEvent::new()
-            && end.record(Some(stream)).is_ok()
-        {
+        if open.start == usize::MAX {
+            return;
+        }
+        let depth = data.open.len() + 1;
+        if let Some(end) = record_pooled(&mut data, stream) {
             data.spans.push(Span {
                 name: open.name,
                 start: open.start,
                 end,
+                depth,
             });
         }
+    });
+}
+
+/// Record a host-side wait or setup interval for the current token.  This is
+/// the complement of the GPU event spans and exists only for `--gpu-profile`.
+pub fn note_host(name: &'static str, secs: f64) {
+    if !is_enabled() || !secs.is_finite() || secs < 0.0 {
+        return;
+    }
+    DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if !data.token_active {
+            return;
+        }
+        let entry = data.host_totals.entry(name).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += secs;
     });
 }
 
@@ -156,19 +218,29 @@ pub fn end_token(stream: &GpuStream) {
             return;
         }
         data.token_active = false;
-        // An unbalanced span is dropped rather than attributed incorrectly.
-        data.open = None;
+        // Unbalanced spans are dropped rather than attributed incorrectly.
+        data.open.clear();
         let mut gpu_s = 0.0;
         let spans = std::mem::take(&mut data.spans);
         for span in spans {
-            if let Ok(ms) = GpuEvent::elapsed_ms(&span.start, &span.end) {
+            if span.start < data.events_used
+                && span.end < data.events_used
+                && let Ok(ms) =
+                    GpuEvent::elapsed_ms(&data.event_pool[span.start], &data.event_pool[span.end])
+            {
                 let secs = ms as f64 / 1000.0;
-                gpu_s += secs;
+                // Nested spans are reported individually but only top-level
+                // spans count toward the token's GPU total; otherwise the
+                // host gap (wall - GPU) would subtract a span twice.
+                if span.depth == 1 {
+                    gpu_s += secs;
+                }
                 let group = data.group_totals.entry(span.name).or_default();
                 group.spans += 1;
                 group.time_s += secs;
             }
         }
+        data.events_used = 0;
         data.total_gpu_s += gpu_s;
         if let Some(start) = data.token_start.take() {
             data.total_wall_s += start.elapsed().as_secs_f64();
@@ -197,10 +269,11 @@ pub fn print_summary() {
             data.total_gpu_s,
             data.group_totals.clone(),
             data.kernel_totals.clone(),
+            data.host_totals.clone(),
         ))
     });
     DATA.with(|data| *data.borrow_mut() = ProfileData::default());
-    let Some((tokens, wall_s, gpu_s, groups, kernels)) = snapshot else {
+    let Some((tokens, wall_s, gpu_s, groups, kernels, host)) = snapshot else {
         return;
     };
     let denom = tokens as f64;
@@ -224,6 +297,21 @@ pub fn print_summary() {
             group.spans as f64 / denom,
             group.time_s * 1000.0 / denom,
             group.time_s * 1000.0 / group.spans as f64
+        );
+    }
+    let mut host: Vec<(&'static str, (u64, f64))> = host.into_iter().collect();
+    host.sort_by(|a, b| {
+        b.1.1
+            .partial_cmp(&a.1.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (name, (count, time_s)) in host {
+        println!(
+            "[gpu-prof] host  {:<22} calls={:>6.2}/tok time={:>8.3}ms/tok avg={:>7.3}ms",
+            name,
+            count as f64 / denom,
+            time_s * 1000.0 / denom,
+            time_s * 1000.0 / count as f64
         );
     }
     let total_kernels: u64 = kernels.values().sum();

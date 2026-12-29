@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use crate::gpu::{self, DeviceBuf, GpuStream};
+use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
@@ -28,6 +28,61 @@ use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
+
+/// Pinned embedding staging.  The host buffer stays alive until the H2D copy
+/// has completed; `Drop` synchronizes the copy event, so even an early return
+/// cannot free or overwrite the source while the GPU is reading it.
+struct PinnedStreamUpload {
+    _host: HostPinnedBuf,
+    event: GpuEvent,
+}
+
+impl Drop for PinnedStreamUpload {
+    fn drop(&mut self) {
+        let _ = self.event.synchronize();
+    }
+}
+
+fn upload_streams_pinned(
+    cpu: &NanoCpuModel,
+    tokens: &[u32],
+    n_stream: usize,
+    n_embd: usize,
+    stream: &GpuStream,
+) -> Result<(DeviceBuf<f32>, PinnedStreamUpload), String> {
+    let n_values = tokens
+        .len()
+        .checked_mul(n_stream)
+        .and_then(|v| v.checked_mul(n_embd))
+        .ok_or("stream upload size overflow")?;
+    let mut host = HostPinnedBuf::alloc(n_values * std::mem::size_of::<f32>(), false)?;
+    {
+        let values = unsafe {
+            std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut f32, n_values)
+        };
+        let mut off = 0usize;
+        for &token in tokens {
+            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            for _ in 0..n_stream {
+                values[off..off + n_embd].copy_from_slice(&emb);
+                off += n_embd;
+            }
+        }
+    }
+    let mut streams = DeviceBuf::<f32>::alloc(n_values)?;
+    let event = GpuEvent::new()?;
+    gpu::memcpy_h2d_async(
+        streams.as_mut_ptr() as *mut std::ffi::c_void,
+        host.as_ptr() as *const std::ffi::c_void,
+        n_values * std::mem::size_of::<f32>(),
+        Some(stream),
+    )?;
+    if let Err(e) = event.record(Some(stream)) {
+        let _ = stream.sync();
+        return Err(e);
+    }
+    Ok((streams, PinnedStreamUpload { _host: host, event }))
+}
 
 /// Wall-clock breakdown of one token, in seconds.
 ///
@@ -110,6 +165,23 @@ impl NanoFullState {
         max_tokens: usize,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::new_with_mode(cfg, max_tokens, false, stream)
+    }
+
+    pub fn new_external(
+        cfg: &NanoConfig,
+        max_tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(cfg, max_tokens, true, stream)
+    }
+
+    fn new_with_mode(
+        cfg: &NanoConfig,
+        max_tokens: usize,
+        external_kv: bool,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         if max_tokens == 0 {
             return Err("max_tokens must be positive".into());
         }
@@ -127,7 +199,11 @@ impl NanoFullState {
                 gdp.push(None);
             }
         }
-        let kv = SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?;
+        let kv = if external_kv {
+            SparseKvCache::new_external(cfg, max_tokens, KvFormat::F16, stream)?
+        } else {
+            SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?
+        };
         Ok(Self { gdp, kv, pos: 0 })
     }
 }
@@ -146,6 +222,10 @@ pub struct NanoFullModel {
     pub state: NanoFullState,
     max_tokens: usize,
     next_idx_dev: DeviceBuf<i32>,
+    /// True when KV chunks are borrowed from the shared expert arena.
+    kv_shared: bool,
+    /// Last KV-chunk switch time and context end, for interval tok/s logging.
+    kv_share_mark: Option<(Instant, usize)>,
 }
 
 impl NanoFullModel {
@@ -177,14 +257,53 @@ impl NanoFullModel {
         mtp: Option<NanoMtpModel>,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::from_cpu_with_mtp_shared(
+            cpu,
+            total_slots,
+            max_tokens,
+            warehouse_config,
+            mtp,
+            false,
+            stream,
+        )
+    }
+
+    /// Build the full model, optionally sharing the VRAM reserved for the
+    /// maximum-context KV cache with expert storage.
+    pub fn from_cpu_with_mtp_shared(
+        cpu: NanoCpuModel,
+        total_slots: usize,
+        max_tokens: usize,
+        warehouse_config: WarehouseConfig,
+        mtp: Option<NanoMtpModel>,
+        share_kv: bool,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
         let gpu = NanoGpuModel::from_cpu(&cpu, stream)?;
         let gdp = NanoGdpModel::from_cpu(&cpu, stream)?;
         let sparse = NanoSparseModel::from_cpu(&cpu, stream)?;
+        let kv_chunk_bytes = SparseKvCache::shared_chunk_bytes(&cfg);
         // Allocate KV and GDP state before the expert slots so the slot cap
         // sees the VRAM that the state has already taken.
-        let state = NanoFullState::new(&cfg, max_tokens, stream)?;
-        let moe = NanoMoeModel::from_cpu(&cpu, total_slots, warehouse_config, stream)?;
+        let state = if share_kv {
+            NanoFullState::new_external(&cfg, max_tokens, stream)?
+        } else {
+            NanoFullState::new(&cfg, max_tokens, stream)?
+        };
+        let max_kv_chunks = if share_kv {
+            max_tokens.div_ceil(crate::nano_sparse::SPARSE_KV_CHUNK)
+        } else {
+            0
+        };
+        let moe = NanoMoeModel::from_cpu_with_kv_share(
+            &cpu,
+            total_slots,
+            warehouse_config,
+            max_kv_chunks,
+            kv_chunk_bytes,
+            stream,
+        )?;
         let next_idx_dev = DeviceBuf::<i32>::alloc(1)?;
         Ok(Self {
             cfg,
@@ -197,12 +316,27 @@ impl NanoFullModel {
             state,
             max_tokens,
             next_idx_dev,
+            kv_shared: share_kv,
+            kv_share_mark: None,
         })
     }
 
     /// Reset the GDP and KV state for a new sequence without reloading weights.
     pub fn reset_state(&mut self, stream: &GpuStream) -> Result<(), String> {
-        self.state = NanoFullState::new(&self.cfg, self.max_tokens, stream)?;
+        if self.kv_shared {
+            let released = self.moe.warehouse.release_kv_chunks(Some(stream))?;
+            self.moe.slot_total = self.moe.warehouse.slot_total();
+            if released > 0 {
+                eprintln!(
+                    "[kv-share] new conversation: returned {released} KV chunks to expert storage, experts {}",
+                    self.moe.slot_total
+                );
+            }
+            self.kv_share_mark = None;
+            self.state = NanoFullState::new_external(&self.cfg, self.max_tokens, stream)?;
+        } else {
+            self.state = NanoFullState::new(&self.cfg, self.max_tokens, stream)?;
+        }
         Ok(())
     }
 
@@ -212,6 +346,58 @@ impl NanoFullModel {
     pub fn enable_expert_graphs(&mut self, stream: &GpuStream) -> Result<(), String> {
         let NanoFullModel { moe, gpu, .. } = self;
         moe.init_expert_graphs(gpu, stream)
+    }
+
+    /// Make sure every sparse KV chunk touched by positions up to
+    /// `end_tokens` is backed by the shared KV/expert arena.  A new chunk
+    /// evicts the lowest-score expert chunk (or uses a free chunk) before the
+    /// next token's kernels run.
+    fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
+        if !self.kv_shared {
+            return Ok(());
+        }
+        let need_chunks = end_tokens.div_ceil(crate::nano_sparse::SPARSE_KV_CHUNK);
+        let installed = self.state.kv.installed_chunks();
+        for chunk in installed..need_chunks {
+            let t0 = Instant::now();
+            let acquired = self.moe.warehouse.acquire_kv_chunk(chunk, Some(stream))?;
+            self.state.kv.install_shared_chunk(chunk, acquired.base, stream)?;
+            let pause_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.moe.slot_total = self.moe.warehouse.slot_total();
+            let stats = self.moe.warehouse.stats();
+            let lookups = stats.vram_hits + stats.vram_loads;
+            let hit_pct = if lookups == 0 {
+                0.0
+            } else {
+                100.0 * stats.vram_hits as f64 / lookups as f64
+            };
+            let interval = match self.kv_share_mark {
+                Some((last_time, last_ctx))
+                    if end_tokens > last_ctx
+                        && t0.duration_since(last_time).as_secs_f64() > 0.0 =>
+                {
+                    let secs = t0.duration_since(last_time).as_secs_f64();
+                    format!(
+                        ", interval {:.2} tok/s",
+                        (end_tokens - last_ctx) as f64 / secs
+                    )
+                }
+                _ => String::new(),
+            };
+            eprintln!(
+                "[kv-share] context {}: chunk {} installed, experts {}, hit rate {:.2}%{}, evicted {} experts ({:.3} GiB), pause {:.3} ms",
+                end_tokens,
+                chunk,
+                self.moe.slot_total,
+                hit_pct,
+                interval,
+                acquired.evicted_experts,
+                acquired.evicted_bytes as f64 / (1u64 << 30) as f64,
+                pause_ms
+            );
+            self.kv_share_mark = Some((Instant::now(), end_tokens));
+        }
+        Ok(())
     }
 
     /// Run one token through the whole trunk.
@@ -279,6 +465,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.ensure_kv_shared(self.state.pos + 1, stream)?;
 
         let NanoFullModel {
             cpu,
@@ -306,12 +493,8 @@ impl NanoFullModel {
         // Embedding: read one row from the mmap'd table and copy it into all
         // three hyper-connection streams.
         let t0 = Instant::now();
-        let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-        let mut host_streams = Vec::with_capacity(n_stream * n_embd);
-        for _ in 0..n_stream {
-            host_streams.extend_from_slice(&emb);
-        }
-        let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+        let (mut streams, _stream_upload) =
+            upload_streams_pinned(cpu, &[token], n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -330,6 +513,10 @@ impl NanoFullModel {
                         &shortcut,
                         stream,
                     )?;
+                } else if moe.router_prefetch_enabled() {
+                    nano_profile::span_begin("router_prefetch", stream);
+                    moe.launch_router_prefetch(il, &shortcut, stream)?;
+                    nano_profile::span_end(stream);
                 }
                 if timing && !overlap {
                     stream.sync()?;
@@ -614,6 +801,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.ensure_kv_shared(self.state.pos + n_tokens, stream)?;
 
         let NanoFullModel {
             cpu,
@@ -634,15 +822,8 @@ impl NanoFullModel {
 
         // Host embedding lookup for the whole chunk, then one H2D transfer.
         let t0 = Instant::now();
-        let mut host_streams =
-            Vec::with_capacity(n_tokens * n_stream * n_embd);
-        for &token in tokens {
-            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-            for _ in 0..n_stream {
-                host_streams.extend_from_slice(&emb);
-            }
-        }
-        let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+        let (mut streams, _stream_upload) =
+            upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -650,15 +831,28 @@ impl NanoFullModel {
 
         let used = cfg.n_expert_used;
         let mut selected = vec![0u32; n_tokens * cfg.n_layer * used];
+        let mut moe_totals = BatchMoeTimings::default();
+        let max_ff = cfg
+            .n_ff
+            .iter()
+            .chain(cfg.n_ff_exp.iter())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let mut w_scratch = if n_tokens >= 2 && max_ff > 0 {
+            DeviceBuf::<u16>::alloc(n_embd * max_ff)?
+        } else {
+            DeviceBuf::<u16>::alloc(0)?
+        };
         for il in 0..cfg.n_layer {
             let shortcut = if cfg.is_moe(il) {
-                Some(gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?)
+                Some(gpu.read_moe_shortcut(il, &streams, n_tokens, true, stream)?)
             } else {
                 None
             };
 
             let attn_start = Instant::now();
-            let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
+            let attn_x = gpu.read_attn(il, &streams, n_tokens, true, stream)?;
             let update = if cfg.is_gdp(il) {
                 let gdp_state = state
                     .gdp
@@ -677,7 +871,7 @@ impl NanoFullModel {
                     sparse.forward_prompt(il, &attn_x, n_tokens, cache, stream)?
                 }
             };
-            streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
+            gpu.write_attn_inplace(il, &mut streams, &update, n_tokens, stream)?;
             if timing {
                 stream.sync()?;
                 let dt = attn_start.elapsed().as_secs_f64();
@@ -694,7 +888,7 @@ impl NanoFullModel {
                         .as_ref()
                         .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
                     let t0 = Instant::now();
-                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, true, stream)?;
                     let mut batch_timings = BatchMoeTimings::default();
                     let ffn_update = moe.moe_layer_batch(
                         gpu,
@@ -706,8 +900,13 @@ impl NanoFullModel {
                         Some(selected.as_mut_slice()),
                         cfg.n_layer,
                         if timing { Some(&mut batch_timings) } else { None },
+                        if w_scratch.len() > 0 {
+                            Some(&mut w_scratch)
+                        } else {
+                            None
+                        },
                     )?;
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    gpu.write_ffn_inplace(il, &mut streams, &ffn_update, n_tokens, stream)?;
                     if timing {
                         stream.sync()?;
                         timings.router_s += batch_timings.router_s;
@@ -715,6 +914,12 @@ impl NanoFullModel {
                         timings.experts_s +=
                             batch_timings.expert_s + batch_timings.shared_s + batch_timings.combine_s;
                         timings.other_s += batch_timings.other_s;
+                        moe_totals.router_s += batch_timings.router_s;
+                        moe_totals.shared_s += batch_timings.shared_s;
+                        moe_totals.load_s += batch_timings.load_s;
+                        moe_totals.expert_s += batch_timings.expert_s;
+                        moe_totals.combine_s += batch_timings.combine_s;
+                        moe_totals.other_s += batch_timings.other_s;
                         let measured = batch_timings.router_s
                             + batch_timings.shared_s
                             + batch_timings.load_s
@@ -726,9 +931,13 @@ impl NanoFullModel {
                     }
                 } else {
                     let t0 = Instant::now();
-                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
-                    let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    let ffn_x = gpu.read_ffn(il, &streams, n_tokens, true, stream)?;
+                    let ffn_update = if w_scratch.len() > 0 {
+                        gpu.dense_ffn_prompt(il, &ffn_x, n_tokens, &mut w_scratch, stream)?
+                    } else {
+                        gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?
+                    };
+                    gpu.write_ffn_inplace(il, &mut streams, &ffn_update, n_tokens, stream)?;
                     if timing {
                         stream.sync()?;
                         timings.other_s += t0.elapsed().as_secs_f64();
@@ -815,6 +1024,15 @@ impl NanoFullModel {
             if timings.total_s > accounted {
                 timings.other_s += timings.total_s - accounted;
             }
+            eprintln!(
+                "[prompt-moe] router {:.3}s load {:.3}s shared {:.3}s expert {:.3}s combine {:.3}s other {:.3}s",
+                moe_totals.router_s,
+                moe_totals.load_s,
+                moe_totals.shared_s,
+                moe_totals.expert_s,
+                moe_totals.combine_s,
+                moe_totals.other_s
+            );
         } else {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
@@ -871,6 +1089,7 @@ impl NanoFullModel {
                 start_pos, n_tokens, cfg.context_length
             ));
         }
+        self.ensure_kv_shared(start_pos + n_tokens, stream)?;
 
         let result = (|| -> Result<FullVerifyPlan, String> {
             let NanoFullModel {
@@ -882,14 +1101,8 @@ impl NanoFullModel {
                 state,
                 ..
             } = self;
-            let mut host_streams = Vec::with_capacity(n_tokens * n_stream * n_embd);
-            for &token in tokens {
-                let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-                for _ in 0..n_stream {
-                    host_streams.extend_from_slice(&emb);
-                }
-            }
-            let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+            let (mut streams, _stream_upload) =
+                upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
             // Speculative verification computes every candidate token but may
             // commit only a prefix.  Record selections until commit_verify
             // tells us how many tokens were accepted.

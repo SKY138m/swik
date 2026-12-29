@@ -41,7 +41,8 @@ use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, quant_matmul_q8_1_consistent};
 use crate::nano_profile;
 use crate::warehouse::{
-    ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig, WarehouseStats,
+    ExpertPart, ExpertSpec, ExpertWarehouse, KvChunkShareConfig, LayerConfig, WarehouseConfig,
+    WarehouseStats,
 };
 
 /// Free VRAM left untouched when the warehouse caps the requested slot count.
@@ -71,6 +72,9 @@ pub struct NanoMoeLayer {
     pub layer: usize,
     /// `blk.{layer}.ffn_gate_inp.weight`, F32 `[n_expert][n_embd]`.
     pub gate: DeviceBuf<f32>,
+    /// Transposed `ffn_gate_inp` (`[n_embd][n_expert]`) for the prompt batch
+    /// router, so experts read contiguous rows at each input dimension.
+    pub gate_t: DeviceBuf<f32>,
     /// `blk.{layer}.exp_probs_b.bias`, F32 `[n_expert]`.
     pub bias: DeviceBuf<f32>,
     /// `blk.{layer}.ffn_latent_down.weight`, rows `d`, cols `n_embd`.
@@ -400,6 +404,18 @@ pub struct OverlapRouterData {
     pub latent: Vec<f32>,
 }
 
+/// GPU-only router prefetch.  The router kernel and its top-k D2H copy run
+/// on a side stream that waits only for `read_shortcut`; the host waits on
+/// this event inside the MoE layer while attention runs on the compute
+/// stream.  Neither the router compute nor the host round-trip sits on the
+/// critical path.
+struct RouterPrefetch {
+    ids_host: HostPinnedBuf,
+    probs_host: HostPinnedBuf,
+    event: GpuEvent,
+    pending_layer: Option<usize>,
+}
+
 /// The routed-expert model: per-layer slot pools plus shared scratch buffers.
 pub struct NanoMoeModel {
     pub cfg: NanoConfig,
@@ -409,13 +425,15 @@ pub struct NanoMoeModel {
     pub warehouse: ExpertWarehouse,
     topk_probs_dev: DeviceBuf<f32>,
     topk_ids_dev: DeviceBuf<u32>,
+    /// Pinned host mirror for the force-resident diagnostic's H2D copy.
+    topk_ids_host: HostPinnedBuf,
     /// Persistent scratch for the split router's full logits/probabilities.
     router_logits_dev: DeviceBuf<f32>,
     router_probs_dev: DeviceBuf<f32>,
-    /// Host mirror of the combine weights.  It is kept alive in the model
-    /// until the asynchronous H2D copy has been ordered by the stream (the
-    /// next MoE layer's router sync, or the timing sync/end of the run).
-    combine_weights_host: Vec<f32>,
+    /// Pinned host mirror of the combine weights.  It is kept alive in the
+    /// model until the asynchronous H2D copy has been ordered by the stream
+    /// (the next MoE layer's router sync, or the timing sync/end of the run).
+    combine_weights_host: HostPinnedBuf,
     combine_weights_dev: DeviceBuf<f32>,
     /// Optional CPU expert execution (single-token, from RAM copies).
     pub cpu_experts: Option<CpuExpertRuntime>,
@@ -425,6 +443,15 @@ pub struct NanoMoeModel {
     /// True during a GPU-only warm-up pass: the overlap path is bypassed but
     /// the configured CPU runtime and pinned ring stay allocated.
     overlap_paused: bool,
+    /// Asynchronous router result for the GPU-only path.
+    router_prefetch: Option<RouterPrefetch>,
+    /// Side stream for the GPU-only router prefetch.  The router waits on an
+    /// event recorded after the shortcut read, then runs concurrently with
+    /// the attention kernels on the compute stream.  The host waits for its
+    /// event before selecting experts, so no compute stream dependency is
+    /// needed for the router result itself.
+    router_stream: GpuStream,
+    router_start_event: GpuEvent,
     /// Task 17 diagnostic: replace post-router misses with resident experts.
     force_resident: bool,
     /// Number of selected slots replaced by the force-resident diagnostic.
@@ -432,10 +459,10 @@ pub struct NanoMoeModel {
     /// Task 17 per-layer expert-compute HIP graphs.  `None` until
     /// [`Self::init_expert_graphs`] is called, or for a layer that is not MoE.
     expert_graphs: Vec<Option<ExpertGraph>>,
-    /// Host buffer for CPU expert down outputs.  It is reused but must stay
-    /// alive until the asynchronous H2D copy has been ordered; the next MoE
-    /// layer's router sync happens before it is overwritten.
-    cpu_down_host: Vec<f32>,
+    /// Pinned host buffer for CPU expert down outputs.  It is reused but must
+    /// stay alive until the asynchronous H2D copy has been ordered; the next
+    /// MoE layer's router sync happens before it is overwritten.
+    cpu_down_host: HostPinnedBuf,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -475,6 +502,29 @@ impl NanoMoeModel {
         warehouse_config: WarehouseConfig,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::from_cpu_with_kv_share(
+            cpu,
+            total_slots,
+            warehouse_config,
+            0,
+            0,
+            stream,
+        )
+    }
+
+    /// Build the expert model with an optional shared KV/expert arena.  When
+    /// `max_kv_chunks` is nonzero, that many `kv_chunk_bytes` chunks are
+    /// reserved for KV, and up to `lend_chunks` of them are initially lent to
+    /// expert layers.  `total_slots` is the requested expert count at zero
+    /// context; base slots plus borrowed chunk slots use it.
+    pub fn from_cpu_with_kv_share(
+        cpu: &NanoCpuModel,
+        total_slots: usize,
+        warehouse_config: WarehouseConfig,
+        max_kv_chunks: usize,
+        kv_chunk_bytes: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
         let gguf = &cpu.gguf;
         let n_layer = cfg.n_layer;
@@ -494,8 +544,8 @@ impl NanoMoeModel {
                 "expert slot total {total_slots} is below {n_moe} layers x {used} used experts"
             ));
         }
-        let base_slots = total_slots / n_moe;
-        let extra_slots = total_slots % n_moe;
+        let initial_base_slots = total_slots / n_moe;
+        let initial_extra_slots = total_slots % n_moe;
 
         let mut layers = Vec::with_capacity(n_layer);
         let mut specs = Vec::with_capacity(n_moe * n_expert);
@@ -507,7 +557,8 @@ impl NanoMoeModel {
                 layers.push(None);
                 continue;
             }
-            let capacity = base_slots + usize::from(layer_index < extra_slots);
+            let capacity =
+                initial_base_slots + usize::from(layer_index < initial_extra_slots);
             layer_index += 1;
             if capacity < used {
                 return Err(format!(
@@ -522,13 +573,22 @@ impl NanoMoeModel {
                     gate_info.dims
                 ));
             }
-            let gate = load_f32_tensor(gguf, &format!("blk.{il}.ffn_gate_inp.weight"), stream)?;
-            if gate.len() != n_embd * n_expert {
+            let gate_host =
+                crate::tensor::load_tensor_f32(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?.1;
+            if gate_host.len() != n_embd * n_expert {
                 return Err(format!(
                     "blk.{il}.ffn_gate_inp.weight: expected {n_embd}x{n_expert} values, got {}",
-                    gate.len()
+                    gate_host.len()
                 ));
             }
+            let gate = gpu::upload_slice_pinned(&gate_host, Some(stream))?;
+            let mut gate_t_host = vec![0.0f32; n_embd * n_expert];
+            for expert in 0..n_expert {
+                for j in 0..n_embd {
+                    gate_t_host[j * n_expert + expert] = gate_host[expert * n_embd + j];
+                }
+            }
+            let gate_t = gpu::upload_slice_pinned(&gate_t_host, Some(stream))?;
             let bias_info = gguf.tensor_info(&format!("blk.{il}.exp_probs_b.bias"))?;
             if bias_info.dims != vec![n_expert] {
                 return Err(format!(
@@ -639,6 +699,7 @@ impl NanoMoeModel {
             layers.push(Some(NanoMoeLayer {
                 layer: il,
                 gate,
+                gate_t,
                 bias,
                 latent_down,
                 latent_up,
@@ -651,19 +712,63 @@ impl NanoMoeModel {
             }));
         }
 
+        // With the shared KV/expert arena, reserve one chunk per 4,096-token
+        // KV slab and lend as many of those chunks to expert layers as the
+        // requested zero-context slot count allows.  When `max_kv_chunks` is
+        // zero this is the original base-only allocation.
+        let min_base_slots = n_moe * used;
+        let (base_total, lend_chunks, borrowed_slots, kv_bytes) = if max_kv_chunks > 0 {
+            if kv_chunk_bytes == 0 {
+                return Err("shared KV chunks require a positive chunk size".into());
+            }
+            let mut borrowed = 0usize;
+            let mut lent = 0usize;
+            for chunk in 0..max_kv_chunks {
+                let slots = kv_chunk_bytes / slot_strides[chunk % n_moe];
+                if slots == 0 {
+                    return Err(format!(
+                        "shared KV chunk of {kv_chunk_bytes} bytes cannot hold a slot of {} bytes",
+                        slot_strides[chunk % n_moe]
+                    ));
+                }
+                if total_slots < borrowed + slots + min_base_slots {
+                    break;
+                }
+                borrowed += slots;
+                lent += 1;
+            }
+            if total_slots < borrowed + min_base_slots {
+                return Err(format!(
+                    "expert slot total {total_slots} cannot cover {borrowed} borrowed chunk slots plus {min_base_slots} minimum base slots"
+                ));
+            }
+            let kv_bytes = max_kv_chunks
+                .checked_mul(kv_chunk_bytes)
+                .ok_or("shared KV chunk bytes overflow")?;
+            (total_slots - borrowed, lent, borrowed, kv_bytes)
+        } else {
+            (total_slots, 0, 0, 0)
+        };
+        let base_slots = base_total / n_moe;
+        let extra_slots = base_total % n_moe;
+        for (i, config) in layer_configs.iter_mut().enumerate() {
+            config.slot_capacity = base_slots + usize::from(i < extra_slots);
+        }
+
         // Keep at least 1 GiB of VRAM for the per-token buffers and the
         // driver.  If another program (or a larger KV cache) has already
         // consumed VRAM, reduce the requested expert slots instead of letting
         // a later allocation fail.  The slot pools are allocated below, so
         // this check sees the real free VRAM.
-        let requested_slots: usize = layer_configs.iter().map(|l| l.slot_capacity).sum();
+        let requested_slots: usize = base_total + borrowed_slots;
         if let Ok(free) = gpu::free_mem_bytes(0) {
             let usable = free.saturating_sub(VRAM_WORKSPACE_RESERVE_BYTES as usize);
             let mut total_bytes: u64 = layer_configs
                 .iter()
                 .zip(&slot_strides)
                 .map(|(l, &s)| l.slot_capacity as u64 * s as u64)
-                .sum();
+                .sum::<u64>()
+                + kv_bytes as u64;
             if total_bytes > usable as u64 {
                 let mut caps: Vec<usize> =
                     layer_configs.iter().map(|l| l.slot_capacity).collect();
@@ -676,7 +781,7 @@ impl NanoMoeModel {
                     }
                     let Some(i) = best else {
                         return Err(format!(
-                            "not enough free VRAM ({free} bytes, reserve {VRAM_WORKSPACE_RESERVE_BYTES}) for minimum {n_moe} layers x {used} used experts"
+                            "not enough free VRAM ({free} bytes, reserve {VRAM_WORKSPACE_RESERVE_BYTES}) for {max_kv_chunks} KV chunks ({kv_bytes} bytes) plus minimum {n_moe} layers x {used} used experts"
                         ));
                     };
                     caps[i] -= 1;
@@ -685,17 +790,28 @@ impl NanoMoeModel {
                 for (config, &cap) in layer_configs.iter_mut().zip(&caps) {
                     config.slot_capacity = cap;
                 }
-                let actual: usize = caps.iter().sum();
+                let actual: usize = caps.iter().sum::<usize>() + borrowed_slots;
                 eprintln!(
-                    "[warehouse] free VRAM {:.3} GiB, reserve {:.3} GiB: expert slots reduced from {} to {}",
+                    "[warehouse] free VRAM {:.3} GiB, reserve {:.3} GiB, KV chunks {} ({:.3} GiB): expert slots reduced from {} to {}",
                     free as f64 / (1u64 << 30) as f64,
                     VRAM_WORKSPACE_RESERVE_BYTES as f64 / (1u64 << 30) as f64,
+                    max_kv_chunks,
+                    kv_bytes as f64 / (1u64 << 30) as f64,
                     requested_slots,
                     actual
                 );
             }
         }
-        let actual_slots: usize = layer_configs.iter().map(|l| l.slot_capacity).sum();
+        let mut warehouse_config = warehouse_config;
+        if max_kv_chunks > 0 {
+            warehouse_config.kv_share = Some(KvChunkShareConfig {
+                max_chunks: max_kv_chunks,
+                chunk_bytes: kv_chunk_bytes,
+                lend_chunks,
+            });
+        } else {
+            warehouse_config.kv_share = None;
+        }
         let preload = warehouse_config.preload_all_ram;
         let mut warehouse = ExpertWarehouse::new(
             Some(cpu.path.as_path()),
@@ -704,6 +820,18 @@ impl NanoMoeModel {
             warehouse_config,
             Some(stream),
         )?;
+        let actual_slots = warehouse.slot_total();
+        if max_kv_chunks > 0 {
+            eprintln!(
+                "[kv-share] reserved {} KV chunks ({:.3} GiB), base slots {}, lent {} chunks ({} slots), total {} slots",
+                max_kv_chunks,
+                (max_kv_chunks * kv_chunk_bytes) as f64 / (1u64 << 30) as f64,
+                actual_slots.saturating_sub(borrowed_slots),
+                lend_chunks,
+                borrowed_slots,
+                actual_slots
+            );
+        }
         if let Some(cc) = warehouse.config().counts.clone() {
             let loaded = warehouse.warm_start(Some(stream))?;
             if loaded > 0 {
@@ -729,10 +857,16 @@ impl NanoMoeModel {
         }
         let topk_probs_dev = DeviceBuf::<f32>::alloc(used)?;
         let topk_ids_dev = DeviceBuf::<u32>::alloc(used)?;
+        let topk_ids_host =
+            HostPinnedBuf::alloc(used * std::mem::size_of::<u32>(), false)?;
         let router_logits_dev = DeviceBuf::<f32>::alloc(n_expert)?;
         let router_probs_dev = DeviceBuf::<f32>::alloc(n_expert)?;
-        let combine_weights_host = vec![0.0f32; used];
+        let mut combine_weights_host =
+            HostPinnedBuf::alloc(used * std::mem::size_of::<f32>(), false)?;
+        combine_weights_host.as_mut_slice().fill(0);
         let combine_weights_dev = DeviceBuf::<f32>::alloc(used)?;
+        let cpu_down_host =
+            HostPinnedBuf::alloc(used * d * std::mem::size_of::<f32>(), false)?;
         Ok(Self {
             cfg,
             layers,
@@ -740,6 +874,7 @@ impl NanoMoeModel {
             warehouse,
             topk_probs_dev,
             topk_ids_dev,
+            topk_ids_host,
             router_logits_dev,
             router_probs_dev,
             combine_weights_host,
@@ -747,10 +882,18 @@ impl NanoMoeModel {
             cpu_experts: None,
             overlap: None,
             overlap_paused: false,
+            router_prefetch: Some(RouterPrefetch {
+                ids_host: HostPinnedBuf::alloc(used * std::mem::size_of::<u32>(), false)?,
+                probs_host: HostPinnedBuf::alloc(used * std::mem::size_of::<f32>(), false)?,
+                event: GpuEvent::new()?,
+                pending_layer: None,
+            }),
+            router_stream: GpuStream::new()?,
+            router_start_event: GpuEvent::new()?,
             force_resident: false,
             force_resident_misses: 0,
             expert_graphs: (0..n_layer).map(|_| None).collect(),
-            cpu_down_host: Vec::new(),
+            cpu_down_host,
         })
     }
 
@@ -1049,7 +1192,7 @@ impl NanoMoeModel {
     /// expert answers.
     pub fn validate_cpu_activation(&self, stream: &GpuStream) -> Result<usize, String> {
         let inputs = crate::nano::expert::activation::activation_check_inputs();
-        let x_dev = DeviceBuf::from_slice(&inputs, Some(stream))?;
+        let x_dev = gpu::upload_slice_pinned(&inputs, Some(stream))?;
         let mut out_dev = DeviceBuf::<f32>::alloc(inputs.len())?;
         gpu::nano_relu_sqr_f32(&x_dev, &mut out_dev, inputs.len(), Some(stream))?;
         let got = out_dev.to_vec_prefix(inputs.len(), Some(stream))?;
@@ -1142,6 +1285,127 @@ impl NanoMoeModel {
 
     pub fn overlap_enabled(&self) -> bool {
         self.overlap.is_some() && !self.overlap_paused
+    }
+
+    /// True when the GPU-only router prefetch may be launched for a layer.
+    pub fn router_prefetch_enabled(&self) -> bool {
+        self.overlap.is_none() && self.cpu_experts.is_none() && self.router_prefetch.is_some()
+    }
+
+    /// Queue the router and its pinned D2H copies before attention starts.
+    pub fn launch_router_prefetch(
+        &mut self,
+        layer: usize,
+        routed: &DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if !self.router_prefetch_enabled() {
+            return Ok(());
+        }
+        if self
+            .router_prefetch
+            .as_ref()
+            .and_then(|pf| pf.pending_layer)
+            .is_some()
+        {
+            return Err("router prefetch is already pending".into());
+        }
+        let cfg = self.cfg.clone();
+        let n_embd = cfg.n_embd;
+        let n_expert = cfg.n_expert;
+        let used = cfg.n_expert_used;
+        // The shortcut read is queued on the compute stream.  Start the
+        // router on its side stream only after that read completes, then let
+        // it run alongside the attention kernels queued next on the compute
+        // stream.
+        self.router_start_event.record(Some(stream))?;
+        self.router_start_event.wait_on_stream(&self.router_stream)?;
+        let router_stream = &self.router_stream;
+        {
+            let l = self
+                .layers
+                .get(layer)
+                .and_then(|l| l.as_ref())
+                .ok_or_else(|| format!("layer {layer} is not a MoE layer"))?;
+            gpu::nano_moe_router_split_f32(
+                routed,
+                &l.gate,
+                &l.bias,
+                &mut self.router_logits_dev,
+                &mut self.router_probs_dev,
+                &mut self.topk_probs_dev,
+                &mut self.topk_ids_dev,
+                n_embd,
+                n_expert,
+                used,
+                cfg.router_bias_on_logits,
+                Some(router_stream),
+            )?;
+        }
+        let ids_ptr = self.topk_ids_dev.as_ptr() as *const std::ffi::c_void;
+        let probs_ptr = self.topk_probs_dev.as_ptr() as *const std::ffi::c_void;
+        let pf = self
+            .router_prefetch
+            .as_mut()
+            .ok_or("router prefetch runtime is missing")?;
+        gpu::memcpy_d2h_async(
+            pf.ids_host.as_mut_ptr() as *mut std::ffi::c_void,
+            ids_ptr,
+            used * std::mem::size_of::<u32>(),
+            Some(router_stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            pf.probs_host.as_mut_ptr() as *mut std::ffi::c_void,
+            probs_ptr,
+            used * std::mem::size_of::<f32>(),
+            Some(router_stream),
+        )?;
+        pf.event.record(Some(router_stream))?;
+        pf.pending_layer = Some(layer);
+        Ok(())
+    }
+
+    /// Wait for a prefetched router and copy its result into host vectors.
+    fn take_router_prefetch(
+        &mut self,
+        layer: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<f32>)>, String> {
+        let used = self.cfg.n_expert_used;
+        let n_expert = self.cfg.n_expert;
+        let Some(pf) = self.router_prefetch.as_mut() else {
+            return Ok(None);
+        };
+        let Some(pending) = pf.pending_layer else {
+            return Ok(None);
+        };
+        if pending != layer {
+            return Err(format!(
+                "router prefetch is for layer {pending}, not layer {layer}"
+            ));
+        }
+        let t = Instant::now();
+        if let Err(err) = pf.event.synchronize() {
+            pf.pending_layer = None;
+            return Err(err);
+        }
+        nano_profile::note_host("router_event_wait", t.elapsed().as_secs_f64());
+        pf.pending_layer = None;
+        let ids = unsafe {
+            std::slice::from_raw_parts(pf.ids_host.as_ptr() as *const u32, used)
+        }
+        .to_vec();
+        let probs = unsafe {
+            std::slice::from_raw_parts(pf.probs_host.as_ptr() as *const f32, used)
+        }
+        .to_vec();
+        for &id in &ids {
+            if id as usize >= n_expert {
+                return Err(format!(
+                    "layer {layer}: prefetched router returned out-of-range expert {id}"
+                ));
+            }
+        }
+        Ok(Some((ids, probs)))
     }
 
     /// Bypass the overlap path for a GPU-only warm-up pass.  The CPU runtime
@@ -1889,59 +2153,82 @@ impl NanoMoeModel {
 
         let mut timings = MoeTimings::default();
 
-        // 1. Router: GPU matvec + deterministic top-k, then host round-trip.
-        let t0 = Instant::now();
-        {
-            let l = self.layers[layer].as_ref().unwrap();
-            gpu::nano_moe_router_split_f32(
-                routed,
-                &l.gate,
-                &l.bias,
-                &mut self.router_logits_dev,
-                &mut self.router_probs_dev,
-                &mut self.topk_probs_dev,
-                &mut self.topk_ids_dev,
-                n_embd,
-                n_expert,
-                used,
-                cfg.router_bias_on_logits,
-                Some(stream),
-            )?;
-        }
-        let mut topk_ids = vec![0u32; used];
-        let mut raw_weights = vec![0.0f32; used];
-        self.topk_ids_dev.copy_to_host(&mut topk_ids, Some(stream))?;
-        self.topk_probs_dev
-            .copy_to_host(&mut raw_weights, Some(stream))?;
-        stream.sync()?;
-        for &id in &topk_ids {
-            if id as usize >= n_expert {
-                return Err(format!("layer {layer}: router returned out-of-range expert {id}"));
-            }
-        }
-        timings.router_s += t0.elapsed().as_secs_f64();
+        // 1. Router: use the result prefetched before attention when it is
+        // available; otherwise run the GPU matvec + deterministic top-k and
+        // wait for the host round-trip here.
+        let (mut topk_ids, raw_weights) =
+            if let Some((ids, probs)) = self.take_router_prefetch(layer)? {
+                (ids, probs)
+            } else {
+                let t0 = Instant::now();
+                {
+                    let l = self.layers[layer].as_ref().unwrap();
+                    gpu::nano_moe_router_split_f32(
+                        routed,
+                        &l.gate,
+                        &l.bias,
+                        &mut self.router_logits_dev,
+                        &mut self.router_probs_dev,
+                        &mut self.topk_probs_dev,
+                        &mut self.topk_ids_dev,
+                        n_embd,
+                        n_expert,
+                        used,
+                        cfg.router_bias_on_logits,
+                        Some(stream),
+                    )?;
+                }
+                let mut topk_ids = vec![0u32; used];
+                let mut raw_weights = vec![0.0f32; used];
+                let t_sync = Instant::now();
+                self.topk_ids_dev.copy_to_host(&mut topk_ids, Some(stream))?;
+                self.topk_probs_dev
+                    .copy_to_host(&mut raw_weights, Some(stream))?;
+                stream.sync()?;
+                nano_profile::note_host("router_sync", t_sync.elapsed().as_secs_f64());
+                for &id in &topk_ids {
+                    if id as usize >= n_expert {
+                        return Err(format!(
+                            "layer {layer}: router returned out-of-range expert {id}"
+                        ));
+                    }
+                }
+                timings.router_s += t0.elapsed().as_secs_f64();
+                (topk_ids, raw_weights)
+            };
 
         // 2. Make the selected experts resident.  The warehouse may restore
         // them from RAM, read them from SSD, or demote an LRU victim to RAM.
         let t0 = Instant::now();
+        let gpu_only = self.overlap.is_none() && self.cpu_experts.is_none();
         if self.force_resident {
             let misses = self
                 .warehouse
                 .replace_misses_with_resident(layer as u32, &mut topk_ids)?;
             self.force_resident_misses += misses as u64;
-            self.topk_ids_dev
-                .copy_from_host(&topk_ids, Some(stream))?;
+            write_pinned_u32(&mut self.topk_ids_host, &topk_ids)?;
+            let dst = self.topk_ids_dev.device_ptr_mut();
+            let src = self.topk_ids_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = topk_ids.len() * std::mem::size_of::<u32>();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
+        } else if gpu_only {
+            // Copies and table updates stay on the compute stream, ahead of
+            // the expert kernels.  When no staging buffer is involved there
+            // is no reason to block the host for them.
+            self.warehouse
+                .ensure_experts_nosync(layer as u32, &topk_ids, Some(stream))?;
         } else {
             self.warehouse
                 .ensure_experts(layer as u32, &topk_ids, Some(stream))?;
             self.ensure_copies_for(layer, &topk_ids)?;
         }
+        nano_profile::note_host("ensure_experts", t0.elapsed().as_secs_f64());
         timings.copy_s += t0.elapsed().as_secs_f64();
 
         // 3. Expert and shared-expert computation.
         let t0 = Instant::now();
         let weights = combine_weights(&cfg, &raw_weights);
-        self.combine_weights_host.copy_from_slice(&weights);
+        write_pinned_f32(&mut self.combine_weights_host, &weights)?;
         let out = if self
             .expert_graphs
             .get(layer)
@@ -1953,8 +2240,10 @@ impl NanoMoeModel {
             // combine weights and the two inputs change per token, so they are
             // refreshed outside the graph; expert ids and slot addresses stay
             // in their persistent device buffers.
-            self.combine_weights_dev
-                .copy_from_host(&self.combine_weights_host, Some(stream))?;
+            let dst = self.combine_weights_dev.device_ptr_mut();
+            let src = self.combine_weights_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = self.combine_weights_host.len();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             let graph = self.expert_graphs[layer].as_mut().unwrap();
             nano_profile::span_begin("moe_graph", stream);
             gpu::memcpy_d2d(
@@ -2019,9 +2308,6 @@ impl NanoMoeModel {
                     copies.push(self.warehouse.cpu_copy_data(layer as u32, id));
                 }
                 let n = used * d;
-                if self.cpu_down_host.len() != n {
-                    self.cpu_down_host.resize(n, 0.0);
-                }
                 let errors = std::sync::Mutex::new(Vec::<String>::new());
                 let tasks: Vec<CpuExpertTask> = (0..used)
                     .map(|i| CpuExpertTask {
@@ -2035,7 +2321,7 @@ impl NanoMoeModel {
                         copy: copies[i],
                         latent: &latent_host[..d],
                         out: CpuDownPtr(unsafe {
-                            self.cpu_down_host.as_mut_ptr().add(i * d)
+                            (self.cpu_down_host.as_mut_ptr() as *mut f32).add(i * d)
                         }),
                         errors: &errors,
                         choice: i,
@@ -2049,15 +2335,21 @@ impl NanoMoeModel {
                 if !errs.is_empty() {
                     return Err(errs.join("; "));
                 }
-                down.copy_from_host(&self.cpu_down_host[..n], Some(stream))?;
+                let dst = down.device_ptr_mut();
+                let src = self.cpu_down_host.as_ptr() as *const std::ffi::c_void;
+                let bytes = n * std::mem::size_of::<f32>();
+                gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             } else {
                 let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
                 let mut q8_latent =
                     DeviceBuf::<u8>::alloc(up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
                 nano_profile::span_begin("moe_expert_up", stream);
+                nano_profile::span_begin("moe_up_quant", stream);
                 gpu::nano_moe_quantize_q8k_f32(&latent, &mut q8_latent, up_blocks, Some(stream))?;
+                nano_profile::span_end(stream);
 
                 let mut up = DeviceBuf::<f32>::alloc(used * f)?;
+                nano_profile::span_begin("moe_up_dot", stream);
                 gpu::nano_moe_expert_dot_f32(
                     &q8_latent,
                     table_dev,
@@ -2073,9 +2365,11 @@ impl NanoMoeModel {
                     n_expert,
                     Some(stream),
                 )?;
+                nano_profile::span_end(stream);
                 let mut q8_act = DeviceBuf::<u8>::alloc(
                     used * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
                 )?;
+                nano_profile::span_begin("moe_up_relu_q8k", stream);
                 gpu::nano_moe_relu_sqr_q8k_f32(
                     &up,
                     &mut q8_act,
@@ -2083,8 +2377,10 @@ impl NanoMoeModel {
                     Some(stream),
                 )?;
                 nano_profile::span_end(stream);
+                nano_profile::span_end(stream);
 
                 nano_profile::span_begin("moe_expert_down", stream);
+                nano_profile::span_begin("moe_down_dot", stream);
                 gpu::nano_moe_expert_dot_f32(
                     &q8_act,
                     table_dev,
@@ -2101,9 +2397,12 @@ impl NanoMoeModel {
                     Some(stream),
                 )?;
                 nano_profile::span_end(stream);
+                nano_profile::span_end(stream);
             }
-            self.combine_weights_dev
-                .copy_from_host(&self.combine_weights_host, Some(stream))?;
+            let dst = self.combine_weights_dev.device_ptr_mut();
+            let src = self.combine_weights_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = self.combine_weights_host.len();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             let mut routed_result = DeviceBuf::<f32>::alloc(d)?;
             let mut routed_norm_out = DeviceBuf::<f32>::alloc(d)?;
             let mut latent_up_out = DeviceBuf::<f32>::alloc(n_embd)?;
@@ -2153,10 +2452,11 @@ impl NanoMoeModel {
             sink.copy_s += timings.copy_s;
             sink.expert_s += timings.expert_s;
         }
-        // Check for external memory pressure after every layer.  All copies
-        // for this layer completed in ensure_experts, so evicting host RAM
-        // here cannot race with an in-flight DMA.
-        let _ = self.warehouse.apply_memory_pressure()?;
+        // Host memory pressure is checked once per token in the outer decode
+        // loop instead of after every MoE layer.  The per-layer /proc reads
+        // were pure host overhead for a GPU-only decode token (28 reads of
+        // meminfo and PSI per token); a token boundary is still far shorter
+        // than any pressure response needs to be.
         Ok(out)
     }
 
@@ -2176,8 +2476,9 @@ impl NanoMoeModel {
         selected_out: Option<&mut [u32]>,
         n_layers: usize,
         timing: Option<&mut BatchMoeTimings>,
+        mut w_scratch: Option<&mut DeviceBuf<u16>>,
     ) -> Result<DeviceBuf<f32>, String> {
-        const GROUP_CAP: usize = 256;
+        const GROUP_CAP: usize = 1024;
         let measure = timing.is_some();
         let mut tm = BatchMoeTimings::default();
         let cfg = self.cfg.clone();
@@ -2221,7 +2522,11 @@ impl NanoMoeModel {
 
         // The shared expert is independent of routing and can run first.
         let shared_start = Instant::now();
-        let mut out = gpu.shared_expert(layer, x_shared, tokens, true, stream)?;
+        let mut out = if let Some(scratch) = w_scratch.as_deref_mut() {
+            gpu.shared_expert_prompt(layer, x_shared, tokens, scratch, stream)?
+        } else {
+            gpu.shared_expert(layer, x_shared, tokens, true, stream)?
+        };
         if measure {
             stream.sync()?;
             tm.shared_s += shared_start.elapsed().as_secs_f64();
@@ -2233,7 +2538,7 @@ impl NanoMoeModel {
         let mut probs_dev = DeviceBuf::<f32>::alloc(tokens * used)?;
         gpu::nano_moe_router_batch_f32(
             routed,
-            &l.gate,
+            &l.gate_t,
             &l.bias,
             &mut probs_dev,
             &mut ids_dev,
@@ -2289,15 +2594,20 @@ impl NanoMoeModel {
         // in this chunk is bitwise identical to evaluating it alone.
         let mut latent = DeviceBuf::<f32>::alloc(tokens * d)?;
         let latent_start = Instant::now();
-        quant_matmul_q8_1_consistent(
-            routed,
-            &l.latent_down,
-            &mut latent,
-            tokens,
-            d,
-            n_embd,
-            stream,
-        )?;
+        if let Some(scratch) = w_scratch.as_deref_mut() {
+            l.latent_down
+                .matmul_prompt_wmma(routed, &mut latent, tokens, scratch, Some(stream))?;
+        } else {
+            quant_matmul_q8_1_consistent(
+                routed,
+                &l.latent_down,
+                &mut latent,
+                tokens,
+                d,
+                n_embd,
+                stream,
+            )?;
+        }
 
         let mut routed_result = DeviceBuf::<f32>::alloc(tokens * d)?;
         gpu::nano_moe_zero_f32(&mut routed_result, tokens * d, Some(stream))?;
@@ -2317,8 +2627,20 @@ impl NanoMoeModel {
         let mut act_scales = DeviceBuf::<f32>::alloc(cap * f / 256)?;
         let mut act_sum16 = DeviceBuf::<f32>::alloc(cap * f / 16)?;
         let mut down_out = DeviceBuf::<f32>::alloc(cap * d)?;
-        let mut w_i8 = DeviceBuf::<i8>::alloc(up_elems)?;
-        let mut w_scales = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut w_i8_up = DeviceBuf::<i8>::alloc(up_elems)?;
+        let mut w_scales_up = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut w_i8_down = DeviceBuf::<i8>::alloc(up_elems)?;
+        let mut w_scales_down = DeviceBuf::<f32>::alloc(up_elems / 256)?;
+        let mut idx_dev = DeviceBuf::<u32>::alloc(cap)?;
+        let mut w_dev = DeviceBuf::<f32>::alloc(cap)?;
+        // Pinned host staging for the per-subchunk index and weight rows.  A
+        // copy event keeps the host buffer alive until its H2D transfer is
+        // complete; stream order still protects the device buffer.
+        let mut token_idx_host =
+            HostPinnedBuf::alloc(cap * std::mem::size_of::<u32>(), false)?;
+        let mut weights_host =
+            HostPinnedBuf::alloc(cap * std::mem::size_of::<f32>(), false)?;
+        let mut copy_event: Option<GpuEvent> = None;
 
         let active: Vec<u32> = (0..n_expert)
             .filter(|&e| !groups[e].is_empty())
@@ -2357,12 +2679,58 @@ impl NanoMoeModel {
                     ));
                 }
                 let rows = &groups[expert as usize];
+                gpu::dequantize_ptr_i8_blk256(
+                    base as *const u8,
+                    &mut w_i8_up,
+                    &mut w_scales_up,
+                    l.up_dtype.to_u32(),
+                    up_elems,
+                    Some(stream),
+                )?;
+                gpu::dequantize_ptr_i8_blk256(
+                    (base + l.down_offset as u64) as *const u8,
+                    &mut w_i8_down,
+                    &mut w_scales_down,
+                    l.down_dtype.to_u32(),
+                    up_elems,
+                    Some(stream),
+                )?;
                 for sub in rows.chunks(GROUP_CAP) {
                     let m = sub.len();
-                    let token_idx: Vec<u32> = sub.iter().map(|r| r.0).collect();
-                    let weights: Vec<f32> = sub.iter().map(|r| r.1).collect();
-                    let idx_dev = DeviceBuf::<u32>::from_slice(&token_idx, Some(stream))?;
-                    let w_dev = DeviceBuf::<f32>::from_slice(&weights, Some(stream))?;
+                    if let Some(ev) = copy_event.take() {
+                        ev.synchronize()?;
+                    }
+                    let token_idx = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            token_idx_host.as_mut_ptr() as *mut u32,
+                            m,
+                        )
+                    };
+                    let weights = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            weights_host.as_mut_ptr() as *mut f32,
+                            m,
+                        )
+                    };
+                    for (i, r) in sub.iter().enumerate() {
+                        token_idx[i] = r.0;
+                        weights[i] = r.1;
+                    }
+                    gpu::memcpy_h2d_async(
+                        idx_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                        token_idx.as_ptr() as *const std::ffi::c_void,
+                        m * std::mem::size_of::<u32>(),
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        w_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                        weights.as_ptr() as *const std::ffi::c_void,
+                        m * std::mem::size_of::<f32>(),
+                        Some(stream),
+                    )?;
+                    let ev = GpuEvent::new()?;
+                    ev.record(Some(stream))?;
+                    copy_event = Some(ev);
 
                     gpu::nano_moe_gather_rows_f32(
                         &latent,
@@ -2380,19 +2748,11 @@ impl NanoMoeModel {
                         m * d,
                         Some(stream),
                     )?;
-                    gpu::dequantize_ptr_i8_blk256(
-                        base as *const u8,
-                        &mut w_i8,
-                        &mut w_scales,
-                        l.up_dtype.to_u32(),
-                        up_elems,
-                        Some(stream),
-                    )?;
                     gpu::matmul_wmma_i8_blk256_f32_i8(
                         &x_i8,
                         &x_scales,
-                        &w_i8,
-                        &w_scales,
+                        &w_i8_up,
+                        &w_scales_up,
                         &mut up_out,
                         m,
                         f,
@@ -2408,19 +2768,11 @@ impl NanoMoeModel {
                         m * f,
                         Some(stream),
                     )?;
-                    gpu::dequantize_ptr_i8_blk256(
-                        (base + l.down_offset as u64) as *const u8,
-                        &mut w_i8,
-                        &mut w_scales,
-                        l.down_dtype.to_u32(),
-                        up_elems,
-                        Some(stream),
-                    )?;
                     gpu::matmul_wmma_i8_blk256_f32_i8(
                         &act_i8,
                         &act_scales,
-                        &w_i8,
-                        &w_scales,
+                        &w_i8_down,
+                        &w_scales_down,
                         &mut down_out,
                         m,
                         d,
@@ -2443,6 +2795,9 @@ impl NanoMoeModel {
                 tm.expert_s += compute_start.elapsed().as_secs_f64();
             }
         }
+        if let Some(ev) = copy_event.take() {
+            ev.synchronize()?;
+        }
 
         let combine_start = Instant::now();
         let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
@@ -2456,15 +2811,25 @@ impl NanoMoeModel {
             Some(stream),
         )?;
         let mut latent_up_out = DeviceBuf::<f32>::alloc(tokens * n_embd)?;
-        quant_matmul_q8_1_consistent(
-            &routed_norm_out,
-            &l.latent_up,
-            &mut latent_up_out,
-            tokens,
-            n_embd,
-            d,
-            stream,
-        )?;
+        if let Some(scratch) = w_scratch.as_deref_mut() {
+            l.latent_up.matmul_prompt_wmma(
+                &routed_norm_out,
+                &mut latent_up_out,
+                tokens,
+                scratch,
+                Some(stream),
+            )?;
+        } else {
+            quant_matmul_q8_1_consistent(
+                &routed_norm_out,
+                &l.latent_up,
+                &mut latent_up_out,
+                tokens,
+                n_embd,
+                d,
+                stream,
+            )?;
+        }
         gpu::add_inplace_f32(&mut out, &latent_up_out, Some(stream))?;
         if measure {
             stream.sync()?;
@@ -2485,6 +2850,28 @@ impl NanoMoeModel {
 
 
 
+fn write_pinned_f32(buf: &mut HostPinnedBuf, values: &[f32]) -> Result<(), String> {
+    let bytes = buf.as_mut_slice();
+    if values.len() * std::mem::size_of::<f32>() > bytes.len() {
+        return Err("pinned f32 host buffer is too small".into());
+    }
+    for (i, value) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    Ok(())
+}
+
+fn write_pinned_u32(buf: &mut HostPinnedBuf, values: &[u32]) -> Result<(), String> {
+    let bytes = buf.as_mut_slice();
+    if values.len() * std::mem::size_of::<u32>() > bytes.len() {
+        return Err("pinned u32 host buffer is too small".into());
+    }
+    for (i, value) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    Ok(())
+}
+
 fn load_f32_tensor(
     gguf: &GgufFile,
     name: &str,
@@ -2495,7 +2882,7 @@ fn load_f32_tensor(
         return Err(format!("{name}: expected F32, got {:?}", info.dtype));
     }
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn combine_weights(cfg: &NanoConfig, raw_weights: &[f32]) -> Vec<f32> {

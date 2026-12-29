@@ -64,7 +64,7 @@ pub struct NanoGpuModel {
 
 fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_matrix(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<GpuQuantMatrix, String> {
@@ -402,6 +402,70 @@ impl NanoGpuModel {
         self.write_streams_with(layer, streams, update, m, true, stream)
     }
 
+    fn write_streams_inplace_with(
+        &self,
+        layer: usize,
+        streams: &mut DeviceBuf<f32>,
+        update: &DeviceBuf<f32>,
+        m: usize,
+        ffn: bool,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let l = self.layers.get(layer).ok_or("layer out of range")?;
+        let n_stream = self.cfg.hyper_connections;
+        let n_embd = self.cfg.n_embd;
+        if m == 0
+            || streams.len() < m * n_stream * n_embd
+            || update.len() < m * n_embd
+        {
+            return Err("write_streams_inplace: buffer too small".into());
+        }
+        let (mix, write_w) = if ffn {
+            (
+                l.hc_ffn_mix
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {layer} has no FFN mix"))?,
+                l.hc_ffn_write
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {layer} has no FFN write"))?,
+            )
+        } else {
+            (&l.hc_attn_mix, &l.hc_attn_write)
+        };
+        gpu::nano_write_streams_inplace_f32(
+            streams,
+            mix,
+            write_w,
+            update,
+            m,
+            n_stream,
+            n_embd,
+            Some(stream),
+        )
+    }
+
+    pub fn write_attn_inplace(
+        &self,
+        layer: usize,
+        streams: &mut DeviceBuf<f32>,
+        update: &DeviceBuf<f32>,
+        m: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        self.write_streams_inplace_with(layer, streams, update, m, false, stream)
+    }
+
+    pub fn write_ffn_inplace(
+        &self,
+        layer: usize,
+        streams: &mut DeviceBuf<f32>,
+        update: &DeviceBuf<f32>,
+        m: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        self.write_streams_inplace_with(layer, streams, update, m, true, stream)
+    }
+
     fn quant_matmul_consistent(
         &self,
         x: &DeviceBuf<f32>,
@@ -486,6 +550,51 @@ impl NanoGpuModel {
         )
     }
 
+    fn ffn_with_up_down_prompt(
+        &self,
+        x_norm: &DeviceBuf<f32>,
+        up: &GpuQuantMatrix,
+        down: &GpuQuantMatrix,
+        m: usize,
+        n_ff: usize,
+        w_scratch: &mut DeviceBuf<u16>,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let n_embd = self.cfg.n_embd;
+        let mut up_out = DeviceBuf::<f32>::alloc(m * n_ff)?;
+        up.matmul_prompt_wmma(x_norm, &mut up_out, m, w_scratch, Some(stream))?;
+        let mut act = DeviceBuf::<f32>::alloc(m * n_ff)?;
+        gpu::nano_relu_sqr_f32(&up_out, &mut act, m * n_ff, Some(stream))?;
+        let mut out = DeviceBuf::<f32>::alloc(m * n_embd)?;
+        down.matmul_prompt_wmma(&act, &mut out, m, w_scratch, Some(stream))?;
+        Ok(out)
+    }
+
+    pub fn dense_ffn_prompt(
+        &self,
+        layer: usize,
+        x_norm: &DeviceBuf<f32>,
+        m: usize,
+        w_scratch: &mut DeviceBuf<u16>,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let l = self.layers.get(layer).ok_or("layer out of range")?;
+        let dense = l
+            .dense
+            .as_ref()
+            .ok_or_else(|| format!("layer {layer} is not a dense FFN layer"))?;
+        let n_ff = self.cfg.n_ff[layer];
+        self.ffn_with_up_down_prompt(
+            x_norm,
+            &dense.up,
+            &dense.down,
+            m,
+            n_ff,
+            w_scratch,
+            stream,
+        )
+    }
+
     pub fn shared_expert(
         &self,
         layer: usize,
@@ -507,6 +616,31 @@ impl NanoGpuModel {
             m,
             n_ff,
             fused_activation,
+            stream,
+        )
+    }
+
+    pub fn shared_expert_prompt(
+        &self,
+        layer: usize,
+        x_norm: &DeviceBuf<f32>,
+        m: usize,
+        w_scratch: &mut DeviceBuf<u16>,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let l = self.layers.get(layer).ok_or("layer out of range")?;
+        let moe = l
+            .moe
+            .as_ref()
+            .ok_or_else(|| format!("layer {layer} has no shared expert"))?;
+        let n_ff = self.cfg.n_ff_exp[layer];
+        self.ffn_with_up_down_prompt(
+            x_norm,
+            &moe.up_shared,
+            &moe.down_shared,
+            m,
+            n_ff,
+            w_scratch,
             stream,
         )
     }

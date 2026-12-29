@@ -652,6 +652,7 @@ fn build_warehouse_config(
         replace: cfg.replace,
         freeze_placement: cfg.freeze_placement,
         counts,
+        kv_share: None,
     })
 }
 

@@ -98,6 +98,11 @@ path = "src/bin/nano_run.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_mem_hog"
+path = "src/bin/nano_mem_hog.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "verify_eval"
 path = "src/bin/verify_eval.rs"
 required-features = ["hip"]

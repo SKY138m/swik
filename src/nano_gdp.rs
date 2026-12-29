@@ -28,6 +28,8 @@ use crate::gpu::{self, DeviceBuf, GpuStream};
 use crate::nano::config::{NanoConfig, GDP_HOUSEHOLDER_COUNT};
 #[cfg(feature = "hip")]
 use crate::nano::cpu::NanoCpuModel;
+#[cfg(feature = "hip")]
+use crate::nano_profile;
 
 const GDP_D: usize = 128;
 const GDP_DV: usize = 64;
@@ -82,8 +84,8 @@ impl GdpLayerState {
         let state_n = h * GDP_DV * GDP_D;
         let conv_n = (kernel - 1) * channels;
         Ok(Self {
-            state: DeviceBuf::from_slice(&vec![0.0f32; state_n], Some(stream))?,
-            conv: DeviceBuf::from_slice(&vec![0.0f32; conv_n], Some(stream))?,
+            state: gpu::upload_slice_pinned(&vec![0.0f32; state_n], Some(stream))?,
+            conv: gpu::upload_slice_pinned(&vec![0.0f32; conv_n], Some(stream))?,
             version: 0,
         })
     }
@@ -103,8 +105,8 @@ impl GdpLayerState {
                 self.conv.len()
             ));
         }
-        self.state.copy_from_host(state, Some(stream))?;
-        self.conv.copy_from_host(conv, Some(stream))?;
+        gpu::copy_from_host_pinned(&mut self.state, state, Some(stream))?;
+        gpu::copy_from_host_pinned(&mut self.conv, conv, Some(stream))?;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -189,7 +191,7 @@ pub struct GdpDebugToken {
 
 fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_matrix(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<GpuQuantMatrix, String> {
@@ -385,13 +387,27 @@ impl NanoGdpModel {
             w.beta.matmul_prompt_wmma(x, &mut beta_lin, t, &mut scratch, Some(stream))?;
             w.alpha.matmul_prompt_wmma(x, &mut alpha_lin, t, &mut scratch, Some(stream))?;
         } else {
+            nano_profile::span_begin("gdp_q8_x", stream);
             let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_q", stream);
             self.matmul_q8(&x_q8, &w.q, &mut q_raw, t, h * d, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_k", stream);
             self.matmul_q8(&x_q8, &w.k, &mut k_raw, t, r * h * d, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_v", stream);
             self.matmul_q8(&x_q8, &w.v, &mut v_raw, t, r * h * dv, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_gate", stream);
             self.matmul_q8(&x_q8, &w.gate, &mut gate, t, h * dv, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_beta", stream);
             self.matmul_q8(&x_q8, &w.beta, &mut beta_lin, t, r * h, e, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_alpha", stream);
             self.matmul_q8(&x_q8, &w.alpha, &mut alpha_lin, t, h, e, stream)?;
+            nano_profile::span_end(stream);
         }
         Ok(GdpProjections {
             q_raw,
@@ -466,6 +482,7 @@ impl NanoGdpModel {
             beta: DeviceBuf::<f32>::alloc(t * r * h)?,
             g: DeviceBuf::<f32>::alloc(t * h)?,
         };
+        nano_profile::span_begin("gdp_prep", stream);
         self.prep_into(
             layer,
             &proj.q_raw,
@@ -480,6 +497,7 @@ impl NanoGdpModel {
             prompt,
             stream,
         )?;
+        nano_profile::span_end(stream);
         Ok(prepared)
     }
 
@@ -497,6 +515,7 @@ impl NanoGdpModel {
         let dv = self.dv;
         let e = self.cfg.n_embd;
         let mut gated = DeviceBuf::<f32>::alloc(t * h * dv)?;
+        nano_profile::span_begin("gdp_post", stream);
         gpu::nano_gdp_post_f32(
             gdp_out,
             &proj.gate,
@@ -507,6 +526,7 @@ impl NanoGdpModel {
             self.cfg.rms_eps,
             Some(stream),
         )?;
+        nano_profile::span_end(stream);
         let mut updates = DeviceBuf::<f32>::alloc(t * e)?;
         if prompt && t >= 32 {
             let mut scratch = DeviceBuf::<u16>::alloc(w.output.rows * w.output.cols)?;
@@ -518,8 +538,12 @@ impl NanoGdpModel {
                 Some(stream),
             )?;
         } else {
+            nano_profile::span_begin("gdp_out_q8", stream);
             let gated_q8 = self.quantize_q8_1(&gated, t, h * dv, stream)?;
+            nano_profile::span_end(stream);
+            nano_profile::span_begin("gdp_proj_out", stream);
             self.matmul_q8(&gated_q8, &w.output, &mut updates, t, e, h * dv, stream)?;
+            nano_profile::span_end(stream);
         }
         Ok(updates)
     }
@@ -537,6 +561,7 @@ impl NanoGdpModel {
         prompt: bool,
     ) -> Result<DeviceBuf<f32>, String> {
         let h = self.h;
+        nano_profile::span_begin("gdp_apply", stream);
         gpu::nano_gdp_apply_f32(
             &prepared.q_norm,
             &prepared.k_norm,
@@ -551,6 +576,7 @@ impl NanoGdpModel {
             self.scale(),
             Some(stream),
         )?;
+        nano_profile::span_end(stream);
         self.finish(layer, proj, gdp_out, t, prompt, stream)
     }
 

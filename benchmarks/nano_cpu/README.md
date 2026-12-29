@@ -362,3 +362,955 @@ Final checks:
 | Fuse adjacent small kernels; report what helped | **Provided:** routed relu-square+Q8_K kept (bitwise; faster in all three A/B pairs, 2.1% mean, treated as a no-loss cleanup); read+RMSNorm bitwise but slower (reverted); transposed router slower (reverted); router+top-k was split into two parallel kernels because the fused single-block version was the largest bottleneck. |
 | HIP graph per block; address table means no rebuild on placement changes | **Implemented but off by default:** one graph per MoE layer, captured after residency; table addresses are read on each replay; bitwise-identical; launch count 873; unprofiled result slightly slower. |
 | Per-width draft graphs and output two-stage read | **Not completed:** documented above; left for Task 28 / the batch-verification work. |
+
+## Single-token decode speed
+
+### Result
+
+The single-token GPU path got substantially faster, but the 100 tok/s target
+was not reached.  With 5,767 VRAM expert slots (the maximum that fits beside
+the loaded weights on the RX 9070), a 256-token English replay dropped from
+6.259 s to 4.096 s (24.45 to 16.00 ms/token, 40.9 to 62.5 tok/s).  The
+100% VRAM-hit diagnostic dropped from 5.533 s to 3.348 s (21.61 to 13.08
+ms/token, 46.3 to 76.5 tok/s).  In 1,000-token Korean/English/code
+generations the new path measured 48.5/46.3/36.9 tok/s, still far below 100.
+
+### What changed
+
+- **Router overlap.**  In the GPU-only path the router logits, top-k and
+  pinned D2H copy now run on a side stream that waits only for the shortcut
+  read, while attention runs on the compute stream.  The host waits for the
+  router event only inside the MoE layer.  The old serialized router plus
+  host round-trip is removed from the critical path; this alone took about
+  8% off a 5,000-slot 256-token run in an A/B with the other changes fixed.
+- **Expert residency fast path.**  When all selected experts are already in
+  VRAM, `ensure_experts_impl` returns before allocating victim-protection
+  sets or synchronizing.  When a miss is repaired from pinned RAM, the GPU
+  copies and table updates stay queued on the compute stream ahead of the
+  expert kernels, so the host no longer blocks on attention.  The stream is
+  still synchronized whenever a pageable staging copy was used.
+- **Warp-cooperative expert GEMV.**  One warp now handles one routed-expert
+  row instead of one thread handling a whole row.  Lanes cover the Q8_K
+  block layout, integer lane sums are reduced by warp shuffles, and lane 0
+  keeps the exact per-block float scaling and accumulation order.  All six
+  expert formats use the same templated kernel.  The 8-byte integer dot uses
+  two RDNA4 `sdot4` instructions; the integer sum is exact and
+  `nano_moe_check experts` is bitwise equal to CPU on 408,576 outputs
+  (0.19 s).
+- **Standalone rounding.**  The HIP compiler contracted the block multiply
+  and add into an FMA and changed the last bit.  The block multiply now uses
+  an explicit `v_mul_f32` on gfx1200/gfx1201, with the scalar helper as the
+  fallback.  This restored bitwise parity with the CPU Q8_K rule.
+- **MT=1 matmul specialization.**  The batch-consistent Q8_1 matmul now
+  dispatches a dedicated `MT=1` instantiation when `m == 1`, keeping the same
+  arithmetic and accumulation order while removing seven predicated-off
+  token iterations.
+- **Host work removed.**  `apply_memory_pressure` moved from every MoE layer
+  to the token boundary.  The profiler reuses one event pair per span and
+  can record only top-level spans; nested GDP/MoE spans give a breakdown
+  without changing normal runs.
+- **Maximum slots.**  The benchmark also reports the maximum-fit 5,767 slots
+  (11.205 GiB, 0.926 GiB free) instead of 5,000.  The VRAM-hit rate rises
+  from 90.35% to 92.90%, but answers are unchanged.
+
+Rejected experiments:
+
+- A dedicated copy stream with an event wait for expert H2D copies made the
+  256-token run 5.02 -> 5.69 s (about 13% slower).  It was removed.
+- A one-warp-per-expert router logits kernel that folded tiles on lane 0 was
+  slower than the existing 64-thread vector-load kernel; the existing kernel
+  was kept.
+- Routing the Q8_1 matmul through the existing one-row GEMV kernel changed
+  generated tokens, so that experiment was removed rather than shipped.
+- The existing fused read-streams+RMSNorm path and per-layer HIP expert
+  graphs remain as documented in the preceding kernel-fusion section
+  (slower/off by default).
+
+### Measurement method
+
+All timings use the NemoChonk Nano model on the RX 9070 with 256-token
+`eval-tokens` replays, `--warmup`, fresh counts and `--no-warm-start`, unless
+stated otherwise.  The English 256-token sequence is the one used for the
+earlier upper-bound measurements.  The old binary is the previous final
+build; the new binary is the commit carrying this section.  At 5,000 slots
+the actual medians use three old and three new runs; at 5,767 slots they use
+two old and six new runs; the 100%-hit (`--force-resident`) medians use two
+old and three new runs.
+
+The time tables come from `--gpu-profile`.  A profile event pair adds host
+time and GPU idle bubbles, so the profile wall is larger than an unprofiled
+run.  The top-level table uses
+`SWIK_NANO_PROFILE_TOP_ONLY=1` (depth-1 spans only).  The table below reports
+the raw profile wall so that every measured span and the out-of-span host
+gap sum to that wall.  The separate unprofiled wall and the profile overhead
+are shown below the table; the overhead is not subtracted from individual
+rows because per-span event-record cost is not known exactly.  This is a
+wall-time attribution, not a hardware DRAM counter trace; `rocprofv3` is not
+installed on this PC.
+
+### 256-token A/B
+
+| Case | Old | New | Throughput change |
+| --- | ---: | ---: | ---: |
+| 5,000 slots, actual (90.35% hits) | 6.624 s, 25.88 ms/token, 38.65 tok/s | 4.406 s, 17.21 ms/token, 58.10 tok/s | +50.3% |
+| 5,767 slots, actual (92.90% hits) | 6.259 s, 24.45 ms/token, 40.90 tok/s | 4.096 s, 16.00 ms/token, 62.51 tok/s | +52.8% |
+| 5,767 slots, 100% hit (`--force-resident`) | 5.533 s, 21.61 ms/token, 46.27 tok/s | 3.348 s, 13.08 ms/token, 76.46 tok/s | +65.2% |
+
+At 5,000/5,767 slots the new path loads 49.2/36.7 MB/token of experts from
+pinned RAM (12.584/9.183 GiB over 256 tokens).  Both cases had zero SSD
+reads, zero RAM evictions and identical VRAM-hit counts in the old and new
+builds because the placement policy was unchanged.
+
+### One-token time table, before and after
+
+Both columns use the same 256-token replay and 5,767 slots, actual (not
+force-resident) runs.  The old column was measured with the old binary's
+profile (402 spans/token); the new column uses top-only spans (374
+spans/token, including 28 `router_prefetch` launch spans on the compute
+stream).  The table reports the raw profile wall: every measured span and
+the profiler's out-of-span host gap are included, so the shares sum to 100%
+of that profile wall.  Profiler event overhead is therefore inside the
+span rows and is not separately subtracted.
+
+| Component | Old profile ms | Old share | New profile ms | New share |
+| --- | ---: | ---: | ---: | ---: |
+| GDP attention | 4.849 | 17.2% | 3.764 | 19.7% |
+| Routed expert up + down | 5.308 | 18.9% | 3.099 | 16.2% |
+| Sparse attention | 1.294 | 4.6% | 1.112 | 5.8% |
+| Shared expert | 1.443 | 5.1% | 1.090 | 5.7% |
+| Router logits + top-k | 1.795 | 6.4% | side stream, overlapped | - |
+| Head logits | 0.863 | 3.1% | 0.644 | 3.4% |
+| Dense FFN | 0.788 | 2.8% | 0.583 | 3.1% |
+| Combine + norm + latent up | 0.764 | 2.7% | 0.685 | 3.6% |
+| Latent down | 0.595 | 2.1% | 0.486 | 2.5% |
+| Reads, writes, adds, head norm, router launch | 1.911 | 6.8% | 2.137 | 11.2% |
+| Out-of-span host gap | 8.510 | 30.3% | 5.496 | 28.8% |
+| **Profile wall total** | **28.120** | **100%** | **19.096** | **100%** |
+
+The unprofiled wall is smaller because the profiler adds event-record cost.
+The difference is the profiler overhead, not a change in the measured work.
+
+| Wall | Old | New |
+| --- | ---: | ---: |
+| Profile wall (top-level spans + host gap) | 28.120 ms | 19.097 ms |
+| Unprofiled wall | 24.447 ms | 15.969 ms |
+| Profiler event overhead (included in profile wall) | 3.673 ms | 3.128 ms |
+| 100%-hit unprofiled wall | 21.611 ms | 13.078 ms |
+
+The new out-of-span host row is 5.496 ms.  Of that, 2.798 ms is the
+out-of-span gap measured in the 100%-hit run, and 2.698 ms is the extra
+expert H2D and table-update work between spans in the actual run.  The
+profile's host notes show `ensure_experts` 0.224 ms/token and
+`router_event_wait` 14.039 ms/token; both waits are overlapped with GPU work
+and are not added to the wall.  The remaining 2.798 ms 100%-hit gap covers
+kernel submission gaps, token-boundary synchronization and profiler
+boundary cost.
+
+The new router moves 1.795 ms of old profile work off the main critical
+path.  The full nested profile shows 1.526 ms of `router_logits` plus
+0.732 ms of `router_topk` on the side stream, with event overhead included.
+The largest remaining items are GDP attention and the routed experts; both
+are bandwidth- and dequantization-bound.
+
+### 1,000-token generations
+
+The three prompt files are `ko-r-11`, `en-r-11` and `code-r-11`; each run
+used `--ignore-eos --n-gen 1000`, 5,767 slots, a fresh counts file with the
+default counts as warm-start priors, and no MTP (drafting was excluded by
+the request).  Old and new generated token sequences are
+identical for all three languages (1,041/1,032/1,036 tokens including the
+prompt).
+
+| Language | Old decode | Old tok/s | New decode | New tok/s | New hit rate | SSD read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Korean | 29.810 s | 33.51 | 20.581 s | 48.54 | 92.76% | 29.565 GiB |
+| English | 32.085 s | 31.14 | 21.602 s | 46.25 | 92.29% | 29.813 GiB |
+| Code | 36.084 s | 27.69 | 27.072 s | 36.90 | 89.27% | 32.307 GiB |
+
+New decode times are means of two runs (999 decode steps each); the old
+times are one run each at the same settings.  The long runs are much slower
+than the 256-token replay because RAM (15.1 GiB) plus VRAM cannot hold the
+full expert working set.  The code run read 32.3 GiB from SSD over 1,000
+tokens and had 35,911 RAM evictions; Korean and English were similar.  A
+code run with `--replace lru` measured 27.005 s, 36.99 tok/s, 88.91% hits
+and 33.664 GiB of SSD reads, so LRU is not a material improvement and the
+default score policy was kept.  The engine records SSD bytes but has no
+per-token SSD service-time counter.  The code run's 27.1 ms/token is 11.1
+ms/token above the 256-token replay; the 32.3 GiB of SSD reads, 35,911 RAM
+evictions and the copy/table updates are the observed churn, but their
+individual time split was not isolated.
+
+### Answers and checks
+
+- 64-token greedy English generation is token-for-token and text-identical
+  to the previous binary at both 5,000 and 5,767 slots.
+- The three 1,000-token generations above are token-for-token identical to
+  the pre-change binary.
+- `nano_moe_check experts`: PASS, 408,576 f32 outputs bitwise equal to CPU,
+  0 mismatches in 0.19 s.
+- `nano_moe_check router`: PASS, 224 capture cases, 0 top-k mismatches, 0
+  split-router bit mismatches; the pre-existing 224 CPU-vs-GPU weight
+  rounding cases remain (max |dw| 2.384e-7, relative 1.631e-6).
+- `cargo test --release`: 109 passed, 2 ignored, 0 failed.
+- `cargo test --release --no-default-features --lib`: 74 passed, 0 failed.
+- `git diff --check`: clean.
+
+### Limits and the 100 tok/s blocker
+
+The measured 100% VRAM-hit result is 76.5 tok/s at 5,767 slots and
+13.08 ms/token.  This is not a hard hardware upper bound: the same
+100%-hit schedule still has a 2.80 ms out-of-span host gap and 1,264 kernel
+calls per token, so some of the 3.1 ms/token needed to reach 10.0 ms is
+still addressable by launch/fusion work.  It is the measured limit of the
+current kernels and host schedule, not a proof that 100 tok/s is impossible.
+The largest 100%-hit items are GDP attention 3.55 ms, routed experts
+2.61 ms, sparse attention 1.06 ms, the shared expert 0.84 ms, head logits
+0.63 ms, dense FFN 0.55 ms and host gaps 2.80 ms.  The GPU groups are
+dominated by quantized weight reads and dequantization; with no hardware
+DRAM counter on this PC they are not proven to be at the memory limit.
+Further gains would need kernel fusion or graph capture across whole layer
+blocks, or a lower-bit repack with fewer LUT operations; neither was
+completed here.
+
+Actual conversations do not reach the 13.08 ms 100%-hit result either,
+because the expert working set exceeds RAM + VRAM.  At 5,767 slots the
+256-token run has
+92.90% hits and 36.7 MB/token of RAM-to-VRAM copies (about 2.70 ms/token).
+Over 1,000 tokens the cache churns: the three languages measured
+89.27-92.76% hits, 19k-36k RAM evictions and 29.6-32.3 GiB of SSD reads,
+falling to 36.9-48.5 tok/s.  The simulator's score rule includes a two-miss
+candidate filter, 1.25x admission margin and a move budget that the engine
+does not implement; adding those, or enlarging the cache, is the next
+policy/memory work rather than a kernel-speed win.  MTP drafting and
+multi-token verification were explicitly out of scope for this measurement, so
+the table has no draft-on column.
+
+### Files and checks
+
+Changed: `hip/nano_moe.hip` (warp expert GEMV, sdot4, standalone rounding,
+router kernel retained), `hip/quant_matmul.hip` (MT=1 instantiation),
+`src/nano_moe.rs` (router side-stream prefetch, no-sync residency, memory
+pressure at the token boundary), `src/warehouse.rs` (all-hit fast path and
+no-sync ensure), `src/nano_full.rs` (router prefetch launch),
+`src/nano_gdp.rs` (nested GDP spans) and `src/nano_profile.rs` (pooled
+events, nested/top-only spans, host notes).
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Korean, English and code conversations average 100 tok/s over 1,000+ tokens; report draft on and off | **Not met:** new path measured 48.54/46.25/36.90 tok/s (old 33.51/31.14/27.69); 256-token actual 62.51 tok/s and 100%-hit result 76.46 tok/s.  Drafting was excluded by instruction, so only draft-off values exist. |
+| One-token time table before and after; sum explains at least 95% of total | **Met:** before/after raw profile tables sum to 28.120/19.097 ms/token (100% of profile wall); unprofiled walls are 24.447/15.969 ms and the 100%-hit post-change wall is 13.078 ms. |
+| Answers are the same | **Met:** 408,576 expert outputs bitwise equal; router protocol passes; 64-token and 1,000-token Korean/English/code generations token-for-token equal to the old binary. |
+| If short of 100 tok/s, report the blocker and upper bound | **Met:** current 100%-hit schedule measures 76.5 tok/s at 13.08 ms/token and is not a hard hardware bound; main items and the long-run RAM/SSD churn are quantified above. |
+
+## Sharing spare KV chunks with experts
+
+### Result
+
+`--share-kv` reserves the maximum-context sparse KV cache as 40 MiB chunks
+and lends every unused chunk to expert storage.  With 5,000 requested expert
+slots and a 262,144-token context, 64 chunks (2.500 GiB) are reserved and all
+64 are lent at the start: 3,719 base slots plus 1,281 borrowed slots.  During a
+260,115-token conversation the chunks were converted one by one to KV and the
+expert count fell from 5,000 at zero context to 4,984 after the first chunk
+and 3,719 at the end.  The largest switch pause in that run was 5.174 ms
+(median 3.573 ms), while one decode step at the same context took 100.1 ms.
+The prompt ran at 565.1 tok/s overall and 15 single-token decode steps after
+it measured 10.0 tok/s.  Enabling `--share-kv` therefore reduces the base
+expert slots when the KV reserve grows (3,719 base for 5,000 requested slots
+at 262K), while the unused KV chunks are lent to experts at short context.
+
+The feature is opt-in.  Without `--share-kv` the engine keeps the lazy KV
+allocation and per-layer expert slot pools.  The shared path cannot be
+combined with `--cpu-experts` or `--mtp-model`.
+
+### How the shared arena works
+
+- At model build the warehouse allocates `ceil(max_tokens / 4,096)` chunks.
+  For the Nano layout each 40 MiB chunk holds one 4,096-token slab for each
+  of the eight sparse layers: K 2 MiB, V 2 MiB and indexer K 1 MiB, or 5 MiB
+  per layer.  The same 40 MiB chunks can instead hold expert up/down pairs.
+- `--expert-slots N` remains the desired **zero-context** expert count.  Up to
+  the number of chunks that fit under N while leaving `n_expert_used` base
+  slots per MoE layer are lent to the layers round-robin; the remaining base
+  slots are split evenly.  With N=5,000 and a 262,144-token context the
+  startup log reports 64 reserved chunks, 3,719 base slots, 64 lent chunks
+  and 5,000 total slots.  The VRAM check subtracts all reserved KV chunks
+  before sizing the base slots and only reduces base slots when VRAM is
+  short, so the reserved KV space always remains available for the maximum
+  context.
+- A chunk is `Free`, owned by one expert layer, or owned by the KV cache.
+  An expert-owned chunk keeps its slot range when it becomes KV and gets the
+  same range back when the conversation ends.  Each layer has a simple slot
+  address table; no HIP virtual memory or address stitching is used.
+- When a new 4,096-token KV chunk is needed, `acquire_kv_chunk` uses a free
+  chunk first.  Otherwise it picks the expert-owned chunk with the lowest sum
+  of the warehouse's per-expert policy scores (the decayed use score divided
+  by expert bytes, the same score used for normal VRAM replacement), with
+  occupancy and chunk index as tie breakers.  Empty chunks have score zero.
+- Before eviction the compute stream is drained.  Every resident expert in
+  the chosen chunk is copied to RAM if RAM can make room; otherwise that
+  expert is discarded.  Its address-table entry is cleared, the slots are
+  removed from the layer, and the stream is drained again before the KV
+  kernels may overwrite the chunk.  The switch pause includes the drain, the
+  RAM D2H copies and the table update.
+- At the start of a new conversation, `reset_state` returns every KV chunk to
+  its expert layer (or to the free list if it was never lent), then fills
+  only the newly free slots with the highest-score non-resident experts of
+  each layer in score order.  It does not evict already resident experts.
+- The sparse caches have an external mode that installs the three per-layer
+  addresses of a shared chunk into their existing address tables.  The
+  attention and indexer kernels are unchanged.  MTP draft caches and the
+  normal `--share-kv`-off path keep their allocated chunk storage.
+
+### Measurement method
+
+All runs used the NemoChonk Nano model on the RX 9070 with default expert
+counts as warm-start priors, a fresh counts file, no MTP, no CPU experts and
+no expert graphs.  A `--share-kv` switch pause is measured around
+`acquire_kv_chunk` plus table installation; it includes the stream drain and
+RAM D2H copies but not the next token's kernels.  The interval tok/s in the
+log is the number of tokens between chunk switches divided by the elapsed
+time; during prompt batches it is prompt-processing throughput, and during
+single-token replay it is decode throughput.
+
+### Four-thousand-token boundary, single-token replay
+
+A 4,352-token synthetic replay at 5,000 slots with a 16,384-token context
+reserve installed its first chunk at position 1 and its second at position
+4,097.  Expert slots fell 5,000 -> 4,983 -> 4,959, the cumulative VRAM hit
+rate at the second switch was 93.26%, and the two switch pauses were 0.242 ms
+and 3.006 ms.  The replay took 96.163 s (22.09 ms/token, 45.3 tok/s).
+
+### Sixteen-thousand-token prefill, sharing on and off
+
+The same 16,384-token synthetic prompt was prefilled in 4,096-token batches
+with and without sharing:
+
+| Measurement | `--share-kv` | Off |
+| --- | ---: | ---: |
+| Prompt time | 30.294 s | 30.095 s |
+| Prompt throughput | 540.8 tok/s | 544.4 tok/s |
+| Next token | 1034 | 1034 |
+
+The shared run installed chunks at contexts 4,096, 8,192, 12,288 and 16,384.
+Its expert count fell 4,983 -> 4,959 -> 4,932 -> 4,909, the cumulative prompt
+hit rate was 23.4-25.2% after the first switch, the interval prompt throughput
+was 437.8 / 571.7 / 597.7 tok/s, and the pauses were 0.238 / 3.061 / 3.313 /
+3.266 ms.
+
+### 5,115-token prompt and 32 generated tokens, sharing on and off
+
+An English prompt of 5,115 tokens was prefilled in 1,024-token batches and
+decoded for 32 greedy tokens.  The share and off runs produced identical
+5,147-token sequences and identical generated text.
+
+| Measurement | `--share-kv` | Off |
+| --- | ---: | ---: |
+| Prompt time | 13.318 s | 13.341 s |
+| Prompt-boundary replan | 5.238 s | 5.246 s |
+| 31 decode steps | 2.191 s | 2.150 s |
+| Decode per step | 70.68 ms | 69.35 ms |
+| Decode throughput | 14.15 tok/s | 14.42 tok/s |
+
+The shared run installed chunk 0 at the first 1,024-token batch boundary
+(0.211 ms pause, 5,000 -> 4,983 slots) and chunk 1 at the final part of the
+prompt (context 5,115, 3.483 ms pause, 4,960 slots).  The cumulative hit rate
+at that switch was 49.55% and the interval prompt throughput was 370.11 tok/s.
+
+### 4K to 262K in one conversation
+
+A 260,115-token prompt with a 262,144-token context reserve ran as one
+conversation at 5,000 slots, followed by 16 greedy tokens.  All 64 KV chunks
+were installed during the prompt.  The full log gave:
+
+| Context | Expert slots after both chunks | Cumulative hit rate | Interval prompt tok/s | Switch pauses |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 4,928 | 25.85% | 519.75 | 3.966 / 3.552 ms |
+| 32,768 | 4,859 | 23.39% | 633.62 | 4.327 / 0.405 ms |
+| 65,536 | 4,714 | 23.13% | 603.71 | 3.761 / 3.960 ms |
+| 131,072 | 4,418 | 20.74% | 546.88 | 3.652 / 3.330 ms |
+| 196,608 | 4,088 | 21.21% | 553.92 | 3.689 / 3.456 ms |
+| 253,952 | 3,766 | 22.21% | 545.42 | 3.703 / 3.603 ms |
+| 260,115 | 3,719 | 22.44% | 409.16 | 3.812 / 3.578 ms |
+
+The first two chunks were installed at the 8,192-token batch boundary
+(5,000 -> 4,984 -> 4,968 slots, pauses 0.272 and 0.263 ms); there are no
+lookups before the first prompt batch, so the 8,192 row has a 0% hit rate and
+is omitted from the table.  Across all 64 switches the pause was 0.263 ms
+minimum, 3.573 ms median and 5.174 ms maximum.  The final context's 409.16
+tok/s is the partial last 6,163-token batch; the other intervals range from
+519.75 to 633.62 tok/s.  Over the whole prompt the rate was 565.1 tok/s
+(460.292 s), the prompt-boundary replan took 4.905 s, and the 15 decode steps
+took 1.502 s (100.13 ms/token, 9.99 tok/s).
+
+A second run at the same 5,000 slots and 262,144-token reserve prefilled
+65,295 tokens (eight 8,192-token batches, 16 chunks installed) in 107.325 s
+(608.4 tok/s), then spent 5.676 s at the prompt boundary and 1.301 s on 15
+decode steps (86.73 ms/token, 11.53 tok/s).  Its prompt-phase cumulative hit
+rate at the final switch was 23.13% and its expert slots ended at 4,714.
+
+### Checks
+
+- `cargo test --release`: 109 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 74 passed, 0 failed.
+- `nano_sparse_check cache`: `PASS`; the external shared-chunk cache matches
+  the allocated cache for tokens on both sides of a 4,096-token boundary.
+- `nano_moe_check experts`: PASS, 408,576 f32 outputs bitwise equal to CPU.
+- `nano_moe_check router`: PASS.
+- `eval-tokens --warmup` at a 262,144-token context reserve returned its one
+  KV chunk at reset with expert slots restored from 4,984 to 5,000, then
+  reacquired chunk 0.  Answers with and without sharing matched in the
+  5,115-token generation and the 16,384-token prefill.
+
+### Limits
+
+- The 262K growth run used prompt batches and measured decode only at the
+  end.  A full 262K-token decode sweep was not run; it would take more than
+  an hour at the measured long-context step time.  The 5,115-token and
+  65,295-token prompt runs supply the 5K and 64K decode comparisons under the
+  same prompt and boundary-replan conditions.
+- The long-context prompts were synthetic repetitions.  Prompt batches touch
+  most experts in each layer.  The prompt-phase cumulative hit rate (about
+  20-26%) and the single-token replay's 93.26% at the 4,352-token boundary are
+  separate measurement paths, not one curve.  The decode hit rate for the
+  final tokens was not isolated at intermediate contexts or at 260K, because
+  the long generation logged cumulative prompt statistics and did not bracket
+  the decode phase with warehouse snapshots.
+- `--share-kv` is opt-in, assigns lent chunks round-robin, and cannot be
+  combined with `--cpu-experts` or MTP.  Chunks are fixed at 40 MiB; the
+  leftover bytes after the last expert slot in a chunk are not used.
+- Most measured switches came from prompt batches.  The pause includes the
+  stream drain, RAM D2H copies and table updates, but not the later RAM or
+  SSD read if an evicted expert is selected again.  The reset path was
+  checked with a one-chunk return (16 slots restored to expert storage);
+  returning all 64 chunks would fill up to 1,281 slots synchronously, and
+  that long-reset time was not measured.
+- The 4,352-token replay's 45.3 tok/s and the 5,115-token prompt's 14.2 tok/s
+  decode are different measurement paths: the replay uses a warmed single
+  token stream, while the prompt run starts decode after a prompt-boundary
+  replan.  Share and off were compared under the same conditions.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| One conversation grows from 4K to 262K with expert count, hit rate and tok/s changing smoothly | **Partially met:** one 260,115-token conversation installed all 64 chunks and expert slots fell 5,000 -> 4,984 -> 3,719 in 16-27 slot steps per chunk, which is smooth.  Hit rate and tok/s during growth are prompt-batch values: prompt-phase hit rate 20.7-25.9% and interval prompt throughput 519.75-633.62 tok/s (final partial batch 409.16).  Decode was measured at three contexts: 14.15 tok/s after the 5,115-token prompt, 11.53 tok/s after the 65,295-token prompt, and 9.99 tok/s after the 260,115-token prompt.  Intermediate decode hit rates and a full 262K decode sweep were not measured. |
+| A chunk switch pauses for less than one token time | **Met:** maximum observed switch pause 5.174 ms; one token took 22.09 ms in the 4,352-token replay, 70.68 ms in the 5,115-token prompt run, 86.73 ms at 64K, and 100.13 ms at 260K.  Most switches occurred in prompt batches; the pause excludes the later RAM/SSD reload if an evicted expert is selected again. |
+| Answers are the same as with the feature off | **Met for the compared scope:** the 5,115-token prompt + 32 generated tokens are token-for-token and text-identical; the 16,384-token prefill chose the same next token (1034).  The 260K generation was not compared with the off path, which would need to allocate all 2.5 GiB of lazy KV chunks on top of its 5,000-slot pool. |
+
+## Prompt reading: stage split and prompt-path batching
+
+### Result
+
+The prompt path now dequantizes each selected expert once per chunk, keeps the
+prompt WMMA path for the shared expert, dense FFN and latent projections, uses
+a transposed router gate for the batch router, and writes the hyper-connection
+streams in place.  At the actual RAM 16 GiB settings that leave room in VRAM,
+the measured times after model load were:
+
+| Prompt | Slots | Chunk | Before (s) | Before tok/s | After (s) | After tok/s | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 5,500 | 8,192 | 15.382 | 532.6 | 10.579 | 774.3 | 1.45x |
+| 32,768 | 1,000 | 32,768 | 50.513 | 648.7 | 30.174 | 1,086.0 | 1.67x |
+| 256,000 | 1,000 | 32,768 | 476.680 | 537.0 | 320.047 | 799.9 | 1.49x |
+
+The "before" rows are the pre-change prompt path measured on the same
+machine with the binary saved before these changes.  The published task-15
+values at those 1,000-slot conditions were 15.302 s (8K), 50.757 s (32K) and
+569.081 s (256K); the pre-change binary measured 15.382 s, 50.513 s and
+476.680 s.  The 256K difference is mostly long-context attention that was
+already lower in the pre-change binary (166.653 s in the task-15 table and
+93.253 s in the pre-change run); the cause of that earlier difference was not
+isolated, and it is not counted in the gain below.
+
+The model was `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` on Radeon
+RX 9070 with `--ram-experts-gib 16` and the stored-count warm start.  The 8K
+run used 5,500 slots (5,961 failed with HIP OOM; 5,500 left 1.97 GiB free).
+The 32K before/after comparison used 1,000 slots.  At 2,000 slots, two runs
+measured 29.518 s (1,110.1 tok/s) and 31.038 s, so 29.518 s is the best
+observed; 2,500 slots fitted but measured 30.6 s, and 3,000 slots failed with
+6.86 GiB free.  The 256K run used 1,000 slots and eight 32,768-token chunks.
+Before the pinned host-staging
+safety fix, repeated 8K runs reached 10.390 s (788.4 tok/s) and 32K reached
+31.037 s; the post-fix runs used for the table above measured 10.579 s and
+30.174 s, within the observed run-to-run spread plus a small event wait.
+Model load took about 16 s and is not included.
+
+### Stage split
+
+Stage percentages are of the instrumented prompt total.  The instrumented
+total is within 0.3% of the wall time in every row, and the stage rows sum to
+100% of it.
+
+| Stage | 8K s | 8K % | 32K s | 32K % | 256K s | 256K % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| router | 0.603 | 5.71 | 2.292 | 7.61 | 17.868 | 5.59 |
+| copy / expert load | 3.146 | 29.79 | 5.304 | 17.62 | 68.826 | 21.55 |
+| experts (shared, routed, combine) | 2.008 | 19.01 | 4.997 | 16.60 | 47.460 | 14.86 |
+| GDP | 2.284 | 21.63 | 8.894 | 29.54 | 69.533 | 21.77 |
+| attention | 0.990 | 9.37 | 5.252 | 17.45 | 91.962 | 28.79 |
+| output | 0.002 | 0.02 | 0.002 | 0.01 | 0.002 | 0.00 |
+| other (embeddings, stream reads, dense FFN, host work) | 1.528 | 14.47 | 3.365 | 11.18 | 23.761 | 7.44 |
+| **sum** | **10.561** | **100.00** | **30.105** | **100.00** | **319.411** | **100.00** |
+| wall after load | 10.579 | | 30.174 | | 320.047 | |
+
+`experts` includes the shared expert, routed WMMA up/down, gather/quantize/
+scatter and the latent combine.  `other` includes the latent down projection,
+hyper-connection reads/writes, embeddings, dense FFN and the remaining host
+work.
+
+The `copy` phase can be split further using the prompt-only warehouse counters.
+The SSD time is the time spent inside file reads; the H2D/D2H columns are the
+bytes copied to and from VRAM.  The remainder of `copy` is stream wait,
+eviction and host bookkeeping.
+
+| Prompt | copy s | SSD read s | SSD GiB | H2D GiB | D2H GiB | H2D+D2H GiB/s* |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8K | 3.146 | 1.778 | 3.870 | 13.090 | 7.089 | 14.8 |
+| 32K (1,000 slots) | 5.304 | 3.109 | 6.937 | 19.468 | 2.381 | 10.0 |
+| 256K (32K chunks, final) | 68.826 | 49.472 | 112.120 | 142.759 | 16.057 | 8.2 |
+| 256K (30K-chunk diagnostic) | 77.141 | 55.952 | 126.899 | 159.260 | 18.009 | 8.4 |
+
+\* `(H2D+D2H) / (copy - SSD read)`; transfers overlap with file reads, so this
+is an aggregate effective rate, not a pure PCIe peak.  The effective SSD read
+rate was 2.18-2.27 GiB/s across the rows.  The 256K diagnostic used 30,000 token
+chunks (nine chunks, the last exactly 16,000 tokens); its total was 342.164 s
+(748.2 tok/s), 22.1 s slower than the eight 32,768-token chunks because each
+additional chunk reloads the active experts.  It was measured before the final
+pinned host-staging event fix; that fix changes the expert copy wait, not the
+attention/indexer trend in the per-chunk table.
+
+### What changed, and the measured gain at 8K
+
+The changes were measured cumulatively at 8K with 5,500 slots and the same
+warm counts, so each row is the previous row plus the named change.
+
+| Change | 8K time (s) | tok/s | Change vs previous |
+| --- | ---: | ---: | ---: |
+| pre-change prompt path | 15.382 | 532.6 | - |
+| reuse per-subchunk index/weight buffers, dequantize up/down once per expert, group cap 256 -> 1024, fused hyper-connection reads | 15.106 | 542.3 | -0.276 s |
+| WMMA prompt path for shared expert, dense FFN and latent down/up | 10.758 | 761.5 | -4.348 s |
+| transposed gate for the batch router | 10.687 | 766.5 | -0.071 s |
+| in-place hyper-connection write | 10.562 | 775.6 | -0.125 s |
+| pinned host-staging copy-event safety fix (final code) | 10.579 | 774.3 | +0.017 s vs the in-place run (within variation) |
+
+The same stage split before and after the change at all three lengths:
+
+| Stage | 8K before | 8K after | 32K before | 32K after | 256K before | 256K after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| router | 0.872 | 0.603 | 3.142 | 2.292 | 24.528 | 17.868 |
+| copy / expert load | 3.171 | 3.146 | 5.150 | 5.304 | 66.243 | 68.826 |
+| experts | 4.731 | 2.008 | 17.114 | 4.997 | 142.935 | 47.460 |
+| GDP | 2.312 | 2.284 | 8.914 | 8.894 | 69.885 | 69.533 |
+| attention | 0.993 | 0.990 | 5.389 | 5.252 | 93.253 | 91.962 |
+| output | 0.001 | 0.002 | 0.002 | 0.002 | 0.002 | 0.002 |
+| other | 3.284 | 1.528 | 10.732 | 3.365 | 79.270 | 23.761 |
+| **wall** | **15.382** | **10.579** | **50.513** | **30.174** | **476.680** | **320.047** |
+
+The large step is the WMMA dense/shared/latent path.  In the cumulative 8K run
+that added it, the expert stage fell from 4.403 s to 1.828 s (shared expert
+2.685 s -> 0.462 s, combine 0.388 s -> 0.033 s), and `other` fell from
+3.311 s to 1.537 s; these are the step-run numbers, not the final table
+values (the final table is from the later binary with the pinned-staging
+event).  In the next step, the router stage fell from 0.865 s to 0.601 s with
+the transposed gate while preserving each expert's `__fadd_rn` accumulation
+order: the gate is transposed at load and the kernel reads
+`gate_t[j * n_expert + expert]` in increasing `j` order.
+The in-place write reads all three input stream values before writing any
+output, so it uses the same arithmetic as the out-of-place kernel.  The
+pre-change binary at 32K measured 50.513 s (648.7 tok/s) with the same
+1,000-slot setting, and its stage split was router 3.142, copy 5.150,
+experts 17.114, GDP 8.914, attention 5.389, other 10.732 s.  The prompt-path
+changes reduced the 32K expert and other stages with the same code; the
+2,000-slot setting gave the best 32K run (29.518 s, 1,110.1 tok/s).  At 256K
+the reductions were experts 142.935 s -> 47.460 s, other 79.270 s -> 23.761 s
+and router 24.528 s -> 17.868 s; copy, GDP and attention were effectively
+unchanged.
+
+The per-subchunk index and weight rows use pinned host staging and a copy
+event: the event is waited before that host buffer is reused, and the last
+event is waited before the function returns, so an asynchronous H2D copy never
+reads a host buffer that has already been overwritten or freed.  The event is
+recorded after the small copy and before the expert compute, so waiting for it
+does not wait for the compute queued after that copy (it still waits for
+earlier work on the stream).
+
+The new HIP kernels were inspected through the AMDGPU metadata in the
+compiled objects for both gfx1200 and gfx1201.  All kernels in `hip/nano.hip`
+and `hip/nano_moe.hip` have zero VGPR spills, zero SGPR spills and zero
+private segment bytes.  The new in-place stream-write kernel uses 15 VGPRs
+and 18 SGPRs; the batch router uses 12 VGPRs and 34 SGPRs.
+
+### 256K per-chunk behaviour
+
+The 256K run was repeated with 30,000-token chunks so the last chunk is
+exactly the last 16,000 tokens.  The first 16K was also run alone at the same
+1,000-slot setting.  Per-token attention and copy times grow with context;
+the other stages per token stay nearly flat (router 0.070-0.073 ms, GDP
+0.272-0.274 ms, experts 0.17-0.22 ms).  The last 16K is therefore slower
+because the indexer/attention scan grows and because a small chunk pays the
+same expert reload cost for fewer tokens.
+
+| Chunk | Tokens | Start context | Wall s | tok/s | attention s | attention ms/token | copy s | copy ms/token |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30,000 | 0 | 29.948 | 1,001.7 | 4.772 | 0.159 | 6.066 | 0.202 |
+| 2 | 30,000 | 30,000 | 35.301 | 849.8 | 7.316 | 0.244 | 9.232 | 0.308 |
+| 3 | 30,000 | 60,000 | 37.472 | 800.6 | 9.977 | 0.333 | 8.866 | 0.296 |
+| 4 | 30,000 | 90,000 | 40.358 | 743.3 | 12.540 | 0.418 | 9.188 | 0.306 |
+| 5 | 30,000 | 120,000 | 45.551 | 658.6 | 16.845 | 0.561 | 9.361 | 0.312 |
+| 6 | 30,000 | 150,000 | 41.425 | 724.2 | 13.441 | 0.448 | 8.796 | 0.293 |
+| 7 | 30,000 | 180,000 | 41.769 | 718.2 | 14.589 | 0.486 | 8.702 | 0.290 |
+| 8 | 30,000 | 210,000 | 42.370 | 708.0 | 15.476 | 0.516 | 8.420 | 0.281 |
+| 9 | 16,000 | 240,000 | 27.969 | 572.1 | 8.646 | 0.540 | 8.509 | 0.532 |
+
+The first 16K run alone took 19.047 s (860.2 tok/s) with attention 2.179 s
+(0.133 ms/token) and copy 5.697 s (0.348 ms/token).  The last 16K chunk of the
+30K-chunk run took 27.969 s (572.1 tok/s) with attention 8.646 s
+(0.540 ms/token), 4.1x the first-16K per-token attention, and copy 8.509 s
+(0.532 ms/token).  Attention/indexer growth is the main reason the late
+chunks are slower; the per-chunk expert reload is the main reason a chunk
+boundary costs so much.  The eight 32,768-token chunk run was faster overall
+because it pays that boundary cost eight times instead of nine.
+
+### 30K followed by 1K, 2K and 4K appends
+
+The prompt was extended on the same state after the first 30,000 tokens.  The
+table reports the append chunk itself (the time until the first token produced
+from the appended tokens), the total time from the start of the 30K prompt
+until that token, and the throughput of the whole 30K + append sequence.
+"append TTFT" excludes the 16 s model load.
+
+| Append | 30K chunk s | Append chunk s | Append tok/s | Append TTFT s | Total prompt s | Total tok/s | Next token |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1K | 29.080 | 8.634 | 118.6 | 8.634 | 37.714 | 822.6 | 1046 |
+| 2K | 28.320 | 8.290 | 247.0 | 8.290 | 36.610 | 875.4 | 22362 |
+| 4K | 27.851 | 8.778 | 466.6 | 8.778 | 36.629 | 930.8 | 69242 |
+
+The append chunks spent 4.7-6.2 s of their 8.3-8.6 s in `copy`: with 2,000
+slots the prompt batch path reloads most active experts for only 1,024-4,096
+new tokens, so the append throughput is dominated by expert reload rather
+than attention or GDP.  The prompt batch path still has no CPU/PCIe split for
+these short additions; `prefill` rejects `--cpu-experts`.  This is the main
+thing to fix for the 1K-4K tool-result case.  These append runs were measured
+on the final pinned-staging binary.
+
+### Answers
+
+The next token after reading was 1073 at 8K, 1073 at 32K and 7435 at 256K,
+the same as the pre-change binary and the task-15 results.  The prompt dense
+FFN, shared expert and latent projections now use the FP16 WMMA path instead
+of the Q8_1 quantized matmul; that changes the arithmetic order and therefore
+can change logits, but the selected next token is unchanged on all three
+measured prompts.  The routed experts still use WMMA on Q8_K activations.
+The router gate
+transposition preserves the router's per-expert `__fadd_rn` order, and the
+in-place stream write preserves the out-of-place stream-write arithmetic.
+The routed-expert group cap changed from 256 to 1024, and the shared, dense
+and latent projections moved to FP16 WMMA; the logits are therefore not
+bitwise identical to the old path.  A separate 211-token Korean/English/code prompt with 8 generated
+tokens produced a byte-identical `generated.txt` with the pre-change and new
+binaries (prompt time 3.900 s vs 3.799 s).  The MTP draft path was also run
+with `--mtp-draft 1 --mtp-experts 128`: the old and new binaries generated the
+same 8 tokens, and the MTP-on and MTP-off generations matched; both MTP runs
+had 6 rounds, 6 drafted, 2 accepted and 8 emitted tokens, so the transposed
+draft router gate did not change the draft decisions.  The 1K/2K/4K append
+next tokens (1046 / 22362 / 69242) also match the pre-change binary.
+
+### Checks
+
+- `cargo test --release`: 114 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 79 passed, 0 failed.
+- Last-position logits at 8K, old vs new: maximum absolute difference 0.638,
+  mean absolute difference 0.069, mean signed difference -0.039, RMSE 0.087;
+  next token 1073 unchanged.  The top-5 set was the same, but ranks 4 and 5
+  swapped (old: 3843 then 20561; new: 20561 then 3843).  This is the expected
+  effect of the FP16 WMMA shared/dense/latent path changing the accumulation
+  order; it is not a bitwise-identical result.
+- The same 32K prompt with a 32,768-token chunk vs a 30,000-token chunk
+  (30,000 + 2,768): maximum absolute logit difference 6.286, mean absolute
+  difference 0.653, mean signed difference -0.376, RMSE 0.811; next token 1073
+  unchanged, but the top-5 set differed at rank 5 (32K chunk: 120784; 30K
+  chunk: 20561).  The old binary shows the same effect: maximum absolute
+  difference 6.341, mean absolute difference 0.755, mean signed difference
+  -0.561, RMSE 0.918, next token 1073, and the same top-5 set difference
+  (120784 vs 20561).  Changing the chunk size changes the routed-expert
+  grouping and WMMA accumulation; this chunk-size sensitivity predates the
+  current change, and the logits are not chunk-size invariant in either
+  binary.
+- Old vs new at 32K with a 32,768-token chunk: maximum absolute difference
+  0.596, mean absolute difference 0.104, RMSE 0.123, next token 1073; the
+  top-5 set was the same, with ranks 4 and 5 swapped (old: 120784 then 3843;
+  new: 3843 then 120784).  With a 30,000-token chunk the old/new maximum was
+  0.630, mean 0.114, the top-5 order was unchanged, and the next token was
+  1073.  The old/new 256K comparison is only the next token (7435 on both);
+  the 256K logit row was not compared.
+- The generated text check above is a single 211-token prompt; it is not a
+  guarantee that every prompt will produce identical logits because the FP16
+  WMMA path changes the arithmetic order.
+
+### 3,000 tok/s target
+
+The target was not reached at any of the three lengths.  The table gives the
+stage that already exceeds the target-time budget and the resulting upper
+bound if every other stage were made free, under the current design and the
+measured settings.
+
+| Prompt | Target time | Measured wall | Blocking stage | Upper bound from that stage |
+| ---: | ---: | ---: | --- | ---: |
+| 8K | 2.73 s | 10.579 s | copy 3.146 s | 2,604 tok/s |
+| 32K | 10.92 s | 30.174 s | GDP + attention 14.146 s | 2,316 tok/s |
+| 256K | 85.33 s | 320.047 s | GDP + attention 161.495 s | 1,585 tok/s |
+
+At 8K, copy alone is 3.146 s, of which 1.778 s is SSD read and 1.368 s is
+H2D/D2H and wait; the target needs the whole prompt in 2.73 s.  At 32K, GDP
+(8.894 s) plus attention (5.252 s) already exceeds 10.92 s.  At 256K,
+attention alone (91.962 s) exceeds the 85.33 s target, and GDP plus attention
+is 161.495 s; even with GDP made free, attention alone would cap throughput
+at 2,784 tok/s.  The table uses the sum of the stages that already exceed the
+target (copy at 8K, GDP+attention at 32K and 256K).
+
+The next steps for the target are the GDP recurrence and the sparse-attention
+/indexer kernels at 32K and 256K, and either a larger effective token chunk or
+a way to avoid reloading all active experts when only part of VRAM fits.  The
+8K copy number is the clearest limit of the current batch design: 13.09 GiB
+H2D and 7.089 GiB D2H are moved for an 8,192-token prompt, and the 5,500-slot
+pool is the largest that fits with 16 GiB of RAM.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Stage times sum to at least 95% of the total at 8K, 32K and 256K | **Met:** the stage rows sum to 100% of the instrumented totals (10.561 s, 30.105 s, 319.411 s), which are within 0.3% of wall time (10.579 s, 30.174 s, 320.047 s). |
+| Before/after table for each fix | **Partially met:** the WMMA projection path, transposed router, in-place write and pinned host staging each have a cumulative 8K row; the first four changes (buffer reuse, dequantize once per expert, group cap and fused reads) were applied and measured as one step.  All three lengths have a before/after stage table.  The 32K before row is the pre-change binary at the same slots; the 256K before row is the pre-change binary, with the published task-15 baseline noted separately. |
+| 1K, 2K and 4K appended after 30K: tok/s and time to first token | **Met:** append 118.6 / 247.0 / 466.6 tok/s, append TTFT 8.634 / 8.290 / 8.778 s; total prompt TTFT 37.714 / 36.610 / 36.629 s after model load. |
+| Answers after reading are the same, or differences are explained | **Partially met:** next tokens 1073 / 1073 / 7435, append next tokens 1046 / 22362 / 69242 and the 211-token generated text match the pre-change binary.  Old/new logits differ slightly at 8K and 32K (max 0.64, mean <=0.11); chunk-size logits differ more (max ~6.3) but the old binary shows the same difference.  The reason is the FP16 WMMA/grouped-expert arithmetic order.  The 256K old/new logits were not compared (only the next token); see Checks. |
+| 3,000 tok/s at 8K, 32K and 256K, or the blocker and upper bound | **Partially met:** 774.3 / 1,086.0 / 799.9 tok/s at the matched before/after settings (the best observed 32K run was 1,110.1 tok/s at 2,000 slots, before the pinned-staging event fix).  The blockers and per-stage upper bounds are above: 8K copy 2,604 tok/s, 32K GDP+attention 2,316 tok/s, 256K GDP+attention 1,585 tok/s (attention alone would still cap 256K at 2,784 tok/s). |
+
+## Memory pressure and host-copy staging
+
+### What was audited
+
+The Nano inference path was checked for host pointers passed to GPU copies
+(`DeviceBuf::from_slice`, `copy_from_host`, `copy_prefix_h2d` and
+`memcpy_h2d_async`): `mmap` tensor views, decoded `Vec`/`Box` memory, stack
+temporaries and the expert warehouse's RAM ranges.  This audit covers the
+Mistral 5 Nano non-MTP path; MTP drafting and the separate Glimmer 30B engine
+are outside this task and retain some pageable copies, listed below.  In the
+non-MTP Nano path, the audited copies now use pinned host staging; the
+warehouse records and falls back only if a pinned allocation fails.  The
+expert warehouse already used pinned RAM and a pinned staging buffer when
+`--pinned-ram` is
+selected; the startup probe on this PC selects it (`pin_ram=true` in the
+saved probe cache), and the pressure runs below pass `--pinned-ram`
+explicitly.
+
+| Copy path | Source before | After |
+| --- | --- | --- |
+| Model weight upload, quantized (`GpuQuantMatrix::upload_with_layout`) | raw `mmap` slice (`gguf.tensor_bytes`) passed to `DeviceBuf::from_slice` | 64 MiB pinned staging chunks in `gpu::upload_bytes_pinned`; each chunk is completed before the staging buffer is reused |
+| Model weight upload, f32 vectors (router gate and transposed gate, norms, GDP weights, sparse index projection, output norm) | decoded `Vec<f32>` passed to `DeviceBuf::from_slice` | `gpu::upload_slice_pinned` through pinned staging |
+| Nano embedding streams (`forward_token`, `forward_prompt_chunk`, `forward_verify`) | pageable `Vec<f32>` passed to `DeviceBuf::from_slice` | pinned `HostPinnedBuf` in `upload_streams_pinned`; a `GpuEvent` records the H2D copy and a drop guard waits for it before the pinned buffer is freed |
+| Expert RAM to VRAM (`enqueue_h2d_from_ram`) | pinned RAM with `--pinned-ram`; pageable fallback staged through the warehouse staging buffer | same; pinned RAM is the measured path.  A failed RAM pin records `pinned_fallback` and stages through a pinned staging buffer; if that allocation also fails, the warehouse records `staging_pageable` and uses a pageable staging buffer |
+| Expert table updates | initial table from pageable `Vec`; changed entries from a pinned update buffer | initial table and changed entries use `gpu::upload_slice_pinned` / the pinned update buffer.  If the pinned update allocation itself fails, the rare fallback copies individual changed entries from the pageable mirror |
+| Candidate router outputs, combine weights, per-subchunk index/weight rows, CPU expert down outputs | some per-token buffers were pageable (`combine_weights_host`, `cpu_down_host`, force-resident ids) | persistent pinned `HostPinnedBuf`s; per-subchunk rows use pinned staging and a copy event |
+| Sparse cache address tables and per-chunk sparse index arrays | pageable `Vec<u64>` / `Vec<i32>` | persistent pinned staging (`PinnedUpload`); the host arrays are retained until the last copy event completes, and the copies do not block kernel launch |
+
+The remaining pageable H2D calls in Nano are the MTP draft path (outside this
+task's scope), diagnostic binaries and tests, and the warehouse's rare
+fallbacks when a pinned allocation fails (RAM range, staging buffer or table
+update).  The Glimmer 30B engine's own token/position copies are also outside
+the Nano path.  The 8K, 32K and
+211-token checks below exercised the non-MTP Nano path; the RAM/VRAM pressure
+runs did not stall.  The `nano_mem_hog` helper and
+`benchmarks/nano_cpu/memory_pressure.py` orchestrate an external RAM or VRAM
+hog while `generate` keeps decoding.
+
+### Expert slot release
+
+Driver free VRAM was read from `mem_info_vram_total - mem_info_vram_used`
+after loading the model with `--no-warm-start`, a 1,025-token context and
+8 GiB RAM expert limit.  The slot pools are freed with their `DeviceBuf`s;
+there is no virtual-memory reservation path in this code (the warehouse uses
+one `hipMalloc` buffer per layer), so reducing the slot count releases VRAM
+immediately.  There is no runtime slot-shrink path: the slot count is fixed
+when the model is constructed, so this comparison uses separate engine
+starts at each count.  The measured driver values were:
+
+| Expert slots | Slot bytes | Driver free VRAM |
+| ---: | ---: | ---: |
+| 1,000 | 1.943 GiB | 10.771 GiB |
+| 2,000 | 3.886 GiB | 8.811 GiB |
+| 3,000 | 5.828 GiB | 6.876 GiB |
+| 4,000 | 7.772 GiB | 4.915 GiB |
+| 5,000 | 9.715 GiB | 2.977 GiB |
+
+Each additional 1,000 slots reduced free VRAM by about 1.96 GiB, matching the
+slot allocation.  This confirms that reducing expert slots increases the free
+VRAM reported by the driver, rather than leaving it reserved.
+
+### Ten-minute pressure runs
+
+Both runs used the 211-token Korean/English/code prompt from the prompt-path
+check, `generate` with `--ignore-eos`, `--pinned-ram`, the stored-count warm
+start, and a hog that started 20 s after the engine.  The RAM run used 5,500
+slots and 16 GiB RAM experts with a 10 GiB anonymous RAM hog; the VRAM run
+used 4,000 slots and 16 GiB RAM experts with a 1.5 GiB VRAM hog (the lower
+slot count left room for the prompt and KV state while the hog held its
+memory).  The after window was 60 s after the hog exited.
+The machine has 24 GiB of swap (25,165,816 KiB).  Swap was already 10.84 GiB
+in use at the start of the RAM run and 10.91 GiB at the start of the VRAM
+run; the absolute values below include that pre-existing state, so the
+pressure response is the change during each run.
+The engine wrote a progress line every 30 s via `--progress-seconds 30`, and
+`benchmarks/nano_cpu/memory_pressure.py` launched both processes, sampled
+`/proc/meminfo`, swap and the driver free VRAM, and stopped them after the
+window.
+
+#### RAM 10 GiB
+
+The RAM run used 5,500 slots, 16 GiB of RAM experts with `--pinned-ram`, and
+a 10 GiB anonymous hog held for 600 s after a 20 s delay.  The engine was
+still decoding when the harness stopped it after 662.5 s; the hog exited 0
+and the engine log had no `Error:` or panic.  The 211-token prompt read
+through the pressure and produced 18,309 tokens.  Available RAM fell from
+24.5 GiB at process start to 11.2 GiB before the hog started, and the hog
+immediately compressed it further:
+
+| Metric | Before hog | During hog | After hog (60 s) |
+| --- | ---: | ---: | ---: |
+| Available RAM | 11.2-24.5 GiB | min 0.67, mean 8.08 GiB | min 9.86, mean 12.54 GiB |
+| Swap used | 10.84 GiB | max 13.84, mean 13.67 GiB | 11.14 GiB |
+| Driver free VRAM | 1.96 GiB after load | 1.56-1.83, mean 1.71 GiB | 1.56 GiB |
+| Decode tok/s | - | mean 31.5 (30.2-33.5) | mean 30.3 (30.1-30.5) |
+
+The prompt was the only request in flight; the model loaded in 17.8 s and
+its first progress line (30 s of decode already elapsed) arrived at 92.0 s,
+so prompt reading and the boundary replan took about 44 s under the RAM hog.
+The largest gap between progress lines was 30.5 s, essentially the 30 s
+reporting interval,
+so the engine did not stall.  The 600 s hog pushed about 3.0 GiB into swap
+above the engine load baseline, and swap settled at 11.14 GiB when the hog
+exited; the warehouse evicted its RAM cache as intended and the engine kept
+decoding.
+
+#### VRAM 1.5 GiB
+
+The VRAM run used 4,000 slots (the lower slot count left room for the prompt
+and growing KV state while the external hog held 1.5 GiB), 16 GiB of RAM
+experts and the same prompt and 600 s hog duration.  The engine generated
+20,489 tokens and was still decoding when the harness stopped it after
+657.0 s; the hog exited 0 and the engine log had no `Error:` or panic.
+
+| Metric | Before hog | During hog | After hog (60 s) |
+| --- | ---: | ---: | ---: |
+| Available RAM | 12.1-24.6 GiB | min 7.33, mean 8.24 GiB | min 7.57, mean 8.44 GiB |
+| Swap used | 10.91 GiB | 10.89-10.91 GiB | 10.89 GiB |
+| Driver free VRAM | 4.79 GiB after load | min 2.77, mean 2.87 GiB | 4.44 GiB |
+| Decode tok/s | - | mean 32.6 (31.1-33.3) | mean 32.5 (32.5-32.6) |
+
+The hog's own log reported free VRAM 4.399 -> 2.898 GiB when it allocated
+1.5 GiB; the steady-state free value during the run was 2.77 GiB at its
+lowest and 2.87 GiB on average.  The model loaded in 18.5 s; the engine's
+first progress line (30 s of decode already elapsed) arrived at 56.5 s, so
+prompt reading and the boundary replan took about 8 s under the VRAM hog.
+The largest gap between progress lines was 30.5 s, again essentially the
+reporting interval.  The engine's prompt reading and decode both crossed the
+VRAM shortage without an allocation error.  The 1.5 GiB was released when
+the hog exited, and the engine's free VRAM returned to 4.44 GiB after
+the generated KV grew.
+
+### No-hog baselines and completed answers
+
+A no-hog baseline with the same 211-token prompt, `--ignore-eos`, 16 GiB of
+RAM experts and `--pinned-ram` generated 2,000 tokens at each of the two slot
+counts.  The progress lines reported 42.4 tok/s at 5,500 slots and 33.1 tok/s
+at 4,000 slots:
+
+| Baseline | Prompt reading | Prompt boundary | Decode | generated.txt |
+| --- | ---: | ---: | ---: | ---: |
+| 5,500 slots | 3.628 s | 4.370 s | 47.445 s | 7,983 bytes |
+| 4,000 slots | 3.801 s | 4.318 s | 60.342 s | 7,983 bytes |
+
+The two baselines produced identical files.  A separate 512-token run with the
+same engine settings completed while each hog was active; the hog started
+20 s after the engine, as in the 10-minute runs.  Each wrote 1,881 bytes that
+matched the first 1,881 bytes of both baselines:
+
+| Pressure run | Prompt reading | Prompt boundary | Decode | generated.txt |
+| --- | ---: | ---: | ---: | ---: |
+| RAM 10 GiB | 6.503 s | 22.979 s | 17.685 s | 1,881 bytes, prefix match |
+| VRAM 1.5 GiB | 3.633 s | 4.366 s | 16.334 s | 1,881 bytes, prefix match |
+
+The hogs were active during decode; the VRAM hog reported free VRAM
+4.484 -> 2.984 GiB.  The RAM pressure made prompt reading and the prompt
+boundary replan slower (6.5 s and 23.0 s versus 3.6 s and 4.4 s without a hog),
+but they completed and the answer matched.  The 10-minute RAM run's decode
+rate fell to 31.5 tok/s during the hog and stayed at 30.3 tok/s in the 60 s
+after-window, about 26% and 29% below the 42.4 tok/s baseline; the 10-minute
+VRAM run's 32.6 tok/s during the hog and 32.5 tok/s after were within about
+2% of the 33.1 tok/s baseline.
+The RAM after-window rate remained 29% below the baseline even though
+available RAM recovered; the cause was not isolated, and the 60 s window
+does not establish a recovery time.
+
+### Limits
+
+- The remaining pageable H2D calls are the MTP draft path, the Glimmer 30B
+  engine's own token/position copies, diagnostic binaries/tests, and the rare
+  warehouse fallbacks when a pinned allocation fails (RAM range, staging
+  buffer or table update).  They were not exercised by the pressure runs; the
+  non-MTP Nano path is pinned.
+- The pinned allocations succeeded in these runs; the rare warehouse
+  `pinned_fallback`/`staging_pageable` paths were inspected in code but not
+  forced.
+- The opt-in per-layer MoE HIP graphs allocate all scratch before capture and
+  issue no host upload, event record or `PinnedUpload` during capture; the
+  decode path creates no event when no sparse selection arrays are staged.
+  `--moe-graph` was not enabled in the pressure runs.
+- Model load measured 16.7-18.5 s in the final runs, compared with about
+  16.1 s before this change.  The pinned staging adds a one-time weight-load
+  copy; it is not a decode cost.
+- The 10 GiB RAM run pushed about 3.0 GiB of swap above the 10.84 GiB load
+  baseline and evicted the warehouse RAM cache; this is the intended pressure
+  response.  Swap settled at 11.14 GiB after the hog exited.
+- Measuring how long decode takes to recover after RAM pressure is a
+  follow-up; the 60 s after-window ended at 30.3 tok/s versus the 42.4 tok/s
+  baseline.
+- The engine does not shrink expert slots at runtime; 4,000 slots was a
+  startup setting chosen so the 1.5 GiB hog could fit while prompt and KV
+  state grew.  The test covers serving with the external 1.5 GiB allocation,
+  not automatic slot reduction.  The 5,500-slot configuration was not run
+  for 10 minutes with the 1.5 GiB hog.
+- The 10-minute runs were stopped by the harness after the after-window, so
+  their long generated continuation was not compared.  A separate 512-token
+  generation that completed under each hog is compared with a no-hog
+  baseline above.
+
+### Checks and completion criteria
+
+- `cargo test --release`: 114 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 79 passed, 0 failed.
+- Prompt-path checks after the final change: 8K (5,500 slots) measured
+  9.495 s (862.8 tok/s) and 32K (1,000 slots) measured 31.354 s
+  (1,045.1 tok/s); both selected token 1073, matching the pre-change
+  answers.  Earlier runs in this task measured 10.595 s and 30.954 s after
+  the first pinned-copy change; the final 8K run is faster after the
+  asynchronous sparse staging rework and the 32K difference is within
+  run-to-run variation.
+- The 211-token Korean/English/code prompt with 8 generated tokens produced
+  byte-identical `generated.txt` to the prompt-path run before this change
+  (prompt_time 4.495 s, decode_time 0.392 s, 7 decode steps).
+- The VRAM hog's own log during the 10-minute run reported free VRAM
+  4.399 -> 2.898 GiB for its 1.5 GiB allocation; a standalone 3 s run
+  reported 15.540 -> 14.040 GiB.
+- Both 10-minute runs ended with `errors: []`, hog return code 0, and no
+  `Error:`/panic in the engine log.  The engine was still running when the
+  harness stopped it after the 60 s after-window (return code -15).
+
+| Criterion | Result |
+| --- | --- |
+| Run both sudden-memory tests for 10 minutes without a stop or error | **Met:** the 10 GiB RAM and 1.5 GiB VRAM hogs ran for 600 s each; the engine kept serving and had no error or panic, even when available RAM reached 0.67 GiB in the RAM run. |
+| tok/s, swap use and free VRAM during and after the tests | **Met:** RAM run 31.5 tok/s during / 30.3 after, swap 13.67 GiB mean (13.84 max) during / 11.14 after, free VRAM 1.71 during / 1.56 after; VRAM run 32.6 tok/s during / 32.5 after, swap 10.90 GiB throughout, free VRAM 2.87 during / 4.44 after. |
+| Answers are the same as before | **Met:** next token 1073 at 8K/32K and the 211-token generated text are unchanged, and 512-token generations that completed under the RAM and VRAM hogs matched the no-hog baseline prefix byte-for-byte.  The 10-minute runs themselves were terminated while decoding, so their long continuations were not captured. |
+| Host pointers passed to GPU copies are pinned | **Met for the Mistral 5 Nano non-MTP path:** model weights (quantized and f32 vectors), embedding streams, expert RAM/staging/tables, router outputs, combine weights, sparse index arrays and CPU expert outputs use pinned staging or persistent pinned buffers.  Remaining pageable copies are MTP drafting (out of scope), the Glimmer 30B engine's own token/position copies (out of scope), diagnostic binaries/tests, and the rare warehouse fallbacks when a pinned allocation fails (RAM range, staging buffer or table update). |
