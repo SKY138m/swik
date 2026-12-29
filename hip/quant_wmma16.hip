@@ -111,6 +111,15 @@ static constexpr uint32_t kSignAdd4T16[16] = {
     0x01010000u, 0x01010001u, 0x01010100u, 0x01010101u,
 };
 
+// kSignAdd4T16 is just the per-byte low bit of kSignXor4T16, so verify kernels
+// can keep only the XOR table in LDS and derive the addend with one AND.
+__device__ __forceinline__ uint32_t sign_xor_add(
+    uint32_t g, const uint32_t* s_xor, uint32_t idx
+) {
+    const uint32_t x = s_xor[idx];
+    return (g ^ x) + (x & 0x01010101u);
+}
+
 // ---------------------------------------------------------------------------
 // Field readers for one row's quantized block in Tile16 layout.
 //   block    : first word of the block for the whole 16-row tile
@@ -318,7 +327,6 @@ __device__ __forceinline__ void eval_t16_sb256(
     const uint32_t* s_add,
     const uint32_t* s_u32_lut,
     const uint64_t* s_u64_lut,
-    const uint8_t*  s_ksigns,
     const int8_t*   s_iq4nl,
     Emit            emit
 ) {
@@ -398,11 +406,12 @@ __device__ __forceinline__ void eval_t16_sb256(
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int l = (p << 1) | h;
-                const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7((aux32 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                 const uint16_t qs2 = t16_u16(sb_base, 2 + 8 * ib32 + 2 * l, c);
                 emit(ib32 * 2 + p, signed_pair_to_fp16x8(
-                    (s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4], db
+                    (s_u32_lut[qs2 & 0xFFu] ^ xor_lo) + add_lo,
+                    (s_u32_lut[qs2 >> 8]    ^ xor_hi) + add_hi, db
                 ));
             }
         }
@@ -438,10 +447,11 @@ __device__ __forceinline__ void eval_t16_sb256(
                 const float db = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15)));
                 const uint16_t q = t16_u16(sb_base, 2 + 2 * (ib32 * 4 + l), c);
                 const uint64_t g64 = s_u64_lut[q & 511u];
-                const uint8_t sg = s_ksigns[q >> 9];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7(q >> 9, add_lo, add_hi, xor_lo, xor_hi);
                 emit(ib32 * 2 + p, signed_pair_to_fp16x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], db
+                    (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                    (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi, db
                 ));
             }
         }
@@ -456,10 +466,11 @@ __device__ __forceinline__ void eval_t16_sb256(
             for (int p = 0; p < 2; ++p) {
                 const int l = (p << 1) | h;
                 const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-                const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7((aux1 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                 emit(ib32 * 2 + p, signed_pair_to_fp16x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], db
+                    (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                    (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi, db
                 ));
             }
         }
@@ -788,7 +799,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
     int32_t                      k,
     int32_t                      nsk
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     // 256 elements plus 8 of padding: keeps rows 16-byte aligned and spreads
     // the lanes' reads of different rows over different LDS banks.
     constexpr int kXStride = 264;
@@ -798,7 +809,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
     __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -820,9 +830,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
         for (int i = tid; i < 512; i += 256) s_u64_lut[i] = iq2xs_grid[i];
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = tid; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
     }
     if constexpr (QT == SQ_IQ4_XS) {
         if (tid < 16) s_iq4nl[tid] = kvalues_iq4nl[tid];
@@ -876,7 +883,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_kernel(
             const _Float16* s_x_row = &s_x[buf][c][0];
             eval_t16_sb256<QT>(
                 sb_base, c, h,
-                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_add, s_u32_lut, s_u64_lut, s_iq4nl,
                 [&](int u, fp16x8_t wf) {
                     acc = wmma_step(s_x_row, u, h, wf, acc);
                 }
@@ -923,12 +930,11 @@ __global__ __launch_bounds__(256, 2) void dequantize_tile16_row_f16_kernel(
     int32_t                      rows,
     int32_t                      cols
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
@@ -950,13 +956,10 @@ __global__ __launch_bounds__(256, 2) void dequantize_tile16_row_f16_kernel(
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
     }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
-    }
     if constexpr (QT == SQ_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
-    if constexpr (kNeedsSign || QT == SQ_IQ4_XS) {
+    if constexpr (kNeedsSign || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS || QT == SQ_IQ4_XS) {
         LDS_BARRIER();
     }
 
@@ -980,7 +983,7 @@ __global__ __launch_bounds__(256, 2) void dequantize_tile16_row_f16_kernel(
 
     eval_t16_sb256<QT>(
         sb_base, c, h,
-        s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+        s_xor, s_add, s_u32_lut, s_u64_lut, s_iq4nl,
         [&](int u, fp16x8_t wf) {
             uint4 pk;
             __builtin_memcpy(&pk, &wf, 16);
@@ -998,12 +1001,11 @@ __global__ __launch_bounds__(128, 2) void dequantize_tile16_row_i8_blk256_kernel
     int32_t                      rows,
     int32_t                      cols
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
     __shared__ _Float16 s_tmp[4][16][256];
 
@@ -1024,13 +1026,10 @@ __global__ __launch_bounds__(128, 2) void dequantize_tile16_row_i8_blk256_kernel
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 128) s_u64_lut[i] = iq2s_grid[i];
     }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
-    }
     if constexpr (QT == SQ_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
     }
-    if constexpr (kNeedsSign || QT == SQ_IQ4_XS) {
+    if constexpr (kNeedsSign || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS || QT == SQ_IQ4_XS) {
         LDS_BARRIER();
     }
 
@@ -1054,7 +1053,7 @@ __global__ __launch_bounds__(128, 2) void dequantize_tile16_row_i8_blk256_kernel
     float amax = 0.0f;
     eval_t16_sb256<QT>(
         sb_base, c, h,
-        s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+        s_xor, s_add, s_u32_lut, s_u64_lut, s_iq4nl,
         [&](int u, fp16x8_t wf) {
             uint4 pk;
             __builtin_memcpy(&pk, &wf, 16);
@@ -1415,23 +1414,20 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
     int32_t                      k,
     int32_t                      nsk
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     constexpr bool kNeedsSum  = (QT == SQ_Q4_K || QT == SQ_Q2_K);
 
     __shared__ int8_t   s_x[2][16 * 272];
     __shared__ float    s_sx[2][16];
     __shared__ float    s_xsum[2][kNeedsSum ? (16 * 16) : 1];
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4T16[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4T16[threadIdx.x];
         }
     }
     if constexpr (QT == SQ_IQ3_XXS) {
@@ -1446,9 +1442,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == SQ_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -1563,8 +1556,8 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
                         const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((qh << (8 - 2 * l)) & 256u)];
                         const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((qh << (7 - 2 * l)) & 256u)];
                         const i8x8_t w8 = pair_u32_to_i8x8(
-                            (g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                            (g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]
+                            sign_xor_add(g1, s_xor, sg & 15u),
+                            sign_xor_add(g2, s_xor, sg >> 4)
                         );
                         iacc = wmma_i8_step<true>(s_x_row, ib32 * 2 + p, h, w8, iacc);
                     }
@@ -1580,11 +1573,12 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
                     #pragma unroll
                     for (int p = 0; p < 2; ++p) {
                         const int l = (p << 1) | h;
-                        const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                        uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                        iq_sign_masks_from_s7((aux32 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                         const uint16_t qs2 = t16_u16(sb_base, 2 + 8 * ib32 + 2 * l, c);
                         const i8x8_t w8 = pair_u32_to_i8x8(
-                            (s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                            (s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4]
+                            (s_u32_lut[qs2 & 0xFFu] ^ xor_lo) + add_lo,
+                            (s_u32_lut[qs2 >> 8]    ^ xor_hi) + add_hi
                         );
                         iacc = wmma_i8_step<true>(s_x_row, ib32 * 2 + p, h, w8, iacc);
                     }
@@ -1606,8 +1600,8 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
                         const uint64_t g64 = s_u64_lut[gidx];
                         const uint8_t sg = static_cast<uint8_t>((sg32 >> (8 * l)) & 0xFFu);
                         const i8x8_t w8 = pair_u32_to_i8x8(
-                            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]
+                            sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u),
+                            sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4)
                         );
                         const i32x8_t iacc = wmma_i8_step<true>(s_x_row, ib32 * 2 + p, h, w8, izero);
                         flush_iacc_scaled(facc_sb, iacc, dl);
@@ -1624,10 +1618,11 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
                         const float db = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15)));
                         const uint16_t q = t16_u16(sb_base, 2 + 2 * (ib32 * 4 + l), c);
                         const uint64_t g64 = s_u64_lut[q & 511u];
-                        const uint8_t sg = s_ksigns[q >> 9];
+                        uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                        iq_sign_masks_from_s7(q >> 9, add_lo, add_hi, xor_lo, xor_hi);
                         const i8x8_t w8 = pair_u32_to_i8x8(
-                            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]
+                            (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                            (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi
                         );
                         const i32x8_t iacc = wmma_i8_step<true>(s_x_row, ib32 * 2 + p, h, w8, izero);
                         flush_iacc_scaled(facc_sb, iacc, db);
@@ -1645,10 +1640,11 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_kernel(
                     for (int p = 0; p < 2; ++p) {
                         const int l = (p << 1) | h;
                         const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-                        const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+                        uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                        iq_sign_masks_from_s7((aux1 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                         const i8x8_t w8 = pair_u32_to_i8x8(
-                            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]
+                            (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                            (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi
                         );
                         iacc = wmma_i8_step<true>(s_x_row, ib32 * 2 + p, h, w8, iacc);
                     }
@@ -2527,10 +2523,8 @@ __device__ __forceinline__ void il_eval_i8(
     const int8_t* __restrict__   s_x_row,
     const float* __restrict__    xsum,
     const uint32_t*              s_xor,
-    const uint32_t*              s_add,
     const uint32_t*              s_u32_lut,
     const uint64_t*              s_u64_lut,
-    const uint8_t*               s_ksigns,
     const int8_t*                s_iq4nl,
     fp32x8_t&                    facc_sb,
     fp32x8_t&                    acc
@@ -2612,8 +2606,8 @@ __device__ __forceinline__ void il_eval_i8(
                 const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((qh << (8 - 2 * l)) & 256u)];
                 const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((qh << (7 - 2 * l)) & 256u)];
                 const i8x8_t w8 = pair_u32_to_i8x8(
-                    (g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]
+                    sign_xor_add(g1, s_xor, sg & 15u),
+                    sign_xor_add(g2, s_xor, sg >> 4)
                 );
                 iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, iacc);
             }
@@ -2629,11 +2623,12 @@ __device__ __forceinline__ void il_eval_i8(
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int l = (p << 1) | h;
-                const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7((aux32 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                 const uint16_t qs2 = W(2 * ib + p);
                 const i8x8_t w8 = pair_u32_to_i8x8(
-                    (s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4]
+                    (s_u32_lut[qs2 & 0xFFu] ^ xor_lo) + add_lo,
+                    (s_u32_lut[qs2 >> 8]    ^ xor_hi) + add_hi
                 );
                 iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, iacc);
             }
@@ -2656,8 +2651,8 @@ __device__ __forceinline__ void il_eval_i8(
                 const uint32_t gidx = qs | ((qh << (8 - 2 * l)) & 0x300u);
                 const uint64_t g64 = s_u64_lut[gidx];
                 const i8x8_t w8 = pair_u32_to_i8x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]
+                    sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u),
+                    sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4)
                 );
                 const i32x8_t iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero);
                 flush_iacc_scaled(facc_sb, iacc, dl);
@@ -2674,10 +2669,11 @@ __device__ __forceinline__ void il_eval_i8(
                 const float db = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15u)));
                 const uint16_t q = W(2 * ib + p);
                 const uint64_t g64 = s_u64_lut[q & 511u];
-                const uint8_t sg = s_ksigns[q >> 9];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7(q >> 9, add_lo, add_hi, xor_lo, xor_hi);
                 const i8x8_t w8 = pair_u32_to_i8x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]
+                    (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                    (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi
                 );
                 const i32x8_t iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero);
                 flush_iacc_scaled(facc_sb, iacc, db);
@@ -2882,10 +2878,11 @@ __device__ __forceinline__ void il_eval_i8(
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const uint64_t g64 = s_u64_lut[qs[p]];
-                const uint32_t sv = s_ksigns[sg[p]];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7(sg[p], add_lo, add_hi, xor_lo, xor_hi);
                 const i8x8_t w8 = pair_u32_to_i8x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sv & 15u]) + s_add[sv & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sv >> 4]) + s_add[sv >> 4]
+                    (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                    (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi
                 );
                 iacc = wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, iacc);
             }
@@ -2924,7 +2921,6 @@ __device__ __forceinline__ void il_eval_f16_chunked(
     const uint32_t*              s_add,
     const uint32_t*              s_u32_lut,
     const uint64_t*              s_u64_lut,
-    const uint8_t*               s_ksigns,
     const int8_t*                s_iq4nl,
     Emit                         emit
 ) {
@@ -3042,11 +3038,12 @@ __device__ __forceinline__ void il_eval_f16_chunked(
                 #pragma unroll
                 for (int p = 0; p < 2; ++p) {
                     const int l = (p << 1) | h;
-                    const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                    uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                    iq_sign_masks_from_s7((aux32 >> (7 * l)) & 127u, add_lo, add_hi, xor_lo, xor_hi);
                     const uint16_t qs2 = qs[p];
                     emit(ib * 2 + p, signed_pair_to_fp16x8(
-                        (s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                        (s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4], db
+                        (s_u32_lut[qs2 & 0xFFu] ^ xor_lo) + add_lo,
+                        (s_u32_lut[qs2 >> 8]    ^ xor_hi) + add_hi, db
                     ));
                 }
             }
@@ -3101,10 +3098,11 @@ __device__ __forceinline__ void il_eval_f16_chunked(
                     const float db = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15u)));
                     const uint16_t qv = q[p];
                     const uint64_t g64 = s_u64_lut[qv & 511u];
-                    const uint8_t sg = s_ksigns[qv >> 9];
+                    uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                    iq_sign_masks_from_s7(qv >> 9, add_lo, add_hi, xor_lo, xor_hi);
                     emit(ib * 2 + p, signed_pair_to_fp16x8(
-                        (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-                        (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], db
+                        (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                        (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi, db
                     ));
                 }
             }
@@ -3329,10 +3327,11 @@ __device__ __forceinline__ void il_eval_f16_chunked(
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const uint64_t g64 = s_u64_lut[qs[p]];
-                const uint32_t sv = s_ksigns[sg[p]];
+                uint32_t add_lo, add_hi, xor_lo, xor_hi;
+                iq_sign_masks_from_s7(sg[p], add_lo, add_hi, xor_lo, xor_hi);
                 emit(ib * 2 + p, signed_pair_to_fp16x8(
-                    (static_cast<uint32_t>(g64) ^ s_xor[sv & 15u]) + s_add[sv & 15u],
-                    (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sv >> 4]) + s_add[sv >> 4], db_scale
+                    (static_cast<uint32_t>(g64) ^ xor_lo) + add_lo,
+                    (static_cast<uint32_t>(g64 >> 32) ^ xor_hi) + add_hi, db_scale
                 ));
             }
         }
@@ -3375,23 +3374,20 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
     int32_t                    k,
     int32_t                    nsk
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     constexpr bool kNeedsSum  = (QT == SQ_Q4_K || QT == SQ_Q2_K);
 
     __shared__ int8_t   s_x[2][16 * 272];
     __shared__ float    s_sx[2][16];
     __shared__ float    s_xsum[2][kNeedsSum ? (16 * 16) : 1];
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4T16[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4T16[threadIdx.x];
         }
     }
     if constexpr (QT == SQ_IQ3_XXS) {
@@ -3406,9 +3402,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == SQ_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == SQ_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -3476,7 +3469,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_kernel(
 
             il_eval_i8<QT>(
                 lane_chunk, side_base, c, h, s_x_row, xsum,
-                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_u32_lut, s_u64_lut, s_iq4nl,
                 facc_sb, acc
             );
 
@@ -3525,10 +3518,8 @@ __device__ __forceinline__ void il_i8_nsk1_body(
     float   (*s_sx)[16],
     float   (*s_xsum)[16 * 16],
     uint32_t* s_xor,
-    uint32_t* s_add,
     uint32_t* s_u32_lut,
     uint64_t* s_u64_lut,
-    uint8_t*  s_ksigns,
     int8_t*   s_iq4nl
 ) {
     constexpr bool kNeedsSum = (QT == SQ_Q4_K || QT == SQ_Q2_K);
@@ -3599,7 +3590,7 @@ __device__ __forceinline__ void il_i8_nsk1_body(
 
             il_eval_i8<QT>(
                 lane_chunk, side_base, c, h, s_x_row, xsum,
-                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_u32_lut, s_u64_lut, s_iq4nl,
                 facc_sb, acc
             );
 
@@ -3628,19 +3619,16 @@ __device__ __forceinline__ void il_i8_nsk1_body(
 __device__ __forceinline__ void il_init_tables_dyn(
     int qt,
     uint32_t* s_xor,
-    uint32_t* s_add,
     uint32_t* s_u32_lut,
     uint64_t* s_u64_lut,
-    uint8_t*  s_ksigns,
     int8_t*   s_iq4nl
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     const int nt = static_cast<int>(blockDim.x);
     const bool needs_sign =
-        (qt == SQ_IQ2_XXS || qt == SQ_IQ2_XS || qt == SQ_IQ2_S || qt == SQ_IQ3_XXS || qt == SQ_IQ3_S);
+        (qt == SQ_IQ2_S || qt == SQ_IQ3_S);
     if (needs_sign && tid < 16) {
         s_xor[tid] = kSignXor4T16[tid];
-        s_add[tid] = kSignAdd4T16[tid];
     }
     if (qt == SQ_IQ3_XXS) {
         for (int i = tid; i < 256; i += nt) s_u32_lut[i] = iq3xxs_grid[i];
@@ -3652,9 +3640,6 @@ __device__ __forceinline__ void il_init_tables_dyn(
         for (int i = tid; i < 1024; i += nt) s_u64_lut[i] = iq2s_grid[i];
     } else if (qt == SQ_IQ2_XXS) {
         for (int i = tid; i < 256; i += nt) s_u64_lut[i] = iq2xxs_grid[i];
-    }
-    if (qt == SQ_IQ2_XXS || qt == SQ_IQ2_XS || qt == SQ_IQ3_XXS) {
-        for (int i = tid; i < 128; i += nt) s_ksigns[i] = ksigns_iq2xs[i];
     }
     if (qt == SQ_IQ4_XS && tid < 16) {
         s_iq4nl[tid] = kvalues_iq4nl[tid];
@@ -3676,10 +3661,8 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_fused_kernel
     __shared__ float    s_sx[2][16];
     __shared__ float    s_xsum[2][16 * 16];
     __shared__ uint32_t s_xor[16];
-    __shared__ uint32_t s_add[16];
     __shared__ uint32_t s_u32_lut[512];
     __shared__ uint64_t s_u64_lut[1024];
-    __shared__ uint8_t  s_ksigns[128];
     __shared__ int8_t   s_iq4nl[16];
 
     const int wg = static_cast<int>(blockIdx.x);
@@ -3703,56 +3686,56 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_i8_il_fused_kernel
         W = op3.W; Y = op3.Y; N = op3.N; qt = op3.qt; local_wg = wg - b0 - b1 - b2;
     }
 
-    il_init_tables_dyn(qt, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+    il_init_tables_dyn(qt, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
 
     switch (qt) {
         case SQ_Q8_0:
             il_i8_nsk1_body<SQ_Q8_0>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_Q2_0:
             il_i8_nsk1_body<SQ_Q2_0>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_Q2_K:
             il_i8_nsk1_body<SQ_Q2_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_Q3_K:
             il_i8_nsk1_body<SQ_Q3_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_Q4_K:
             il_i8_nsk1_body<SQ_Q4_K>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ2_XS:
             il_i8_nsk1_body<SQ_IQ2_XS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ2_S:
             il_i8_nsk1_body<SQ_IQ2_S>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ3_XXS:
             il_i8_nsk1_body<SQ_IQ3_XXS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ3_S:
             il_i8_nsk1_body<SQ_IQ3_S>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ4_XS:
             il_i8_nsk1_body<SQ_IQ4_XS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_IQ2_XXS:
             il_i8_nsk1_body<SQ_IQ2_XXS>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         case SQ_RP2_IQ1:
             il_i8_nsk1_body<SQ_RP2_IQ1>(x_i8, x_scales, x_sum16, W, Y, m, N, k, local_wg,
-                s_x, s_sx, s_xsum, s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl);
+                s_x, s_sx, s_xsum, s_xor, s_u32_lut, s_u64_lut, s_iq4nl);
             break;
         default:
             break;
@@ -3769,7 +3752,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     int32_t                      k,
     int32_t                      nsk
 ) {
-    constexpr bool kNeedsSign = (QT == SQ_IQ3_XXS || QT == SQ_IQ3_S || QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ2_S);
+    constexpr bool kNeedsSign = (QT == SQ_IQ3_S || QT == SQ_IQ2_S);
     constexpr int kXStride = 264;
     constexpr int kRowBytes = il_row_bytes(QT);
     constexpr int kNV = il_nv(QT);
@@ -3780,7 +3763,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
     __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == SQ_IQ3_XXS) ? 256 : ((QT == SQ_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == SQ_IQ2_XXS) ? 256 : ((QT == SQ_IQ2_XS) ? 512 : ((QT == SQ_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == SQ_IQ4_XS) ? 16 : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -3800,9 +3782,6 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
         for (int i = tid; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
     } else if constexpr (QT == SQ_IQ2_XXS) {
         for (int i = tid; i < 256; i += 256) s_u64_lut[i] = iq2xxs_grid[i];
-    }
-    if constexpr (QT == SQ_IQ2_XXS || QT == SQ_IQ2_XS || QT == SQ_IQ3_XXS) {
-        if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
     }
     if constexpr (QT == SQ_IQ4_XS) {
         if (tid < 16) s_iq4nl[tid] = kvalues_iq4nl[tid];
@@ -3853,7 +3832,7 @@ __global__ __launch_bounds__(256, 2) void matmul_quant_wmma16_f16_il_kernel(
             const _Float16* s_x_row = &s_x[buf][c][0];
             il_eval_f16_chunked<QT>(
                 lane_chunk, side_base, c, h,
-                s_xor, s_add, s_u32_lut, s_u64_lut, s_ksigns, s_iq4nl,
+                s_xor, s_add, s_u32_lut, s_u64_lut, s_iq4nl,
                 [&](int u, fp16x8_t wf) {
                     acc = wmma_step(s_x_row, u, h, wf, acc);
                 }

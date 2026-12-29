@@ -11,14 +11,15 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ab887" alt="MIT 라이선스"></a>
   <img src="https://img.shields.io/badge/AMD-RDNA_4-ED1C24" alt="AMD RDNA 4">
-  <img src="https://img.shields.io/badge/OS-Linux-FCC624" alt="Linux">
+  <img src="https://img.shields.io/badge/OS-Linux%20%7C%20Windows-FCC624" alt="Linux and Windows">
 </p>
 
 <p align="center"><sub><a href="README.md">English</a> · <b>한국어</b></sub></p>
 
 ## 속도
 
-**RX 9070 (16GB, 메모리 2800MHz, 269W)** 한 장에서 Muse Glimmer 1.5 30B를 돌린 결과입니다.
+**RX 9070 (16GB, 메모리 2800MHz, 269W)** 한 장에서 Muse Glimmer 1.5 30B를 돌린
+개발 중 측정값입니다.
 
 | | 초당 토큰 |
 | --- | ---: |
@@ -27,7 +28,7 @@
 | **한국어 쓰기** | **55** |
 | **질문 읽기** | **2,150** |
 
-<sub>IQ3_XXS, DFlash-2 초안 모델 사용, greedy, 256토큰. 질문 읽기는 2,638토큰, 초안 모델 끔. [여기까지 온 과정](docs/speed.md)</sub>
+<sub>IQ3_XXS, DFlash-2 초안 모델 사용, greedy, 256토큰. 질문 읽기는 2,638토큰, 초안 모델 끔. 테스트 스위트가 자동으로 다시 재는 값은 아닙니다. [성능 메모](docs/speed.md)</sub>
 
 ## 모델
 
@@ -40,7 +41,9 @@
 
 ## 설치
 
-Linux, ROCm(`hipcc` 포함), Rust 1.85 이상이 필요합니다.
+Linux에서는 ROCm(`hipcc` 포함)과 Rust 1.85 이상이 필요합니다. Windows 11
+x64에서는 AMD HIP SDK를 사용하며, 현재 상태와 전체 빌드 방법은
+[Windows 문서](docs/windows.md)에 정리했습니다.
 
 **1. 빌드**
 
@@ -68,13 +71,42 @@ python3 -m venv .venv
   --prompt "파이썬으로 뱀 게임 만들어줘."
 ```
 
+### Windows (HIP SDK, 실험적)
+
+Windows 11 x64, AMD HIP SDK 7.2 이상(RDNA4 `gfx1200`/`gfx1201`), Rust MSVC
+툴체인, Visual Studio Build Tools가 필요합니다. 설치 방법은
+[HIP SDK for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-7.2/index.html)를
+보세요.
+
+```powershell
+$env:HIP_PATH = "C:\Program Files\AMD\ROCm\7.2"
+$env:PATH = "$env:HIP_PATH\bin;$env:PATH"
+cargo build --release
+```
+
+기본 Rust 타깃이 MSVC 툴체인(`x86_64-pc-windows-msvc`)인지 확인합니다.
+
+HIP SDK의 `amdhip64_*.dll`을 `target\release\swik.exe` 옆에 복사하거나 그
+디렉터리를 `PATH`에 둔 뒤 실행합니다.
+
+```powershell
+.\target\release\swik.exe `
+  --model models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf `
+  --draft models\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf `
+  --prompt "파이썬으로 뱀 게임 만들어줘."
+```
+
+이 저장소에서는 Windows 실기 검증을 하지 않았습니다. 실험적으로 보고,
+현재 상태와 알려진 한계, 검증 목록은 [docs/windows.md](docs/windows.md)를
+보세요.
+
 ## 그래픽카드
 
 | 그래픽카드 | 상태 |
 | --- | --- |
-| **RX 9070** | 확인함 |
-| **RX 9070 XT 등 다른 gfx1201** | 될 것으로 보이지만 아직 확인 못 함 |
-| **RX 9060 XT 16GB (gfx1200)** | 빌드만 확인 |
+| **RX 9070** | 개발 중 확인함 |
+| **RX 9070 XT 등 다른 gfx1201** | 확인 못 함 |
+| **RX 9060 XT 16GB (gfx1200)** | 확인 못 함 |
 
 확인 못 한 카드를 쓰신다면 [결과를 알려 주세요](https://github.com/SKY138m/swik/issues).
 
@@ -92,7 +124,7 @@ python3 -m venv .venv
 
 ## 문서
 
-[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [속도 기록](docs/speed.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
+[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [Windows](docs/windows.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
 
 ## 감사
 

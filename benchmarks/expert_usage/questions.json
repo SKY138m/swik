@@ -1,0 +1,296 @@
+{
+ "version": 1,
+ "questions": [
+  {
+   "id": "ko-01",
+   "lang": "ko",
+   "category": "short_fact",
+   "prompt": "대한민국의 수도는 어디인가요? 도시 이름만 한 단어로 답하세요.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "서울"
+    ],
+    "min_chars": 2
+   }
+  },
+  {
+   "id": "ko-02",
+   "lang": "ko",
+   "category": "short_fact",
+   "prompt": "일주일은 몇 시간인가요? 숫자만 답하세요.",
+   "check": {
+    "type": "regex",
+    "pattern": "168"
+   }
+  },
+  {
+   "id": "ko-03",
+   "lang": "ko",
+   "category": "explain",
+   "prompt": "조선 후기 실학 사상의 등장 배경과 대표 학자들의 주장을 한국어로 자세히 설명해 주세요.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "실학"
+    ],
+    "any_of": [
+     "정약용",
+     "박지원",
+     "홍대용",
+     "김정호",
+     "유형원",
+     "이익"
+    ],
+    "min_any": 2,
+    "min_chars": 300
+   }
+  },
+  {
+   "id": "ko-04",
+   "lang": "ko",
+   "category": "translate",
+   "prompt": "다음 한국어 문장을 자연스러운 영어로 번역하세요: '비가 오면 공원에 가지 않을 거예요.'",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "rain",
+     "park"
+    ],
+    "min_chars": 15
+   }
+  },
+  {
+   "id": "ko-05",
+   "lang": "ko",
+   "category": "math",
+   "prompt": "17 곱하기 23을 계산하고 풀이 과정을 설명하세요. 마지막 줄에 ANSWER=값 형식으로 답하세요.",
+   "check": {
+    "type": "regex",
+    "pattern": "ANSWER\\s*=\\s*391"
+   }
+  },
+  {
+   "id": "ko-06",
+   "lang": "ko",
+   "category": "summary",
+   "prompt": "다음 글을 읽고 핵심 내용을 한국어로 세 문장 요약하세요. 마지막 줄에 SUMMARY_END라고 쓰세요.\n\n김치는 한국의 전통 발효 음식이다. 절인 배추나 무에 고춧가루, 마늘, 생강, 젓갈 등을 섞어 담근다. 문헌에 따르면 김치의 기원은 삼국시대의 절임 채소로 거슬러 올라가며, 고춧가루가 널리 쓰이기 시작한 조선 후기에 지금과 비슷한 붉은 김치가 자리 잡았다. 지역마다 기후와 재료가 달라 김치의 종류도 다양하다. 서울과 경기 지역의 배추김치, 전라도의 갓김치와 파김치, 강원도의 감자김치, 함경도의 동치미와 백김치가 대표적이다. 김치는 발효 과정에서 유산균이 만들어지며, 이 유산균은 장내 환경을 돕고 비타민과 식이섬유를 제공한다. 다만 나트륨 함량이 높으므로 국물을 적게 먹거나 덜 짜게 담그는 것이 좋다. 최근에는 냉장고의 보급과 기후 변화로 전통적인 땅속 항아리 발효 방식이 줄었지만, 김장 문화는 가족과 공동체가 함께 음식을 나누는 풍습으로 남아 있다. 2013년 유네스코 인류무형문화유산 대표목록에 김장문화가 등재되었다.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "김치",
+     "발효"
+    ],
+    "any_of": [
+     "유산균",
+     "종류",
+     "역사",
+     "김장",
+     "건강",
+     "지역"
+    ],
+    "min_any": 1,
+    "min_chars": 80
+   }
+  },
+  {
+   "id": "en-01",
+   "lang": "en",
+   "category": "short_fact",
+   "prompt": "What is the capital of Australia? Answer with only the city name.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "canberra"
+    ],
+    "min_chars": 3
+   }
+  },
+  {
+   "id": "en-02",
+   "lang": "en",
+   "category": "short_fact",
+   "prompt": "How many days are in a leap year? Answer with only the number.",
+   "check": {
+    "type": "regex",
+    "pattern": "366"
+   }
+  },
+  {
+   "id": "en-03",
+   "lang": "en",
+   "category": "explain",
+   "prompt": "Explain the difference between TCP and UDP in five paragraphs. Cover connection setup, reliability, ordering, and typical use cases.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "tcp",
+     "udp",
+     "connection",
+     "reliable"
+    ],
+    "min_chars": 300
+   }
+  },
+  {
+   "id": "en-04",
+   "lang": "en",
+   "category": "math",
+   "prompt": "A train travels 120 km in 1.5 hours. What is its average speed in km/h? Show your work and end with ANSWER=value.",
+   "check": {
+    "type": "regex",
+    "pattern": "ANSWER\\s*=\\s*80"
+   }
+  },
+  {
+   "id": "en-05",
+   "lang": "en",
+   "category": "summary",
+   "prompt": "Summarize the following passage in three bullet points. Write SUMMARY_END on the last line.\n\nPublic libraries have been part of civic life for more than a century. In the late nineteenth century, wealthy philanthropists and local governments began to fund free reading rooms so that working people could borrow books without joining a private subscription club. By the 1920s, many cities had built large central libraries with children's rooms, reference desks, and lecture halls. After the Second World War, public library systems expanded rapidly, and mobile libraries began to carry books to rural towns that could not afford a permanent building. In the 1980s and 1990s, libraries added computers, photocopiers, and internet access, and librarians began to teach digital literacy as well as reading. Today a typical public library offers more than books: it runs homework clubs, job-search workshops, English conversation classes, local history archives, and quiet study rooms. It also lends tools, musical instruments, and museum passes in some cities. The internet changed how people find information, but it did not make the library obsolete. Instead, the library became a trusted place where residents can use a computer, ask a trained librarian for help, and meet neighbors without spending money. Libraries still face serious challenges. Budgets are often cut during recessions, while demand for meeting space and online services keeps growing. Some critics argue that printed books are becoming less important, but circulation statistics show that many readers still prefer paper. The safest conclusion is that a public library is not merely a warehouse of books. It is a civic institution that protects equal access to knowledge, and its future depends on whether communities are willing to fund that mission.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "librar"
+    ],
+    "any_of": [
+     "book",
+     "community",
+     "digital",
+     "access",
+     "learning",
+     "history"
+    ],
+    "min_any": 1,
+    "min_chars": 80
+   }
+  },
+  {
+   "id": "code-01",
+   "lang": "code",
+   "category": "code_write",
+   "prompt": "Write a Python function `is_prime(n: int) -> bool` that returns True if n is a prime number, otherwise False. Output only one Python code block and no explanation.",
+   "check": {
+    "type": "code",
+    "language": "python",
+    "tests": "assert is_prime(2) is True\nassert is_prime(3) is True\nassert is_prime(4) is False\nassert is_prime(1) is False\nassert is_prime(97) is True\nassert is_prime(100) is False\n"
+   }
+  },
+  {
+   "id": "code-02",
+   "lang": "code",
+   "category": "code_write",
+   "prompt": "Write a Python function `merge_intervals(intervals)` that merges all overlapping closed intervals and returns them sorted by start. An empty input returns an empty list. Output only one Python code block and no explanation.",
+   "check": {
+    "type": "code",
+    "language": "python",
+    "tests": "def norm(rs):\n    return [[int(a), int(b)] for a, b in rs]\nassert norm(merge_intervals([[1,3],[2,6],[8,10],[15,18]])) == [[1,6],[8,10],[15,18]]\nassert norm(merge_intervals([[1,4],[4,5]])) == [[1,5]]\nassert norm(merge_intervals([])) == []\nassert norm(merge_intervals([[5,7],[1,3]])) == [[1,3],[5,7]]\n"
+   }
+  },
+  {
+   "id": "code-03",
+   "lang": "code",
+   "category": "code_fix",
+   "prompt": "The Python function below is meant to return the unique values of a list in sorted order, but it has a bug. Fix it and output only the corrected Python code block.\n\n```python\ndef unique_sorted(items):\n    seen = set()\n    out = []\n    for x in items:\n        if x in seen:\n            out.append(x)\n        seen.add(x)\n    return sorted(out)\n```",
+   "check": {
+    "type": "code",
+    "language": "python",
+    "tests": "assert unique_sorted([3,1,2,3,1]) == [1,2,3]\nassert unique_sorted([]) == []\nassert unique_sorted([5,5,5]) == [5]\nassert unique_sorted([2,1,2]) == [1,2]\n"
+   }
+  },
+  {
+   "id": "code-04",
+   "lang": "code",
+   "category": "code_fix",
+   "prompt": "The Python function below is meant to find the index of target in a sorted list using binary search, but it has a bug. Fix it and output only the corrected Python code block.\n\n```python\ndef binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        elif arr[mid] < target:\n            hi = mid - 1\n        else:\n            lo = mid + 1\n    return -1\n```",
+   "check": {
+    "type": "code",
+    "language": "python",
+    "tests": "assert binary_search([1,3,5,7],5) == 2\nassert binary_search([1,3,5,7],1) == 0\nassert binary_search([1,3,5,7],7) == 3\nassert binary_search([2,4,6],5) == -1\nassert binary_search([],3) == -1\n"
+   }
+  },
+  {
+   "id": "code-05",
+   "lang": "code",
+   "category": "json",
+   "prompt": "Return only a JSON object describing a plan for a Python function that reverses a string. The object must have keys \"name\" (string), \"language\" (string), and \"tests\" (an array of exactly three strings). Do not use markdown fences.",
+   "check": {
+    "type": "json",
+    "required_keys": [
+     "name",
+     "language",
+     "tests"
+    ],
+    "list_len": {
+     "tests": 3
+    }
+   }
+  },
+  {
+   "id": "code-06",
+   "lang": "code",
+   "category": "code_write",
+   "prompt": "Write a Python function `normalize_path(path: str) -> str` that resolves '.' and '..' path segments in a POSIX-style path without touching the filesystem. It should preserve a leading slash, collapse repeated slashes, and return '.' for an empty path. Output only one Python code block and no explanation.",
+   "check": {
+    "type": "code",
+    "language": "python",
+    "tests": "assert normalize_path('/a/b/../c') == '/a/c'\nassert normalize_path('a/./b/../../c') == 'c'\nassert normalize_path('/../a') == '/a'\nassert normalize_path('') == '.'\nassert normalize_path('a//b/') == 'a/b'\n"
+   }
+  },
+  {
+   "id": "tool-01",
+   "lang": "tool",
+   "category": "tool_call",
+   "prompt": "Call the get_weather tool to check the weather in Seoul in Celsius. Reply with the tool call only.",
+   "tools": true,
+   "check": {
+    "type": "tool",
+    "name": "get_weather",
+    "args_contains": [
+     "seoul"
+    ],
+    "args_any": [
+     "celsius"
+    ]
+   }
+  },
+  {
+   "id": "tool-02",
+   "lang": "tool",
+   "category": "tool_call",
+   "prompt": "Call the convert_currency tool to convert 100 USD to KRW. Reply with the tool call only.",
+   "tools": true,
+   "check": {
+    "type": "tool",
+    "name": "convert_currency",
+    "args_contains": [
+     "100",
+     "usd",
+     "krw"
+    ]
+   }
+  },
+  {
+   "id": "en-06",
+   "lang": "en",
+   "category": "essay",
+   "prompt": "Write a short essay of at least 250 words on whether remote work benefits cities. Give at least three reasons and an opposing view.",
+   "check": {
+    "type": "keywords",
+    "all": [
+     "remote"
+    ],
+    "any_of": [
+     "city",
+     "cities",
+     "traffic",
+     "office",
+     "commute",
+     "housing",
+     "business"
+    ],
+    "min_any": 1,
+    "min_chars": 800
+   }
+  }
+ ]
+}

@@ -8,8 +8,6 @@ description = "Clean, readable RDNA4 (HIP C++ / Rust) inference engine for Glimm
 [features]
 default = ["hip"]
 hip = []
-# Developer-only kernel tests and benchmarks (they use a small reference model).
-kernel-tests = ["hip"]
 
 [[bin]]
 name = "glimmer_run"
@@ -17,9 +15,9 @@ path = "src/bin/glimmer_run.rs"
 required-features = ["hip"]
 
 [[bin]]
-name = "bench_gpu"
-path = "src/bin/bench_gpu.rs"
-required-features = ["kernel-tests"]
+name = "glimmer_engine_check"
+path = "src/bin/glimmer_engine_check.rs"
+required-features = ["hip"]
 
 [[bin]]
 name = "test_quant13"
@@ -32,29 +30,74 @@ path = "src/bin/test_il.rs"
 required-features = ["hip"]
 
 [[bin]]
-name = "verify_eval"
-path = "src/bin/verify_eval.rs"
+name = "nano_cpu"
+path = "src/bin/nano_cpu.rs"
+
+[[bin]]
+name = "nano_gpu_check"
+path = "src/bin/nano_gpu_check.rs"
 required-features = ["hip"]
 
 [[bin]]
-name = "test_hip_matmul"
-path = "src/bin/test_hip_matmul.rs"
-required-features = ["kernel-tests"]
+name = "nano_diag"
+path = "src/bin/nano_diag.rs"
+required-features = ["hip"]
 
 [[bin]]
-name = "test_hip_kernels"
-path = "src/bin/test_hip_kernels.rs"
-required-features = ["kernel-tests"]
+name = "nano_gdp_check"
+path = "src/bin/nano_gdp_check.rs"
+required-features = ["hip"]
 
 [[bin]]
-name = "profile_gpu"
-path = "src/bin/profile_gpu.rs"
-required-features = ["kernel-tests"]
+name = "nano_gdp_drift"
+path = "src/bin/nano_gdp_drift.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_sparse_check"
+path = "src/bin/nano_sparse_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_moe_check"
+path = "src/bin/nano_moe_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_warehouse_check"
+path = "src/bin/nano_warehouse_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_cpu_expert_check"
+path = "src/bin/nano_cpu_expert_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_cpu_expert_bench"
+path = "src/bin/nano_cpu_expert_bench.rs"
+
+[[bin]]
+name = "nano_expert_direct"
+path = "src/bin/nano_expert_direct.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_run"
+path = "src/bin/nano_run.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "verify_eval"
+path = "src/bin/verify_eval.rs"
+required-features = ["hip"]
 
 [dependencies]
 half = "2.4"
 memmap2 = "0.9"
 rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

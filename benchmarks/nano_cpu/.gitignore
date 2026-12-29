@@ -1,0 +1,6 @@
+nano_ref
+smoke/
+runs/
+__pycache__/
+*.pyc
+*.swiklog

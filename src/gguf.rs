@@ -315,6 +315,11 @@ impl GgufFile {
             .ok_or_else(|| format!("missing tensor in GGUF: {name}"))
     }
 
+    /// Total file length in bytes (the mapping covers the whole file).
+    pub fn file_len(&self) -> u64 {
+        self.mmap.len() as u64
+    }
+
     pub fn tensor_bytes(&self, info: &TensorInfo) -> &[u8] {
         let start = self.data_offset + info.offset;
         let end = start + info.byte_size();
@@ -367,6 +372,20 @@ impl GgufFile {
             .map(|v| {
                 v.as_u32()
                     .ok_or_else(|| format!("non-u32 element in metadata array {key}"))
+            })
+            .collect()
+    }
+
+    pub fn get_usize_array(&self, key: &str) -> Result<Vec<usize>, String> {
+        let arr = self
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("missing or invalid array metadata key: {key}"))?;
+        arr.iter()
+            .map(|v| {
+                v.as_usize()
+                    .ok_or_else(|| format!("invalid usize element in metadata array {key}"))
             })
             .collect()
     }

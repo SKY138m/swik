@@ -1,0 +1,23 @@
+[
+  {
+    "id": "ko-01",
+    "question": "대한민국의 수도는 어디인가요? 도시 이름만 한 단어로 답하세요.",
+    "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]대한민국의 수도는 어디인가요? 도시 이름만 한 단어로 답하세요.[/INST]",
+    "reasoning_effort": "low",
+    "reference_dir": "runs/nano_cpu/kl/ref/ko01"
+  },
+  {
+    "id": "en-01",
+    "question": "What is the capital of Australia? Answer with only the city name.",
+    "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]What is the capital of Australia? Answer with only the city name.[/INST]",
+    "reasoning_effort": "low",
+    "reference_dir": "runs/nano_cpu/kl/ref/en01"
+  },
+  {
+    "id": "code-01",
+    "question": "Write a Python function `is_prime(n: int) -> bool` that returns True if n is a prime number, otherwise False. Output only one Python code block and no explanation.",
+    "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write a Python function `is_prime(n: int) -> bool` that returns True if n is a prime number, otherwise False. Output only one Python code block and no explanation.[/INST]",
+    "reasoning_effort": "low",
+    "reference_dir": "runs/nano_cpu/kl/ref/code01"
+  }
+]

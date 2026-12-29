@@ -1,0 +1,11 @@
+expert_record
+__pycache__/
+*.pyc
+runs/
+records/
+prompts/
+quality_report.json
+quality_report.md
+repeat_check.json
+progress.jsonl
+*.swiklog

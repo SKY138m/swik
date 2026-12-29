@@ -187,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[test_quant13] All 13 quant types passed GPU matmul self-check and dumped to {}", dump_dir.display());
 
     // Benchmark full-tensor GEMV bandwidth (F32 vs Q8_1) for each of the 13 types!
-    println!("\n[bench] Full-tensor M=1 GEMV bandwidth (F32 vs Q8_1) on RX 9070:");
+    println!("\n[bench] Full-tensor M=1 GEMV bandwidth (F32 vs Q8_1) on this GPU:");
     // Pick the LARGEST tensor of each type in the GGUF so we measure real heavy layers
     let mut largest_tensors: HashMap<GgmlType, (usize, String)> = HashMap::new();
     for info in gguf.tensors.values() {

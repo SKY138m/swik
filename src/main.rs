@@ -1,10 +1,13 @@
+#[cfg(feature = "hip")]
 use std::io::{self, Write};
 use std::path::PathBuf;
+#[cfg(feature = "hip")]
 use std::time::Instant;
 
 use swik::gguf::GgufFile;
 use swik::tokenizer::Tokenizer;
 
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
 struct CliArgs {
     model: PathBuf,
     prompt: Option<String>,
@@ -27,6 +30,13 @@ struct CliArgs {
     draft_k: usize,
     use_suffix: bool,
     no_tree: bool,
+    no_probe: bool,
+    probe_force: bool,
+    probe_cache: Option<PathBuf>,
+    pcie_share: Option<f64>,
+    ram_experts: Option<f64>,
+    cpu_threads: Option<usize>,
+    cpu_kernel: Option<String>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -53,6 +63,13 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut draft_k = 15usize;
     let mut use_suffix = false;
     let mut no_tree = false;
+    let mut no_probe = false;
+    let mut probe_force = false;
+    let mut probe_cache = None;
+    let mut pcie_share = None;
+    let mut ram_experts = None;
+    let mut cpu_threads = None;
+    let mut cpu_kernel = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -136,6 +153,50 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--suffix" => use_suffix = true,
             "--no-tree" => no_tree = true,
+            "--no-probe" => no_probe = true,
+            "--probe-force" => probe_force = true,
+            "--probe-cache" => {
+                probe_cache = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --probe-cache")?,
+                ));
+            }
+            "--pcie-share" => {
+                let raw = args.next().ok_or("missing value for --pcie-share")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --pcie-share: {e}"))?;
+                if !(0.0..=100.0).contains(&v) {
+                    return Err("--pcie-share must be between 0 and 100".into());
+                }
+                pcie_share = Some(v);
+            }
+            "--ram-experts" => {
+                let raw = args.next().ok_or("missing value for --ram-experts")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --ram-experts: {e}"))?;
+                if v < 0.0 {
+                    return Err("--ram-experts must be >= 0".into());
+                }
+                ram_experts = Some(v);
+            }
+            "--cpu-threads" => {
+                let raw = args.next().ok_or("missing value for --cpu-threads")?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --cpu-threads: {e}"))?;
+                if v == 0 {
+                    return Err("--cpu-threads must be >= 1".into());
+                }
+                cpu_threads = Some(v);
+            }
+            "--cpu-kernel" => {
+                let raw = args.next().ok_or("missing value for --cpu-kernel")?;
+                if !matches!(raw.as_str(), "avx2" | "avx512" | "scalar") {
+                    return Err("--cpu-kernel must be avx2, avx512 or scalar".into());
+                }
+                cpu_kernel = Some(raw);
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -167,6 +228,13 @@ fn parse_args() -> Result<CliArgs, String> {
         draft_k,
         use_suffix,
         no_tree,
+        no_probe,
+        probe_force,
+        probe_cache,
+        pcie_share,
+        ram_experts,
+        cpu_threads,
+        cpu_kernel,
     })
 }
 
@@ -199,11 +267,26 @@ fn print_usage() {
            --ignore-eos              Do not stop early on EOS/EOT tokens\n\
            --print-tokens            Print prompt and generated token IDs to stderr\n\
            --tokenize-only           Print encoded prompt token IDs and exit\n\
-           --info                    Print model architecture summary and exit"
+           --info                    Print model architecture summary and exit\n\
+           --no-probe                Skip the PC probe at startup\n\
+           --probe-force             Re-measure the PC probe (ignore its cache)\n\
+           --probe-cache <path>      PC probe JSON cache path\n\
+           --pcie-share <pct>        Override the PCIe share chosen by the probe\n\
+           --ram-experts <GiB>       Override the RAM expert budget chosen by the probe\n\
+           --cpu-threads <n>         Override the CPU thread count chosen by the probe\n\
+           --cpu-kernel <name>       Override the CPU kernel (avx2, avx512, scalar)\n\
+         \n\
+         Commands:\n\
+           swik probe [options]      Measure this PC and print the startup values\n\
+                                     (swik probe --help shows its options)\n\
+           swik budget [options]     Read a NemoChonk GGUF and print the\n\
+                                     VRAM/RAM/SSD expert placement budget\n\
+                                     (swik budget --help shows its options)"
     );
 }
 
 fn main() {
+    swik::platform::init_console();
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -211,8 +294,59 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|a| a == "budget") {
+        std::process::exit(swik::nano::cli::run(&raw_args[1..]));
+    }
+    if raw_args.first().is_some_and(|a| a == "probe") {
+        #[cfg(feature = "hip")]
+        {
+            std::process::exit(swik::probe::cli::run(&raw_args[1..]));
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            eprintln!("error: `swik probe` needs GPU support; build with the `hip` feature");
+            std::process::exit(2);
+        }
+    }
     let cli = parse_args()?;
     maybe_greet();
+
+    #[cfg(feature = "hip")]
+    if !cli.info_only && !cli.tokenize_only && !cli.no_probe {
+        use swik::probe::startup::Overrides;
+        use swik::probe::{RunOptions, default_cache_path};
+        let mut overrides = Overrides {
+            pcie_share_pct: cli.pcie_share,
+            ram_experts_gib: cli.ram_experts,
+            cpu_threads: cli.cpu_threads,
+            cpu_kernel: cli.cpu_kernel.clone(),
+        };
+        if let Some(ref k) = overrides.cpu_kernel {
+            let available = swik::probe::cpu::available_kernels()
+                .iter()
+                .any(|x| x.name() == k);
+            if !available {
+                eprintln!(
+                    "[swik probe] --cpu-kernel {k} is not available on this CPU; using the measured kernel"
+                );
+                overrides.cpu_kernel = None;
+            }
+        }
+        let opts = RunOptions {
+            model: Some(cli.model.clone()),
+            device: cli.gpu_device,
+            cache_path: cli.probe_cache.clone().unwrap_or_else(default_cache_path),
+            force: cli.probe_force,
+            include_latency: false,
+            overrides,
+            print_progress: false,
+        };
+        match swik::probe::ensure_startup(&opts) {
+            Ok(outcome) => eprintln!("{}", swik::probe::report::format_compact(&outcome)),
+            Err(e) => eprintln!("[swik probe] skipped: {e}"),
+        }
+    }
 
     let gguf = GgufFile::open(&cli.model)?;
     let arch = gguf
@@ -220,12 +354,12 @@ fn run() -> Result<(), String> {
         .get("general.architecture")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let architecture = swik::engine::Architecture::from_name(arch)?;
     let tok = Tokenizer::from_gguf(&gguf)?;
 
-    if arch != "muse-glimmer" && arch != "muse_glimmer" {
-        return Err(format!("unsupported model architecture \"{arch}\": swik runs Muse Glimmer 1.5"));
+    match architecture {
+        swik::engine::Architecture::Glimmer => run_glimmer(&cli, &gguf, &tok),
     }
-    run_glimmer(&cli, &gguf, &tok)
 }
 
 fn maybe_greet() {
@@ -239,8 +373,11 @@ fn maybe_greet() {
 #[cfg(feature = "hip")]
 fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), String> {
     use swik::chat::{Channel, ChatFilter};
-    use swik::dflash::{DFlashModel, DFlashState, SuffixDrafter};
-    use swik::glimmer_gpu::{GlimmerConfig, GlimmerGpuModel, GlimmerGpuState};
+    use swik::dflash::{DFlashModel, DFlashState};
+    use swik::engine::{greedy_decode, pick_one, spec_decode, Model, Select};
+    use swik::glimmer_gpu::{GlimmerConfig, GlimmerGpuModel, GlimmerGpuState, GlimmerGpuWorkspace};
+    use swik::glimmer_model::GlimmerModel;
+    use swik::glimmer_spec::{DFlashRuntime, GlimmerDrafter};
     use swik::gpu::{self, DeviceBuf, GpuStream};
 
     if cli.info_only {
@@ -337,19 +474,17 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     let max_tokens = if cli.max_tokens_set { cli.max_tokens.min(room) } else { room };
     let context_full = max_tokens == room;
     let max_seq = prompt_tokens.len() + max_tokens + 32;
-    let mut state = GlimmerGpuState::new(&model.cfg, max_seq, chunk.max(16))?;
-
-    let mut dflash: Option<(DFlashModel, DFlashState, DeviceBuf<f32>)> = if let Some((df_model, t_df)) = loaded_draft {
+    let mut dflash: Option<DFlashRuntime> = if let Some((df_model, t_df)) = loaded_draft {
         let df_state = DFlashState::new(&df_model.cfg, model.cfg.n_vocab, max_seq)?;
         let tap_cap = chunk.max(16) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
-        let taps_buf = DeviceBuf::<f32>::alloc(tap_cap)?;
+        let taps = DeviceBuf::<f32>::alloc(tap_cap)?;
         eprintln!(
             "[swik] loaded DFlash-2 ({} layers, k={}) in {:.2}s",
             df_model.cfg.n_layer,
             cli.draft_k,
             t_df.elapsed().as_secs_f32()
         );
-        Some((df_model, df_state, taps_buf))
+        Some(DFlashRuntime { model: df_model, state: df_state, taps })
     } else {
         None
     };
@@ -362,38 +497,48 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
         t_load.elapsed().as_secs_f32()
     );
 
-    // Prefill
+    // One model adapter owns the reusable workspace; the conversation lives in
+    // a separate session.  DFlash taps need the GPU-specific prefill chunk.
+    let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(16))?;
+    let mut engine = GlimmerModel::new(&model, &stream, chunk, workspace);
+    let mut session = engine.new_session(max_seq)?;
+    let use_spec = dflash.is_some() || cli.use_suffix;
     let t_pre = Instant::now();
     let mut pos = 0usize;
     let mut first_next = 0usize;
-    while pos < prompt_tokens.len() {
-        let end = (pos + chunk).min(prompt_tokens.len());
-        let is_last = end == prompt_tokens.len();
-        if let Some((ref df_model, ref mut df_state, ref mut taps_buf)) = dflash {
-            let tap_layers = df_model.cfg.target_layers.clone();
-            if let Some(t) = model.forward_batch_with_taps(
+    if use_spec {
+        while pos < prompt_tokens.len() {
+            let end = (pos + chunk).min(prompt_tokens.len());
+            let is_last = end == prompt_tokens.len();
+            if let Some(ref mut df) = dflash {
+                let tap_layers = df.model.cfg.target_layers.clone();
+                if let Some(t) = engine.forward_chunk(
+                    &mut session,
+                    &prompt_tokens[pos..end],
+                    pos,
+                    is_last,
+                    None,
+                    Some((&mut df.taps, &tap_layers)),
+                )? {
+                    first_next = t;
+                }
+                df.model.ingest_taps(&df.taps, end - pos, pos, &mut df.state, &stream)?;
+            } else if let Some(t) = engine.forward_chunk(
+                &mut session,
                 &prompt_tokens[pos..end],
                 pos,
-                &mut state,
-                &stream,
                 is_last,
                 None,
-                Some((taps_buf, &tap_layers)),
+                None,
             )? {
                 first_next = t;
             }
-            df_model.ingest_taps(taps_buf, end - pos, pos, df_state, &stream)?;
-        } else if let Some(t) = model.forward_batch(
-            &prompt_tokens[pos..end],
-            pos,
-            &mut state,
-            &stream,
-            is_last,
-            None,
-        )? {
-            first_next = t;
+            pos = end;
         }
-        pos = end;
+        session.pos = prompt_tokens.len();
+    } else {
+        let out = engine.prefill(&mut session, &prompt_tokens, Select::Greedy)?;
+        first_next = pick_one(out)?;
     }
     let pre_s = t_pre.elapsed().as_secs_f32();
     eprintln!(
@@ -452,126 +597,24 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
         let hit_first_eos = !cli.ignore_eos && tok.is_stop_token(first_next);
 
         let t_dec = Instant::now();
-        let mut cur = first_next;
-        if !hit_first_eos && (dflash.is_some() || cli.use_suffix) {
-            let mut suffix = SuffixDrafter::new(&prompt_tokens);
-            suffix.push(cur, true);
-            let mut rounds = 0usize;
-            let mut total_accepted = 0usize;
-            let mut total_drafted = 0usize;
-            let mut suffix_rounds = 0usize;
-
-            while generated.len() < max_tokens {
-                let rem = max_tokens - generated.len();
-                let max_d = rem.saturating_sub(1).min(cli.draft_k).min(15);
-                if max_d == 0 {
-                    let preds = model.forward_verify_batch(&[cur], pos, &mut state, &stream, None)?;
-                    cur = preds[0];
-                    generated.push(cur);
-                    emit_tok(cur, &mut pending_utf8, &mut stdout);
-                    break;
-                }
-
-                let mut from_suffix = false;
-                let tree = if cli.use_suffix {
-                    if let Some(stoks) = suffix.peek(max_d) {
-                        from_suffix = true;
-                        suffix_rounds += 1;
-                        swik::dflash::DraftTree::from_linear(cur, &stoks)
-                    } else if let Some((ref df_model, ref mut df_state, _)) = dflash {
-                        suffix.tick_dflash();
-                        if !cli.no_tree {
-                            df_model.propose_tree(cur, pos, max_d, &model, df_state, &stream)?
-                        } else {
-                            let toks = df_model.propose(cur, pos, max_d, &model, df_state, &stream)?;
-                            swik::dflash::DraftTree::from_linear(cur, &toks)
-                        }
-                    } else {
-                        swik::dflash::DraftTree::from_linear(cur, &[])
-                    }
-                } else if let Some((ref df_model, ref mut df_state, _)) = dflash {
-                    if !cli.no_tree {
-                        df_model.propose_tree(cur, pos, max_d, &model, df_state, &stream)?
-                    } else {
-                        let toks = df_model.propose(cur, pos, max_d, &model, df_state, &stream)?;
-                        swik::dflash::DraftTree::from_linear(cur, &toks)
-                    }
-                } else {
-                    swik::dflash::DraftTree::from_linear(cur, &[])
-                };
-
-                if tree.tokens.len() <= 1 {
-                    if let Some((ref df_model, ref mut df_state, ref mut taps_buf)) = dflash {
-                        let tap_layers = df_model.cfg.target_layers.clone();
-                        let preds = model.forward_verify_batch(&[cur], pos, &mut state, &stream, Some((taps_buf, &tap_layers)))?;
-                        df_model.ingest_taps(taps_buf, 1, pos, df_state, &stream)?;
-                        cur = preds[0];
-                    } else {
-                        let preds = model.forward_verify_batch(&[cur], pos, &mut state, &stream, None)?;
-                        cur = preds[0];
-                    }
-                    pos += 1;
-                    generated.push(cur);
-                    emit_tok(cur, &mut pending_utf8, &mut stdout);
-                    suffix.push(cur, true);
-                    if !cli.ignore_eos && tok.is_stop_token(cur) {
-                        break;
-                    }
-                    continue;
-                }
-
-                let preds = if let Some((ref df_model, _, ref mut taps_buf)) = dflash {
-                    let tap_layers = df_model.cfg.target_layers.clone();
-                    model.forward_verify_tree(&tree.tokens, &tree.depths, &tree.masks, pos, &mut state, &stream, Some((taps_buf, &tap_layers)))?
-                } else {
-                    model.forward_verify_tree(&tree.tokens, &tree.depths, &tree.masks, pos, &mut state, &stream, None)?
-                };
-
-                let (acc_toks, acc_path, bonus) = tree.walk_greedy(&preds);
-                let n_acc = acc_toks.len();
-                let n_commit = n_acc + 1;
-                model.compact_kv_path(pos, &acc_path, &mut state, &stream)?;
-                if let Some((ref df_model, ref mut df_state, ref mut taps_buf)) = dflash {
-                    let is_contig = acc_path.iter().enumerate().all(|(k, &s)| s == k as i32);
-                    if !is_contig {
-                        let tap_row_len = df_model.cfg.target_layers.len() * model.cfg.n_embd;
-                        gpu::compact_rows_f32(taps_buf, &acc_path, tap_row_len, Some(&stream))?;
-                    }
-                    df_model.ingest_taps(taps_buf, n_commit, pos, df_state, &stream)?;
-                }
-                if from_suffix {
-                    suffix.note_outcome(n_acc);
-                }
-                rounds += 1;
-                total_accepted += n_acc;
-                total_drafted += tree.tokens.len() - 1;
-
-                let mut hit_eos = false;
-                for &t in &acc_toks {
-                    if generated.len() < max_tokens {
-                        generated.push(t);
-                        emit_tok(t, &mut pending_utf8, &mut stdout);
-                        suffix.push(t, true);
-                        if !cli.ignore_eos && tok.is_stop_token(t) {
-                            hit_eos = true;
-                            break;
-                        }
-                    }
-                }
-                if !hit_eos && generated.len() < max_tokens {
-                    generated.push(bonus);
-                    emit_tok(bonus, &mut pending_utf8, &mut stdout);
-                    suffix.push(bonus, true);
-                    if !cli.ignore_eos && tok.is_stop_token(bonus) {
-                        hit_eos = true;
-                    }
-                }
-                cur = bonus;
-                pos += n_commit;
-                if hit_eos {
-                    break;
-                }
-            }
+        if !hit_first_eos && use_spec {
+            let mut drafter =
+                GlimmerDrafter::new(&prompt_tokens, cli.use_suffix, dflash.take(), None, false);
+            let mut emit = |t: usize| {
+                emit_tok(t, &mut pending_utf8, &mut stdout);
+            };
+            let (toks, stats) = spec_decode(
+                &mut engine,
+                &mut session,
+                &mut drafter,
+                first_next,
+                max_tokens,
+                cli.draft_k,
+                cli.no_tree,
+                |t| !cli.ignore_eos && tok.is_stop_token(t),
+                &mut emit,
+            )?;
+            generated = toks;
             pending_utf8.extend(filter.finish());
             if !pending_utf8.is_empty() {
                 answered = true;
@@ -588,8 +631,8 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
             }
             let dec_s = t_dec.elapsed().as_secs_f32();
             if generated.len() > 1 {
-                let avg_mtp = if rounds > 0 {
-                    (total_accepted + rounds) as f32 / rounds as f32
+                let avg_mtp = if stats.rounds > 0 {
+                    (stats.accepted + stats.rounds) as f32 / stats.rounds as f32
                 } else {
                     1.0
                 };
@@ -598,25 +641,25 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
                     generated.len() - 1,
                     dec_s,
                     (generated.len() - 1) as f32 / dec_s.max(1e-6),
-                    rounds,
-                    suffix_rounds,
-                    total_accepted,
-                    total_drafted,
+                    stats.rounds,
+                    drafter.suffix_rounds(),
+                    stats.accepted,
+                    stats.drafted,
                     avg_mtp
                 );
             }
         } else if !hit_first_eos {
-            for _ in 1..max_tokens {
-                cur = model
-                    .forward_batch(&[cur], pos, &mut state, &stream, true, None)?
-                    .unwrap();
-                pos += 1;
-                generated.push(cur);
-                emit_tok(cur, &mut pending_utf8, &mut stdout);
-                if !cli.ignore_eos && tok.is_stop_token(cur) {
-                    break;
-                }
-            }
+            let mut emit = |t: usize| {
+                emit_tok(t, &mut pending_utf8, &mut stdout);
+            };
+            generated = greedy_decode(
+                &mut engine,
+                &mut session,
+                first_next,
+                max_tokens,
+                |t| !cli.ignore_eos && tok.is_stop_token(t),
+                &mut emit,
+            )?;
             pending_utf8.extend(filter.finish());
             if !pending_utf8.is_empty() {
                 answered = true;
@@ -674,6 +717,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     Err("Glimmer 1.5 requires GPU support; build with `cargo build --release` (the `hip` feature is enabled by default)".into())
 }
 
+#[cfg(feature = "hip")]
 fn flush_valid_utf8(pending: &mut Vec<u8>, stdout: &mut io::Stdout) {
     loop {
         match std::str::from_utf8(pending) {

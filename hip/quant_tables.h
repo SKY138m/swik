@@ -23,6 +23,43 @@ static __device__ __constant__ const uint8_t ksigns_iq2xs[128] = {
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
 
+// IQ2/IQ3 store a 7-bit sign index per group of 8 weights. ksigns_iq2xs maps
+// bits 0..5 to sign bytes 0..5 and bit 6 to both bytes 6 and 7. Instead of
+// loading that table and kSignXor4/kSignAdd4 from LDS, decode the two 4-byte
+// sign groups arithmetically. For each group, (g ^ xor) + add negates the
+// bytes whose add bit is set.
+__device__ __forceinline__ uint32_t iq_sign_xor_mask(uint32_t add) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    // Selector bytes 0xC/0xD produce 0x00/0xFF, one per add bit.
+    return __builtin_amdgcn_perm(0u, 0u, add | 0x0C0C0C0Cu);
+#else
+    return add * 0xFFu;
+#endif
+}
+
+__device__ __forceinline__ void iq_sign_masks_from_s7(
+    uint32_t s7,
+    uint32_t& add_lo, uint32_t& add_hi,
+    uint32_t& xor_lo, uint32_t& xor_hi
+) {
+    const uint32_t p = s7 * 0x204081u;
+    add_lo = p & 0x01010101u;
+    add_hi = ((p >> 4) | (static_cast<uint32_t>(__builtin_popcount(s7)) << 24)) & 0x01010101u;
+    xor_lo = iq_sign_xor_mask(add_lo);
+    xor_hi = iq_sign_xor_mask(add_hi);
+}
+
+__device__ __forceinline__ void iq_sign_pair_from_s7(
+    uint32_t s7,
+    uint32_t g_lo, uint32_t g_hi,
+    int32_t& w_lo, int32_t& w_hi
+) {
+    uint32_t add_lo, add_hi, xor_lo, xor_hi;
+    iq_sign_masks_from_s7(s7, add_lo, add_hi, xor_lo, xor_hi);
+    w_lo = static_cast<int32_t>((g_lo ^ xor_lo) + add_lo);
+    w_hi = static_cast<int32_t>((g_hi ^ xor_hi) + add_hi);
+}
+
 static __device__ __constant__ const uint64_t iq2xxs_grid[256] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
@@ -1100,4 +1137,3 @@ static __device__ __constant__ const uint64_t iq1s_grid[SWIK_NGRID_IQ1S] = {
     0x0101010101ffff01, 0x0101010101ff01ff, 0x0101010101ff0101, 0x0101010101000000,
     0x010101010101ffff, 0x010101010101ff01, 0x01010101010101ff, 0x0101010101010101,
 };
-

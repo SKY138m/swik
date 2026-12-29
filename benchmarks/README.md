@@ -1,8 +1,13 @@
 # Verification benchmarks and quality checks
 
 These tools replace single-prompt, exact-token-only measurements for the Glimmer
-verify path. All prompts use the official `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS`
-model and the official DFlash-2 draft unless noted.
+verify path. All prompts use the reference
+`Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS` model and the reference DFlash-2 draft
+unless noted. Model weights are not included in this repository.
+
+The Python scripts need Python 3 and `numpy`. The binaries need a Linux ROCm
+build of swik. On Windows, run the scripts with `python` instead of `python3`;
+they look for `target/release/<binary>.exe`.
 
 ## Prompt suite
 
@@ -87,3 +92,17 @@ down for this model) use a 416-workgroup split-K target. This keeps the
 attention-output path on the default split-K target. With `--profile`,
 `SWIK_VERIFY_PROF_FUSED=1` profiles the fused QKVG and FFN gate/up kernels
 instead of the split single-kernel path.
+
+## Other benchmark tools
+
+- [`expert_usage/`](expert_usage/README.md): llama.cpp-based expert-routing
+  recorder and a 20-question quality suite for NemoChonk / Mistral 5 Nano.
+  Requires a Linux llama.cpp shared-library build (CUDA or HIP backend) and a
+  local model file.
+- [`nano_cpu/`](nano_cpu/README.md): llama.cpp CPU reference harness and logits
+  comparison tools for NemoChonk / Mistral 5 Nano. Requires a Linux llama.cpp
+  shared-library build, Python 3 and `numpy`.
+
+Both tools write local run artifacts under ignored directories. The raw
+datasets, recorded `.bin` files and model weights are not part of this
+repository. See [THIRD_PARTY.md](../THIRD_PARTY.md) for third-party notices.

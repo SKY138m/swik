@@ -1,6 +1,6 @@
 //! Safe Rust wrapper over the HIP C++ FFI boundary (`hip/kernels.h`).
 //!
-//! All future GPU kernels (RMSNorm, RoPE, ShortConv, Attention, SwiGLU, ...)
+//! All future GPU kernels (RMSNorm, RoPE, Attention, SwiGLU, ...)
 //! follow this exact pattern:
 //!   1. `DeviceBuf<T>` owns VRAM via RAII (`Drop` calls `my_hip_free`).
 //!   2. `GpuStream` owns a `hipStream_t` via RAII (`Drop` calls `my_hip_stream_destroy`).
@@ -37,6 +37,9 @@ pub struct DeviceInfo {
     pub arch: String,
     pub total_mem_bytes: usize,
     pub warp_size: i32,
+    /// Compute units. RX 9070 has 56, RX 9070 XT has 64; the driver name and
+    /// gfx target alone do not tell the two apart.
+    pub cu_count: i32,
 }
 
 /// Free VRAM on device `device_id` (which must be current), in bytes.
@@ -49,6 +52,7 @@ pub fn free_mem_bytes(device_id: i32) -> Result<usize, String> {
     Ok(driver_free_bytes(device_id).map_or(free, |d| d.min(free)))
 }
 
+#[cfg(target_os = "linux")]
 fn driver_free_bytes(device_id: i32) -> Option<usize> {
     let mut buf = [0 as c_char; 32];
     let rc = unsafe { ffi::my_hip_pci_bus_id(device_id, buf.as_mut_ptr(), buf.len() as i32) };
@@ -64,6 +68,11 @@ fn driver_free_bytes(device_id: i32) -> Option<usize> {
             .ok()
     };
     Some(read("mem_info_vram_total")?.saturating_sub(read("mem_info_vram_used")?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn driver_free_bytes(_device_id: i32) -> Option<usize> {
+    None
 }
 
 /// Select HIP device `device_id` and query its properties.
@@ -84,6 +93,7 @@ pub fn init_device(device_id: i32) -> Result<DeviceInfo, String> {
     let mut arch_buf = [0 as c_char; 128];
     let mut total_mem_bytes = 0usize;
     let mut warp_size = 0i32;
+    let mut cu_count = 0i32;
 
     check_hip(
         unsafe {
@@ -99,6 +109,10 @@ pub fn init_device(device_id: i32) -> Result<DeviceInfo, String> {
         },
         "device_info",
     )?;
+    check_hip(
+        unsafe { ffi::my_hip_device_cu_count(device_id, &mut cu_count) },
+        "device_cu_count",
+    )?;
 
     let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
         .to_string_lossy()
@@ -113,7 +127,138 @@ pub fn init_device(device_id: i32) -> Result<DeviceInfo, String> {
         arch,
         total_mem_bytes,
         warp_size,
+        cu_count,
     })
+}
+
+/// PCI bus id string (e.g. `0000:29:00.0`) for reading link state from sysfs.
+pub fn pci_bus_id(device_id: i32) -> Result<String, String> {
+    let mut buf = [0 as c_char; 32];
+    let rc = unsafe { ffi::my_hip_pci_bus_id(device_id, buf.as_mut_ptr(), buf.len() as i32) };
+    check_hip(rc, "pci_bus_id")?;
+    Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
+    }
+
+/// `(runtime_version, driver_version)` integers from HIP.
+pub fn hip_versions() -> Result<(i32, i32), String> {
+    let mut rt = 0i32;
+    let mut drv = 0i32;
+    check_hip(
+        unsafe { ffi::my_hip_versions(&mut rt, &mut drv) },
+        "hip_versions",
+    )?;
+    Ok((rt, drv))
+}
+
+/// Copy pinned host memory to VRAM asynchronously (or synchronously when
+/// `stream` is `None`).
+pub fn memcpy_h2d_async(
+    dst_dev: *mut c_void,
+    src_host: *const c_void,
+    bytes: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_memcpy_h2d(dst_dev, src_host, bytes, stream_ptr(stream)) },
+        "memcpy_h2d",
+    )
+}
+
+/// Copy pinned or pageable host memory from VRAM asynchronously (or
+/// synchronously when `stream` is `None`).
+pub fn memcpy_d2h_async(
+    dst_host: *mut c_void,
+    src_dev: *const c_void,
+    bytes: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_memcpy_d2h(dst_host, src_dev, bytes, stream_ptr(stream)) },
+        "memcpy_d2h",
+    )
+}
+
+/// Owned pinned (page-locked) host memory for the probe.
+pub struct HostPinnedBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+    mapped: bool,
+}
+
+impl HostPinnedBuf {
+    pub fn alloc(bytes: usize, mapped: bool) -> Result<Self, String> {
+        let mut ptr = ptr::null_mut();
+        check_hip(
+            unsafe { ffi::my_hip_host_malloc(&mut ptr, bytes, mapped as i32) },
+            "hip_host_malloc",
+        )?;
+        Ok(Self {
+            ptr,
+            bytes,
+            mapped,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr as *mut u8
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.bytes) }
+    }
+
+    /// Device pointer for host-mapped pinned memory (only valid when
+    /// allocated with `mapped = true`).
+    pub fn device_ptr(&self) -> Result<*mut c_void, String> {
+        if !self.mapped {
+            return Err("HostPinnedBuf was not allocated as mapped".to_string());
+        }
+        let mut dev = ptr::null_mut();
+        check_hip(
+            unsafe { ffi::my_hip_host_get_device_pointer(&mut dev, self.ptr) },
+            "hip_host_get_device_pointer",
+        )?;
+        Ok(dev)
+    }
+}
+
+impl Drop for HostPinnedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let _ = unsafe { ffi::my_hip_host_free(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// Launch the GPU -> CPU -> GPU flag round-trip probe kernel.
+pub fn probe_roundtrip_launch(
+    flags_dev: *mut c_void,
+    iters: i32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_probe_roundtrip_launch(flags_dev, iters, stream_ptr(stream)) },
+        "probe_roundtrip_launch",
+    )
 }
 
 /// Owned HIP execution stream (`Drop` destroys the stream).
@@ -223,6 +368,14 @@ impl GpuEvent {
         )?;
         Ok(ms)
     }
+
+    /// Block the host until this event's recorded work has completed.
+    pub fn synchronize(&self) -> Result<(), String> {
+        check_hip(
+            unsafe { ffi::my_hip_event_synchronize(self.raw) },
+            "event_synchronize",
+        )
+    }
 }
 
 impl Drop for GpuEvent {
@@ -238,6 +391,8 @@ impl Drop for GpuEvent {
 pub trait GpuScalar: Copy {}
 impl GpuScalar for f32 {}
 impl GpuScalar for u16 {}
+impl GpuScalar for u32 {}
+impl GpuScalar for u64 {}
 impl GpuScalar for i32 {}
 impl GpuScalar for u8 {}
 impl GpuScalar for i8 {}
@@ -336,12 +491,57 @@ impl<T: GpuScalar> DeviceBuf<T> {
         Ok(out)
     }
 
+    /// Copy only the first `len` elements to host and synchronize.  Used when
+    /// a batch buffer (for example verify logits) is much larger than the
+    /// active rows.
+    pub fn to_vec_prefix(&self, len: usize, stream: Option<&GpuStream>) -> Result<Vec<T>, String>
+    where
+        T: Default,
+    {
+        if len > self.len {
+            return Err(format!(
+                "to_vec_prefix length {len} exceeds device buffer length {}",
+                self.len
+            ));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![T::default(); len];
+        let bytes = len * std::mem::size_of::<T>();
+        check_hip(
+            unsafe {
+                ffi::my_hip_memcpy_d2h(
+                    out.as_mut_ptr() as *mut c_void,
+                    self.ptr,
+                    bytes,
+                    stream_ptr(stream),
+                )
+            },
+            "memcpy_d2h",
+        )?;
+        match stream {
+            Some(s) => s.sync()?,
+            None => check_hip(unsafe { ffi::my_hip_stream_sync(ptr::null_mut()) }, "device_sync")?,
+        }
+        Ok(out)
+    }
+
     pub(crate) fn as_ptr(&self) -> *const T {
         self.ptr as *const T
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr as *mut T
+    }
+
+    /// Raw device pointer (for low-level probe copies and offset arithmetic).
+    pub fn device_ptr(&self) -> *const c_void {
+        self.ptr
+    }
+
+    pub fn device_ptr_mut(&mut self) -> *mut c_void {
+        self.ptr
     }
 }
 
@@ -1705,6 +1905,998 @@ pub fn matmul_quant_q8_1_batch_f32(
     )
 }
 
+/// Batch-invariant variant of [`matmul_quant_q8_1_batch_f32`]: one token and
+/// several tokens use the same reduction order, so the same row is bitwise
+/// identical regardless of the batch size.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_q8_1_batch_consistent_f32(
+    x_q8_1: &DeviceBuf<u8>,
+    w: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    ggml_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || n == 0 || k == 0 || y.len() < m * n {
+        return Err("matmul_quant_q8_1_batch_consistent_f32 invalid dims or dst too small".into());
+    }
+    if k % 32 != 0 || x_q8_1.len() < m * (k / 32) * 40 {
+        return Err("matmul_quant_q8_1_batch_consistent_f32 x_q8_1 too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_q8_1_batch_consistent_f32(
+                x_q8_1.as_ptr(),
+                w.as_ptr(),
+                y.as_mut_ptr(),
+                ggml_type as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_q8_1_batch_consistent_f32",
+    )
+}
+
+/// Weighted sum of hyper-connection streams: `out[t,i] = sum_s read_w[s] *
+/// streams[t,s,i]`.
+pub fn nano_read_streams_f32(
+    streams: &DeviceBuf<f32>,
+    read_w: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    m: usize,
+    n_streams: usize,
+    dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || n_streams == 0 || dim == 0
+        || streams.len() < m * n_streams * dim
+        || read_w.len() != n_streams
+        || out.len() < m * dim
+    {
+        return Err("nano_read_streams_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_read_streams_f32(
+                streams.as_ptr(),
+                read_w.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_streams).map_err(|_| "n_streams overflow")?,
+                i32::try_from(dim).map_err(|_| "dim overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_read_streams_f32",
+    )
+}
+
+/// Fused hyper-connection read + RMSNorm.  The unfused path is
+/// [`nano_read_streams_f32`] followed by [`rms_norm_f32`].
+pub fn nano_read_streams_rmsnorm_f32(
+    streams: &DeviceBuf<f32>,
+    read_w: &DeviceBuf<f32>,
+    weight: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    m: usize,
+    n_streams: usize,
+    dim: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || n_streams == 0 || dim == 0
+        || streams.len() < m * n_streams * dim
+        || read_w.len() != n_streams
+        || weight.len() != dim
+        || out.len() < m * dim
+    {
+        return Err("nano_read_streams_rmsnorm_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_read_streams_rmsnorm_f32(
+                streams.as_ptr(),
+                read_w.as_ptr(),
+                weight.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_streams).map_err(|_| "n_streams overflow")?,
+                i32::try_from(dim).map_err(|_| "dim overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_read_streams_rmsnorm_f32",
+    )
+}
+
+/// Write an update vector back into the three hyper-connection streams.
+pub fn nano_write_streams_f32(
+    streams: &DeviceBuf<f32>,
+    mix: &DeviceBuf<f32>,
+    write_w: &DeviceBuf<f32>,
+    update: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    m: usize,
+    n_streams: usize,
+    dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || n_streams == 0 || dim == 0
+        || streams.len() < m * n_streams * dim
+        || mix.len() != n_streams * n_streams
+        || write_w.len() != n_streams
+        || update.len() < m * dim
+        || out.len() < m * n_streams * dim
+    {
+        return Err("nano_write_streams_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_write_streams_f32(
+                streams.as_ptr(),
+                mix.as_ptr(),
+                write_w.as_ptr(),
+                update.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_streams).map_err(|_| "n_streams overflow")?,
+                i32::try_from(dim).map_err(|_| "dim overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_write_streams_f32",
+    )
+}
+
+/// NemoChonk relu-square activation `relu(16*tanh(x/16))^2`.
+pub fn nano_relu_sqr_f32(
+    x: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    n: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n == 0 || x.len() < n || out.len() < n {
+        return Err("nano_relu_sqr_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_relu_sqr_f32(
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_relu_sqr_f32",
+    )
+}
+
+/// Fused relu-square + Q8_1 quantization.
+pub fn nano_relu_sqr_q8_1_f32(
+    x: &DeviceBuf<f32>,
+    out_q8_1: &mut DeviceBuf<u8>,
+    n_elems: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_elems == 0 || n_elems % 32 != 0 || x.len() < n_elems || out_q8_1.len() < (n_elems / 32) * 40 {
+        return Err("nano_relu_sqr_q8_1_f32 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_relu_sqr_q8_1_f32(
+                x.as_ptr(),
+                out_q8_1.as_mut_ptr(),
+                i32::try_from(n_elems).map_err(|_| "n_elems overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_relu_sqr_q8_1_f32",
+    )
+}
+
+/// GDP convolution, silu, q/k L2 normalization, beta and decay preparation.
+/// Buffers are laid out per token with head-major q/k/v rows; see
+/// `hip/nano_gdp.hip`.
+pub fn nano_gdp_prep_f32(
+    q_raw: &DeviceBuf<f32>,
+    k_raw: &DeviceBuf<f32>,
+    v_raw: &DeviceBuf<f32>,
+    beta_lin: &DeviceBuf<f32>,
+    alpha_lin: &DeviceBuf<f32>,
+    conv_w: &DeviceBuf<f32>,
+    conv_in: Option<&DeviceBuf<f32>>,
+    a: &DeviceBuf<f32>,
+    dt_b: &DeviceBuf<f32>,
+    q_norm: &mut DeviceBuf<f32>,
+    k_norm: &mut DeviceBuf<f32>,
+    v_out: &mut DeviceBuf<f32>,
+    beta_out: &mut DeviceBuf<f32>,
+    g_out: &mut DeviceBuf<f32>,
+    conv_out: &mut DeviceBuf<f32>,
+    t: usize,
+    h: usize,
+    l2_eps: f32,
+    decay_min: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const D: usize = 128;
+    const DV: usize = 64;
+    const R: usize = 3;
+    const KERNEL: usize = 4;
+    let per_head = D + R * (D + DV);
+    let channels = h * per_head;
+    let q_n = t * h * D;
+    let kv_n = t * R * h * (D + DV);
+    let conv_n = (KERNEL - 1) * channels;
+    let conv_in_ok = match conv_in {
+        Some(buf) => buf.len() >= conv_n,
+        None => conv_out.len() >= conv_n,
+    };
+    if t == 0
+        || h == 0
+        || q_raw.len() < q_n
+        || k_raw.len() < t * R * h * D
+        || v_raw.len() < t * R * h * DV
+        || beta_lin.len() < t * R * h
+        || alpha_lin.len() < t * h
+        || conv_w.len() < channels * KERNEL
+        || !conv_in_ok
+        || a.len() < h
+        || dt_b.len() < h
+        || q_norm.len() < q_n
+        || k_norm.len() < t * R * h * D
+        || v_out.len() < t * R * h * DV
+        || beta_out.len() < t * R * h
+        || g_out.len() < t * h
+        || conv_out.len() < conv_n
+    {
+        return Err(format!(
+            "nano_gdp_prep_f32 buffer size mismatch (t={t}, h={h}, kv={kv_n})"
+        ));
+    }
+    let conv_in_ptr = match conv_in {
+        Some(buf) => buf.as_ptr(),
+        None => conv_out.as_ptr(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_gdp_prep_f32(
+                q_raw.as_ptr(),
+                k_raw.as_ptr(),
+                v_raw.as_ptr(),
+                beta_lin.as_ptr(),
+                alpha_lin.as_ptr(),
+                conv_w.as_ptr(),
+                conv_in_ptr,
+                a.as_ptr(),
+                dt_b.as_ptr(),
+                q_norm.as_mut_ptr(),
+                k_norm.as_mut_ptr(),
+                v_out.as_mut_ptr(),
+                beta_out.as_mut_ptr(),
+                g_out.as_mut_ptr(),
+                conv_out.as_mut_ptr(),
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(h).map_err(|_| "h overflow")?,
+                l2_eps,
+                decay_min,
+                stream_ptr(stream),
+            )
+        },
+        "nano_gdp_prep_f32",
+    )
+}
+
+/// Apply GDP to `t` tokens.  `state_in` and `state_out` may alias.  The state
+/// holds only the 64 observable rows per head, `[head][row][128]`; the 64
+/// square-state padding rows that the q read-out never uses are omitted.
+pub fn nano_gdp_apply_f32(
+    q_norm: &DeviceBuf<f32>,
+    k_norm: &DeviceBuf<f32>,
+    v: &DeviceBuf<f32>,
+    beta: &DeviceBuf<f32>,
+    g: &DeviceBuf<f32>,
+    state_in: Option<&DeviceBuf<f32>>,
+    state_out: &mut DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    t: usize,
+    h: usize,
+    scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const D: usize = 128;
+    const DV: usize = 64;
+    const R: usize = 3;
+    let state_n = h * D * DV;
+    let state_in_ok = match state_in {
+        Some(buf) => buf.len() >= state_n,
+        None => state_out.len() >= state_n,
+    };
+    if t == 0
+        || h == 0
+        || q_norm.len() < t * h * D
+        || k_norm.len() < t * R * h * D
+        || v.len() < t * R * h * DV
+        || beta.len() < t * R * h
+        || g.len() < t * h
+        || !state_in_ok
+        || state_out.len() < state_n
+        || out.len() < t * h * DV
+    {
+        return Err(format!(
+            "nano_gdp_apply_f32 buffer size mismatch (t={t}, h={h})"
+        ));
+    }
+    let state_in_ptr = match state_in {
+        Some(buf) => buf.as_ptr(),
+        None => state_out.as_ptr(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_gdp_apply_f32(
+                q_norm.as_ptr(),
+                k_norm.as_ptr(),
+                v.as_ptr(),
+                beta.as_ptr(),
+                g.as_ptr(),
+                state_in_ptr,
+                state_out.as_mut_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(h).map_err(|_| "h overflow")?,
+                scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_gdp_apply_f32",
+    )
+}
+
+/// GDP output gate and per-head RMSNorm (f64 sum of squares).
+pub fn nano_gdp_post_f32(
+    out: &DeviceBuf<f32>,
+    gate: &DeviceBuf<f32>,
+    ssm_norm: &DeviceBuf<f32>,
+    gated: &mut DeviceBuf<f32>,
+    t: usize,
+    h: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const DV: usize = 64;
+    if t == 0
+        || h == 0
+        || out.len() < t * h * DV
+        || gate.len() < t * h * DV
+        || ssm_norm.len() < h * DV
+        || gated.len() < t * h * DV
+    {
+        return Err(format!(
+            "nano_gdp_post_f32 buffer size mismatch (t={t}, h={h})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_gdp_post_f32(
+                out.as_ptr(),
+                gate.as_ptr(),
+                ssm_norm.as_ptr(),
+                gated.as_mut_ptr(),
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(h).map_err(|_| "h overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_gdp_post_f32",
+    )
+}
+
+/// LayerNorm with elementwise weight and bias for the sparse-attention
+/// indexer.  `x` and `out` are [rows, n]; weight and bias have n values.
+pub fn nano_sparse_layernorm_f32(
+    x: &DeviceBuf<f32>,
+    weight: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    rows: usize,
+    n: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0
+        || n == 0
+        || !(eps >= 0.0)
+        || x.len() < rows * n
+        || weight.len() < n
+        || bias.len() < n
+        || out.len() < rows * n
+    {
+        return Err(format!(
+            "nano_sparse_layernorm_f32 buffer size mismatch (rows={rows}, n={n})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_layernorm_f32(
+                x.as_ptr(),
+                weight.as_ptr(),
+                bias.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_layernorm_f32",
+    )
+}
+
+/// Store `t` tokens of FP16 K/V/indexer keys at absolute positions starting
+/// at `token_start`.  The three tables contain device addresses of 4096-token
+/// chunks; see `SparseKvLayerCache`.
+pub fn nano_sparse_store_kv_f16(
+    k: &DeviceBuf<f32>,
+    v: &DeviceBuf<f32>,
+    idx_k: &DeviceBuf<f32>,
+    k_table: &DeviceBuf<u64>,
+    v_table: &DeviceBuf<u64>,
+    idx_table: &DeviceBuf<u64>,
+    token_start: usize,
+    t: usize,
+    chunk_size: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const KD: usize = 256;
+    const VD: usize = 256;
+    const ID: usize = 128;
+    if t == 0
+        || chunk_size == 0
+        || k.len() < t * KD
+        || v.len() < t * VD
+        || idx_k.len() < t * ID
+    {
+        return Err(format!(
+            "nano_sparse_store_kv_f16 buffer size mismatch (t={t})"
+        ));
+    }
+    let last = token_start
+        .checked_add(t)
+        .ok_or("sparse KV token range overflow")?;
+    let last_chunk = (last - 1) / chunk_size;
+    if k_table.len() <= last_chunk
+        || v_table.len() <= last_chunk
+        || idx_table.len() <= last_chunk
+    {
+        return Err(format!(
+            "nano_sparse_store_kv_f16 chunk table too short (last chunk {last_chunk})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_store_kv_f16(
+                k.as_ptr(),
+                v.as_ptr(),
+                idx_k.as_ptr(),
+                k_table.as_ptr(),
+                v_table.as_ptr(),
+                idx_table.as_ptr(),
+                i32::try_from(token_start).map_err(|_| "token_start overflow")?,
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_store_kv_f16",
+    )
+}
+
+/// Exact top-k over `queries` score rows, then an ascending sort of the
+/// selected cell indices.  `n_allowed` overrides `fixed_n` when supplied.
+/// The FFI requires `k` to be a power of two.
+pub fn nano_sparse_topk_f32(
+    scores: &DeviceBuf<f32>,
+    n_allowed: Option<&DeviceBuf<i32>>,
+    fixed_n: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    queries: usize,
+    score_stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if queries == 0
+        || score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || scores.len() < queries * score_stride
+        || out_indices.len() < queries * k
+    {
+        return Err(format!(
+            "nano_sparse_topk_f32 buffer size mismatch (queries={queries}, stride={score_stride}, k={k})"
+        ));
+    }
+    if let Some(allowed) = n_allowed {
+        if allowed.len() < queries {
+            return Err("nano_sparse_topk_f32 n_allowed is too short".into());
+        }
+    } else if fixed_n < k || fixed_n > score_stride {
+        return Err(format!(
+            "nano_sparse_topk_f32 fixed_n {fixed_n} must be in [{k}, {score_stride}]"
+        ));
+    }
+    let allowed_ptr = match n_allowed {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_f32(
+                scores.as_ptr(),
+                allowed_ptr,
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out_indices.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_f32",
+    )
+}
+
+/// Exact top-k with the sampled lower-bound prefilter for long contexts.
+/// `candidate_keys` is a temporary buffer of `queries * candidate_capacity`
+/// 64-bit entries.  The FFI returns the final indices sorted by cell index.
+pub fn nano_sparse_topk_prefilter_f32(
+    scores: &DeviceBuf<f32>,
+    n_allowed: Option<&DeviceBuf<i32>>,
+    fixed_n: usize,
+    candidate_keys: &mut DeviceBuf<u64>,
+    candidate_capacity: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    queries: usize,
+    score_stride: usize,
+    k: usize,
+    sample_stride: usize,
+    candidate_counts: Option<&mut DeviceBuf<u32>>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if queries == 0
+        || score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || candidate_capacity == 0
+        || sample_stride == 0
+        || scores.len() < queries * score_stride
+        || candidate_keys.len() < queries * candidate_capacity
+        || out_indices.len() < queries * k
+    {
+        return Err(format!(
+            "nano_sparse_topk_prefilter_f32 size mismatch (queries={queries}, stride={score_stride}, k={k}, capacity={candidate_capacity})"
+        ));
+    }
+    if let Some(allowed) = n_allowed {
+        if allowed.len() < queries {
+            return Err("nano_sparse_topk_prefilter_f32 n_allowed is too short".into());
+        }
+    } else if fixed_n <= k || fixed_n > score_stride {
+        return Err(format!(
+            "nano_sparse_topk_prefilter_f32 fixed_n {fixed_n} must be in ({k}, {score_stride}]"
+        ));
+    }
+    let allowed_ptr = match n_allowed {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    let counts_ptr = match candidate_counts {
+        Some(buf) => {
+            if buf.len() < queries {
+                return Err(
+                    "nano_sparse_topk_prefilter_f32 candidate_counts is too short".into(),
+                );
+            }
+            buf.as_mut_ptr()
+        }
+        None => ptr::null_mut(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_prefilter_f32(
+                scores.as_ptr(),
+                allowed_ptr,
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                candidate_keys.as_mut_ptr(),
+                i32::try_from(candidate_capacity).map_err(|_| "candidate_capacity overflow")?,
+                out_indices.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                i32::try_from(sample_stride).map_err(|_| "sample_stride overflow")?,
+                counts_ptr,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_prefilter_f32",
+    )
+}
+
+/// Four-head lightning indexer scores for up to eight query tokens.  `q` is
+/// [queries, 4, 128], `weights` is [queries, 4], and the result is
+/// [queries, score_stride].  The indexer key chunks are read through
+/// `idx_table`.
+pub fn nano_sparse_indexer_scores_f32(
+    q: &DeviceBuf<f32>,
+    weights: &DeviceBuf<f32>,
+    idx_table: &DeviceBuf<u64>,
+    scores: &mut DeviceBuf<f32>,
+    queries: usize,
+    score_stride: usize,
+    n_total: usize,
+    chunk_size: usize,
+    weight_scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const HEADS: usize = 4;
+    const DIM: usize = 128;
+    if queries == 0
+        || queries > 8
+        || n_total == 0
+        || score_stride < n_total
+        || chunk_size == 0
+        || q.len() < queries * HEADS * DIM
+        || weights.len() < queries * HEADS
+        || scores.len() < queries * score_stride
+    {
+        return Err(format!(
+            "nano_sparse_indexer_scores_f32 buffer size mismatch (queries={queries}, n={n_total})"
+        ));
+    }
+    let last_chunk = (n_total - 1) / chunk_size;
+    if idx_table.len() <= last_chunk {
+        return Err("nano_sparse_indexer_scores_f32 indexer table too short".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_indexer_scores_f32(
+                q.as_ptr(),
+                weights.as_ptr(),
+                idx_table.as_ptr(),
+                scores.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(n_total).map_err(|_| "n_total overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                weight_scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_indexer_scores_f32",
+    )
+}
+
+/// Fill dense query rows with `0..n_allowed-1`.  Rows for queries with
+/// `n_allowed > k` are left for the top-k kernel.
+pub fn nano_sparse_fill_dense_indices_u32(
+    n_allowed: Option<&DeviceBuf<i32>>,
+    fixed_n: usize,
+    out: &mut DeviceBuf<u32>,
+    queries: usize,
+    stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if queries == 0
+        || k == 0
+        || stride < k
+        || out.len() < queries * stride
+    {
+        return Err(format!(
+            "nano_sparse_fill_dense_indices_u32 buffer size mismatch (queries={queries})"
+        ));
+    }
+    if let Some(allowed) = n_allowed {
+        if allowed.len() < queries {
+            return Err("nano_sparse_fill_dense_indices_u32 n_allowed is too short".into());
+        }
+    } else if fixed_n == 0 {
+        return Err("nano_sparse_fill_dense_indices_u32 fixed_n must be positive".into());
+    }
+    let allowed_ptr = match n_allowed {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_fill_dense_indices_u32(
+                allowed_ptr,
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(stride).map_err(|_| "stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_fill_dense_indices_u32",
+    )
+}
+
+/// Attention over selected cache cells for one query per row and 16 query
+/// heads.  `indices` is [queries, index_stride] and is read up to
+/// `n_selected`.  `n_selected` may be NULL to use `fixed_n_selected`.
+pub fn nano_sparse_attention_f32(
+    q: &DeviceBuf<f32>,
+    indices: &DeviceBuf<u32>,
+    n_selected: Option<&DeviceBuf<i32>>,
+    fixed_n_selected: usize,
+    k_table: &DeviceBuf<u64>,
+    v_table: &DeviceBuf<u64>,
+    out: &mut DeviceBuf<f32>,
+    queries: usize,
+    n_head: usize,
+    index_stride: usize,
+    chunk_size: usize,
+    scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const DIM: usize = 256;
+    const TOP_K: usize = 2048;
+    if queries == 0
+        || n_head == 0
+        || index_stride < TOP_K
+        || chunk_size == 0
+        || q.len() < queries * n_head * DIM
+        || out.len() < queries * n_head * DIM
+        || indices.len() < queries * index_stride
+        || k_table.len() == 0
+        || v_table.len() == 0
+    {
+        return Err(format!(
+            "nano_sparse_attention_f32 buffer size mismatch (queries={queries}, heads={n_head})"
+        ));
+    }
+    if let Some(ns) = n_selected {
+        if ns.len() < queries {
+            return Err("nano_sparse_attention_f32 n_selected is too short".into());
+        }
+    } else if fixed_n_selected == 0 || fixed_n_selected > TOP_K {
+        return Err(format!(
+            "nano_sparse_attention_f32 fixed_n_selected {fixed_n_selected} must be in [1, {TOP_K}]"
+        ));
+    }
+    let n_selected_ptr = match n_selected {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_attention_f32(
+                q.as_ptr(),
+                indices.as_ptr(),
+                n_selected_ptr,
+                i32::try_from(fixed_n_selected)
+                    .map_err(|_| "fixed_n_selected overflow")?,
+                k_table.as_ptr(),
+                v_table.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(n_head).map_err(|_| "n_head overflow")?,
+                i32::try_from(index_stride).map_err(|_| "index_stride overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_attention_f32",
+    )
+}
+
+/// One Q8_K activation block: 256 signed int8 values and one f32 scale.
+pub const NANO_MOE_Q8K_BLOCK_ELEMS: usize = 256;
+/// Byte size of the Q8_K block layout used by the expert kernels.
+pub const NANO_MOE_Q8K_BLOCK_BYTES: usize = 260;
+
+/// Quantize `n_blocks` rows of 256 F32 values into Q8_K blocks.
+pub fn nano_moe_quantize_q8k_f32(
+    x: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    n_blocks: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_blocks == 0
+        || x.len() < n_blocks * NANO_MOE_Q8K_BLOCK_ELEMS
+        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_quantize_q8k_f32 buffer size mismatch (n_blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_quantize_q8k_f32(
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_quantize_q8k_f32",
+    )
+}
+
+/// Routed-expert dot products.  `table` is the per-layer expert-id to slot
+/// address table.  `down_offset` is 0 for the up matrix and the aligned
+/// up-matrix byte offset for the down matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_expert_dot_f32(
+    q8_blocks: &DeviceBuf<u8>,
+    table: &DeviceBuf<u64>,
+    ids: &DeviceBuf<u32>,
+    out: &mut DeviceBuf<f32>,
+    used: usize,
+    rows: usize,
+    n_blocks: usize,
+    weight_type: u32,
+    block_bytes: usize,
+    down_offset: usize,
+    q8_choice_stride_blocks: usize,
+    n_expert: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let q8_rows = if q8_choice_stride_blocks == 0 {
+        n_blocks
+    } else {
+        used.checked_mul(q8_choice_stride_blocks)
+            .ok_or("nano_moe_expert_dot_f32 q8 stride overflow")?
+    };
+    let q8_needed = q8_rows
+        .checked_mul(NANO_MOE_Q8K_BLOCK_BYTES)
+        .ok_or("nano_moe_expert_dot_f32 q8 size overflow")?;
+    let out_needed = used
+        .checked_mul(rows)
+        .ok_or("nano_moe_expert_dot_f32 output size overflow")?;
+    if used == 0
+        || used > n_expert
+        || rows == 0
+        || n_blocks == 0
+        || block_bytes == 0
+        || q8_choice_stride_blocks > n_blocks
+        || table.len() < n_expert
+        || ids.len() < used
+        || q8_blocks.len() < q8_needed
+        || out.len() < out_needed
+    {
+        return Err(format!(
+            "nano_moe_expert_dot_f32 size mismatch (used={used}, rows={rows}, blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_expert_dot_f32(
+                q8_blocks.as_ptr(),
+                table.as_ptr(),
+                ids.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
+                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
+                i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
+                i32::try_from(q8_choice_stride_blocks)
+                    .map_err(|_| "q8_choice_stride_blocks overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_expert_dot_f32",
+    )
+}
+
+/// F32 router matvec and deterministic top-k.  `logits` and `probs` are
+/// optional diagnostics; only `topk_probs` and `topk_ids` are required.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_router_f32(
+    x: &DeviceBuf<f32>,
+    gate: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    topk_probs: &mut DeviceBuf<f32>,
+    topk_ids: &mut DeviceBuf<u32>,
+    logits: Option<&mut DeviceBuf<f32>>,
+    probs: Option<&mut DeviceBuf<f32>>,
+    n_embd: usize,
+    n_expert: usize,
+    used: usize,
+    bias_on_logits: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_embd == 0
+        || n_expert == 0
+        || n_expert > 512
+        || used == 0
+        || used > n_expert
+        || x.len() < n_embd
+        || gate.len() < n_embd * n_expert
+        || bias.len() < n_expert
+        || topk_probs.len() < used
+        || topk_ids.len() < used
+        || logits.as_ref().is_some_and(|v| v.len() < n_expert)
+        || probs.as_ref().is_some_and(|v| v.len() < n_expert)
+    {
+        return Err(format!(
+            "nano_moe_router_f32 size mismatch (n_embd={n_embd}, n_expert={n_expert}, used={used})"
+        ));
+    }
+    let logits_ptr = match logits {
+        Some(b) => b.as_mut_ptr(),
+        None => ptr::null_mut(),
+    };
+    let probs_ptr = match probs {
+        Some(b) => b.as_mut_ptr(),
+        None => ptr::null_mut(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_router_f32(
+                x.as_ptr(),
+                gate.as_ptr(),
+                bias.as_ptr(),
+                topk_probs.as_mut_ptr(),
+                topk_ids.as_mut_ptr(),
+                logits_ptr,
+                probs_ptr,
+                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
+                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                bias_on_logits as i32,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_router_f32",
+    )
+}
+
+/// Combine top-k expert down outputs in top-k order.
+pub fn nano_moe_combine_f32(
+    down: &DeviceBuf<f32>,
+    weights: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    used: usize,
+    d: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if used == 0
+        || d == 0
+        || weights.len() < used
+        || down.len() < used * d
+        || out.len() < d
+    {
+        return Err(format!(
+            "nano_moe_combine_f32 size mismatch (used={used}, d={d})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_combine_f32(
+                down.as_ptr(),
+                weights.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                i32::try_from(d).map_err(|_| "d overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_combine_f32",
+    )
+}
+
 /// Batch argmax over [m, n_vocab] F32 logits -> [m] int32 token IDs.
 pub fn argmax_batch_f32(
     logits: &DeviceBuf<f32>,
@@ -2253,7 +3445,7 @@ pub fn attention_step_f32(
     )
 }
 
-/// Apply LFM3 per-head sigmoid gate in-place on `attn_out [n_heads, head_dim]`.
+/// Apply a per-head sigmoid gate in-place on `attn_out [n_heads, head_dim]`.
 pub fn sigmoid_head_gate_f32(
     attn_out: &mut DeviceBuf<f32>,
     gate_logits: &DeviceBuf<f32>,

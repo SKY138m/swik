@@ -562,6 +562,19 @@ static __device__ __constant__ const uint32_t kSignAdd4[16] = {
     0x01010000u, 0x01010001u, 0x01010100u, 0x01010101u,
 };
 
+template <bool UseAdd = false>
+__device__ __forceinline__ uint32_t sign_xor_add(
+    uint32_t g, const uint32_t* s_xor, uint32_t idx,
+    const uint32_t* s_add = nullptr
+) {
+    if constexpr (UseAdd) {
+        return (g ^ s_xor[idx]) + s_add[idx];
+    } else {
+        const uint32_t x = s_xor[idx];
+        return (g ^ x) + (x & 0x01010101u);
+    }
+}
+
 // Zero-LDS 4-byte sign negation: for 4 unsigned bytes in `g` and 4 sign bits in `sg4` (0..15),
 // negates byte i iff bit i of sg4 is 1. Uses 4 single-cycle VALU ops, 0 LDS reads!
 __device__ __forceinline__ int32_t apply_sign4(uint32_t g, uint32_t sg4) {
@@ -619,7 +632,7 @@ __device__ __forceinline__ int32_t pack_i8x4(int32_t a, int32_t b, int32_t c, in
 
 // 1-lane = 32-element sub-block (ib32 = 0..7) Q8_1 dot helper for 4-superblock/wave GEMV.
 // Eliminates 4x redundant scale/qh/aux loads and 4x FP32 FMA/conversions per 32 elements!
-template <int QT>
+template <int QT, bool UseSAdd = false>
 __device__ __forceinline__ float dot_sb32_q8_1(
     const uint8_t*  b,
     int             ib32,
@@ -627,9 +640,8 @@ __device__ __forceinline__ float dot_sb32_q8_1(
     const uint32_t* s_u32_lut,
     const uint64_t* s_u64_lut,
     const uint32_t* s_xor,
-    const uint32_t* s_add,
-    const uint8_t*  s_ksigns,
-    const int8_t*   s_iq4nl
+    const int8_t*   s_iq4nl,
+    const uint32_t* s_add = nullptr
 ) {
     const int2 xa = *reinterpret_cast<const int2*>(&qx.q[0]);
     const int2 xb = *reinterpret_cast<const int2*>(&qx.q[2]);
@@ -653,8 +665,8 @@ __device__ __forceinline__ float dot_sb32_q8_1(
             const uint32_t q1 = static_cast<uint32_t>((qs8 >> (16 * l + 8)) & 0xFFu);
             const uint32_t g1 = s_u32_lut[q0 | ((qh << (8 - 2 * l)) & 256u)];
             const uint32_t g2 = s_u32_lut[q1 | ((qh << (7 - 2 * l)) & 256u)];
-            const int32_t w0 = static_cast<int32_t>((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            const int32_t w1 = static_cast<int32_t>((g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+            const int32_t w0 = static_cast<int32_t>(sign_xor_add<UseSAdd>(g1, s_xor, sg & 15u, s_add));
+            const int32_t w1 = static_cast<int32_t>(sign_xor_add<UseSAdd>(g2, s_xor, sg >> 4, s_add));
             dot = rdna4_sdot4(w1, xq[2 * l + 1], rdna4_sdot4(w0, xq[2 * l], dot));
         }
         return (db * xd) * static_cast<float>(dot);
@@ -666,11 +678,11 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         int32_t dot = 0;
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
             const uint32_t q0 = static_cast<uint32_t>((qs8 >> (16 * l)) & 0xFFu);
             const uint32_t q1 = static_cast<uint32_t>((qs8 >> (16 * l + 8)) & 0xFFu);
-            const int32_t w0 = static_cast<int32_t>((s_u32_lut[q0] ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            const int32_t w1 = static_cast<int32_t>((s_u32_lut[q1] ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+            int32_t w0, w1;
+            iq_sign_pair_from_s7((aux32 >> (7 * l)) & 127u,
+                s_u32_lut[q0], s_u32_lut[q1], w0, w1);
             dot = rdna4_sdot4(w1, xq[2 * l + 1], rdna4_sdot4(w0, xq[2 * l], dot));
         }
         return (db * xd) * static_cast<float>(dot);
@@ -686,8 +698,8 @@ __device__ __forceinline__ float dot_sb32_q8_1(
             const uint32_t gidx = ((qs4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
             const uint64_t g64 = s_u64_lut[gidx];
             const uint32_t sg = (sg4 >> (8 * l)) & 0xFFu;
-            const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            const int32_t w0 = static_cast<int32_t>(sign_xor_add<UseSAdd>(static_cast<uint32_t>(g64), s_xor, sg & 15u, s_add));
+            const int32_t w1 = static_cast<int32_t>(sign_xor_add<UseSAdd>(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4, s_add));
             if (l < 2) {
                 dot_lo = rdna4_sdot4(w1, xq[2 * l + 1], rdna4_sdot4(w0, xq[2 * l], dot_lo));
             } else {
@@ -706,9 +718,9 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         for (int l = 0; l < 4; ++l) {
             const uint32_t q = static_cast<uint32_t>((q4 >> (16 * l)) & 0xFFFFu);
             const uint64_t g64 = s_u64_lut[q & 511u];
-            const uint8_t sg = s_ksigns[q >> 9];
-            const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            int32_t w0, w1;
+            iq_sign_pair_from_s7(q >> 9,
+                static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
             if (l < 2) {
                 dot_lo = rdna4_sdot4(w1, xq[2 * l + 1], rdna4_sdot4(w0, xq[2 * l], dot_lo));
             } else {
@@ -727,9 +739,9 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-            const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
-            const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            int32_t w0, w1;
+            iq_sign_pair_from_s7((aux1 >> (7 * l)) & 127u,
+                static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
             dot = rdna4_sdot4(w1, xq[2 * l + 1], rdna4_sdot4(w0, xq[2 * l], dot));
         }
         return (db * xd) * static_cast<float>(dot);
@@ -779,19 +791,21 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_gemv256_4sb_kernel(
     int32_t                      n,
     int32_t                      k
 ) {
-    constexpr bool kNeedsSign = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_IQ4_XS);
+    constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
+    constexpr bool kNeedsLds  = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S || QT == QT_IQ4_XS);
+    constexpr bool kUseSAdd   = (QT == QT_IQ3_S);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
+    __shared__ uint32_t s_add[kUseSAdd ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
+            if constexpr (kUseSAdd) {
+                s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
+            }
         }
     }
     if constexpr (QT == QT_IQ3_XXS) {
@@ -806,9 +820,6 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_gemv256_4sb_kernel(
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -831,7 +842,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_gemv256_4sb_kernel(
     float acc = 0.0f;
     for (int ib = sb_off; ib < n_blocks; ib += 4) {
         const uint8_t* b = wr + static_cast<size_t>(ib) * BLK_BYTES;
-        acc += dot_sb32_q8_1<QT>(b, ib32, xq[ib * 8 + ib32], s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
+        acc += dot_sb32_q8_1<QT, kUseSAdd>(b, ib32, xq[ib * 8 + ib32], s_u32_lut, s_u64_lut, s_xor, s_iq4nl, s_add);
     }
     const float sum = wave32_reduce_sum_q(acc);
     if (lane == 0) y[row] = sum;
@@ -847,18 +858,15 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
     int32_t                      k
 ) {
     constexpr int NTHREADS = WAVES_PER_WG * 32;
-    __shared__ uint32_t s_xor[(QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S) ? 16 : 1];
-    __shared__ uint32_t s_add[(QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S) ? 16 : 1];
-    if constexpr (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S) {
+    __shared__ uint32_t s_xor[(QT == QT_IQ3_S || QT == QT_IQ2_S) ? 16 : 1];
+    if constexpr (QT == QT_IQ3_S || QT == QT_IQ2_S) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
         }
     }
 
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (QT == QT_IQ3_XXS) {
@@ -871,9 +879,6 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
         for (int i = threadIdx.x; i < 512; i += NTHREADS) s_u64_lut[i] = iq2xs_grid[i];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += NTHREADS) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -924,20 +929,19 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
                 const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
                 const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u)];
                 const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u)];
-                const int32_t w0 = static_cast<int32_t>((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-                const int32_t w1 = static_cast<int32_t>((g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+                const int32_t w0 = static_cast<int32_t>(sign_xor_add(g1, s_xor, sg & 15u));
+                const int32_t w1 = static_cast<int32_t>(sign_xor_add(g2, s_xor, sg >> 4));
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(db * xd, static_cast<float>(dot), acc[r]);
             } else if constexpr (QT == QT_IQ3_XXS) {
                 const float d = rd_f16(b);
                 const uint32_t aux32 = rd_u32(b + 66 + 4 * ib32);
                 const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-                const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
                 const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
                 const uint32_t g1 = s_u32_lut[qs2 & 0xFFu];
                 const uint32_t g2 = s_u32_lut[qs2 >> 8];
-                const int32_t w0 = static_cast<int32_t>((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-                const int32_t w1 = static_cast<int32_t>((g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+                int32_t w0, w1;
+                iq_sign_pair_from_s7((aux32 >> (7 * l)) & 127u, g1, g2, w0, w1);
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(db * xd, static_cast<float>(dot), acc[r]);
             } else if constexpr (QT == QT_IQ2_S) {
@@ -948,8 +952,8 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
                     | ((static_cast<uint32_t>(b[66 + ib32]) << (8 - 2 * l)) & 0x300u);
                 const uint64_t g64 = s_u64_lut[gidx];
                 const uint8_t sg = b[34 + 4 * ib32 + l];
-                const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-                const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+                const int32_t w0 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u));
+                const int32_t w1 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4));
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(dl * xd, static_cast<float>(dot), acc[r]);
             } else if constexpr (QT == QT_IQ2_XS) {
@@ -958,9 +962,9 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
                 const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
                 const uint16_t q = rd_u16(b + 2 + 2 * lane);
                 const uint64_t g64 = s_u64_lut[q & 511u];
-                const uint8_t sg = s_ksigns[q >> 9];
-                const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-                const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+                int32_t w0, w1;
+                iq_sign_pair_from_s7(q >> 9,
+                    static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(db * xd, static_cast<float>(dot), acc[r]);
             } else if constexpr (QT == QT_IQ2_XXS) {
@@ -969,9 +973,9 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
                 const uint32_t aux1 = rd_u32(b + 2 + 8 * ib32 + 4);
                 const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
                 const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-                const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
-                const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-                const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+                int32_t w0, w1;
+                iq_sign_pair_from_s7((aux1 >> (7 * l)) & 127u,
+                    static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(db * xd, static_cast<float>(dot), acc[r]);
             } else if constexpr (QT == QT_IQ1_S) {
@@ -2273,14 +2277,11 @@ __device__ __forceinline__ void load_lut_for_qt_256(
     int32_t   qt,
     uint64_t* s_lut64,
     uint32_t* s_xor,
-    uint32_t* s_add,
-    uint8_t*  s_ksigns,
     int8_t*   s_iq4nl
 ) {
     const int tid = threadIdx.x;
-    if (tid < 16) {
+    if ((qt == QT_IQ3_S || qt == QT_IQ2_S) && tid < 16) {
         s_xor[tid] = kSignXor4[tid];
-        s_add[tid] = kSignAdd4[tid];
     }
     uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_lut64);
     int32_t*  s_i32 = reinterpret_cast<int32_t*>(s_lut64);
@@ -2292,7 +2293,6 @@ __device__ __forceinline__ void load_lut_for_qt_256(
             break;
         case QT_IQ3_XXS:
             s_u32[tid] = iq3xxs_grid[tid];
-            if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
             break;
         case QT_IQ3_S:
             s_u32[tid] = iq3s_grid[tid];
@@ -2300,12 +2300,10 @@ __device__ __forceinline__ void load_lut_for_qt_256(
             break;
         case QT_IQ2_XXS:
             s_lut64[tid] = iq2xxs_grid[tid];
-            if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
             break;
         case QT_IQ2_XS:
             s_lut64[tid] = iq2xs_grid[tid];
             s_lut64[tid + 256] = iq2xs_grid[tid + 256];
-            if (tid < 128) s_ksigns[tid] = ksigns_iq2xs[tid];
             break;
         case QT_IQ2_S:
             for (int i = tid; i < 1024; i += 256) s_lut64[i] = iq2s_grid[i];
@@ -2327,8 +2325,6 @@ __device__ __forceinline__ float eval_row_q8_1_uniform(
     int                          lane,
     const uint64_t*              s_lut64,
     const uint32_t*              s_xor,
-    const uint32_t*              s_add,
-    const uint8_t*               s_ksigns,
     const int8_t*                s_iq4nl
 ) {
     const uint32_t* s_u32 = reinterpret_cast<const uint32_t*>(s_lut64);
@@ -2375,23 +2371,23 @@ __device__ __forceinline__ float eval_row_q8_1_uniform(
     switch (qt) {
         case QT_IQ3_S:
             for (int ib = sb_off; ib < n_blocks; ib += 4)
-                acc += dot_sb32_q8_1<QT_IQ3_S>(wr + static_cast<size_t>(ib) * 110, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+                acc += dot_sb32_q8_1<QT_IQ3_S>(wr + static_cast<size_t>(ib) * 110, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_iq4nl);
             break;
         case QT_IQ3_XXS:
             for (int ib = sb_off; ib < n_blocks; ib += 4)
-                acc += dot_sb32_q8_1<QT_IQ3_XXS>(wr + static_cast<size_t>(ib) * 98, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+                acc += dot_sb32_q8_1<QT_IQ3_XXS>(wr + static_cast<size_t>(ib) * 98, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_iq4nl);
             break;
         case QT_IQ2_S:
             for (int ib = sb_off; ib < n_blocks; ib += 4)
-                acc += dot_sb32_q8_1<QT_IQ2_S>(wr + static_cast<size_t>(ib) * 82, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+                acc += dot_sb32_q8_1<QT_IQ2_S>(wr + static_cast<size_t>(ib) * 82, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_iq4nl);
             break;
         case QT_IQ2_XS:
             for (int ib = sb_off; ib < n_blocks; ib += 4)
-                acc += dot_sb32_q8_1<QT_IQ2_XS>(wr + static_cast<size_t>(ib) * 74, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+                acc += dot_sb32_q8_1<QT_IQ2_XS>(wr + static_cast<size_t>(ib) * 74, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_iq4nl);
             break;
         case QT_IQ2_XXS:
             for (int ib = sb_off; ib < n_blocks; ib += 4)
-                acc += dot_sb32_q8_1<QT_IQ2_XXS>(wr + static_cast<size_t>(ib) * 66, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+                acc += dot_sb32_q8_1<QT_IQ2_XXS>(wr + static_cast<size_t>(ib) * 66, sb_ib32, xq[ib * 8 + sb_ib32], s_u32, s_lut64, s_xor, s_iq4nl);
             break;
         case QT_IQ1_S:
             for (int ib = 0; ib < n_blocks; ++ib) {
@@ -2595,8 +2591,6 @@ __global__ __launch_bounds__(256, 4) void glimmer_gemv_qkvg_q8_1_kernel(
 ) {
     __shared__ uint64_t s_lut64[1024];
     __shared__ uint32_t s_xor[16];
-    __shared__ uint32_t s_add[16];
-    __shared__ uint8_t  s_ksigns[128];
     __shared__ int8_t   s_iq4nl[16];
 
     const int wg_q = (n_q + 7) >> 3;
@@ -2617,7 +2611,7 @@ __global__ __launch_bounds__(256, 4) void glimmer_gemv_qkvg_q8_1_kernel(
         bid -= (wg_q + wg_k + wg_v); w = wg; y = yg; qt = qt_g; n = n_g;
     }
 
-    load_lut_for_qt_256(qt, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+    load_lut_for_qt_256(qt, s_lut64, s_xor, s_iq4nl);
     LDS_BARRIER();
 
     const int lane    = threadIdx.x & 31;
@@ -2625,7 +2619,7 @@ __global__ __launch_bounds__(256, 4) void glimmer_gemv_qkvg_q8_1_kernel(
     const int row     = bid * 8 + wave_id;
     if (row >= n) return;
 
-    const float val = eval_row_q8_1_uniform(qt, xq, w, row, k, lane, s_lut64, s_xor, s_add, s_ksigns, s_iq4nl);
+    const float val = eval_row_q8_1_uniform(qt, xq, w, row, k, lane, s_lut64, s_xor, s_iq4nl);
     if (lane == 0) y[row] = val;
 }
 
@@ -2646,8 +2640,6 @@ __device__ __forceinline__ float dot_superblock256_q8_1(
     const uint32_t* s_u32_lut,
     const uint64_t* s_u64_lut,
     const uint32_t* s_xor,
-    const uint32_t* s_add,
-    const uint8_t*  s_ksigns,
     const int8_t*   s_iq4nl
 ) {
     if constexpr (QT == QT_IQ3_S) {
@@ -2659,17 +2651,17 @@ __device__ __forceinline__ float dot_superblock256_q8_1(
         const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
         const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u)];
         const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u)];
-        const int32_t w0 = static_cast<int32_t>((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-        const int32_t w1 = static_cast<int32_t>((g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+        const int32_t w0 = static_cast<int32_t>(sign_xor_add(g1, s_xor, sg & 15u));
+        const int32_t w1 = static_cast<int32_t>(sign_xor_add(g2, s_xor, sg >> 4));
         return (db * xd) * static_cast<float>(rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0)));
     } else if constexpr (QT == QT_IQ3_XXS) {
         const float d = rd_f16(b);
         const uint32_t aux32 = rd_u32(b + 66 + 4 * ib32);
         const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-        const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
         const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
-        const int32_t w0 = static_cast<int32_t>((s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-        const int32_t w1 = static_cast<int32_t>((s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7((aux32 >> (7 * l)) & 127u,
+            s_u32_lut[qs2 & 0xFFu], s_u32_lut[qs2 >> 8], w0, w1);
         return (db * xd) * static_cast<float>(rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0)));
     } else if constexpr (QT == QT_IQ2_S) {
         const float d = rd_f16(b);
@@ -2679,8 +2671,8 @@ __device__ __forceinline__ float dot_superblock256_q8_1(
             | ((static_cast<uint32_t>(b[66 + ib32]) << (8 - 2 * l)) & 0x300u);
         const uint64_t g64 = s_u64_lut[gidx];
         const uint8_t sg = b[34 + 4 * ib32 + l];
-        const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-        const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+        const int32_t w0 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u));
+        const int32_t w1 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4));
         return (dl * xd) * static_cast<float>(rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0)));
     } else if constexpr (QT == QT_IQ2_XS) {
         const float d = rd_f16(b);
@@ -2688,9 +2680,9 @@ __device__ __forceinline__ float dot_superblock256_q8_1(
         const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
         const uint16_t q = rd_u16(b + 2 + 2 * lane);
         const uint64_t g64 = s_u64_lut[q & 511u];
-        const uint8_t sg = s_ksigns[q >> 9];
-        const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-        const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7(q >> 9,
+            static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
         return (db * xd) * static_cast<float>(rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0)));
     } else if constexpr (QT == QT_IQ2_XXS) {
         const float d = rd_f16(b);
@@ -2698,9 +2690,9 @@ __device__ __forceinline__ float dot_superblock256_q8_1(
         const uint32_t aux1 = rd_u32(b + 2 + 8 * ib32 + 4);
         const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
         const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-        const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
-        const int32_t w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-        const int32_t w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7((aux1 >> (7 * l)) & 127u,
+            static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
         return (db * xd) * static_cast<float>(rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0)));
     } else if constexpr (QT == QT_IQ1_S) {
         const float d = rd_f16(b);
@@ -2825,19 +2817,16 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_homo_swiglu_kern
     int32_t                      n_ff,
     int32_t                      k
 ) {
-    constexpr bool kNeedsSign = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_Q2_0 || QT == QT_IQ4_XS);
+    constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
+    constexpr bool kNeedsLds  = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S || QT == QT_Q2_0 || QT == QT_IQ4_XS);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS || QT == QT_Q2_0) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
         }
     }
     if constexpr (QT == QT_Q2_0) {
@@ -2856,9 +2845,6 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_homo_swiglu_kern
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -2908,8 +2894,8 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_homo_swiglu_kern
             const Q81Block& qx = xq[ib * 8 + sb_ib32];
             const uint8_t* bg = wg_row + static_cast<size_t>(ib) * BLK_BYTES;
             const uint8_t* bu = wu_row + static_cast<size_t>(ib) * BLK_BYTES;
-            acc_g += dot_sb32_q8_1<QT>(bg, sb_ib32, qx, s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
-            acc_u += dot_sb32_q8_1<QT>(bu, sb_ib32, qx, s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
+            acc_g += dot_sb32_q8_1<QT>(bg, sb_ib32, qx, s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
+            acc_u += dot_sb32_q8_1<QT>(bu, sb_ib32, qx, s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
         }
     } else {
         for (int ib = 0; ib < n_blocks; ++ib) {
@@ -2922,8 +2908,8 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_homo_swiglu_kern
                 : 0;
             const uint8_t* bg = wg_row + static_cast<size_t>(ib) * BLK_BYTES;
             const uint8_t* bu = wu_row + static_cast<size_t>(ib) * BLK_BYTES;
-            acc_g += dot_superblock256_q8_1<QT>(bg, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
-            acc_u += dot_superblock256_q8_1<QT>(bu, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
+            acc_g += dot_superblock256_q8_1<QT>(bg, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
+            acc_u += dot_superblock256_q8_1<QT>(bu, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
         }
     }
 
@@ -2943,19 +2929,16 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_up_swiglu_kernel
     int32_t                      n_ff,
     int32_t                      k
 ) {
-    constexpr bool kNeedsSign = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_Q2_0 || QT == QT_IQ4_XS);
+    constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
+    constexpr bool kNeedsLds  = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S || QT == QT_Q2_0 || QT == QT_IQ4_XS);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS || QT == QT_Q2_0) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
         }
     }
     if constexpr (QT == QT_Q2_0) {
@@ -2974,9 +2957,6 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_up_swiglu_kernel
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -3016,7 +2996,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_up_swiglu_kernel
         const int sb_ib32 = lane & 7;
         for (int ib = sb_off; ib < n_blocks; ib += 4) {
             const uint8_t* b = wr + static_cast<size_t>(ib) * BLK_BYTES;
-            acc += dot_sb32_q8_1<QT>(b, sb_ib32, xq[ib * 8 + sb_ib32], s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
+            acc += dot_sb32_q8_1<QT>(b, sb_ib32, xq[ib * 8 + sb_ib32], s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
         }
     } else {
         for (int ib = 0; ib < n_blocks; ++ib) {
@@ -3028,7 +3008,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_ffn_up_swiglu_kernel
                 ? rdna4_sdot4(0x01010101, x01.y, rdna4_sdot4(0x01010101, x01.x, 0))
                 : 0;
             const uint8_t* b = wr + static_cast<size_t>(ib) * BLK_BYTES;
-            acc += dot_superblock256_q8_1<QT>(b, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_add, s_ksigns, s_iq4nl);
+            acc += dot_superblock256_q8_1<QT>(b, lane, ib32, l, x01.x, x01.y, xd, xs, sx8_pre, s_u32_lut, s_u64_lut, s_xor, s_iq4nl);
         }
     }
     const float u = wave32_reduce_sum_q(acc);
@@ -3496,19 +3476,16 @@ __global__ __launch_bounds__(256, 4) void dequantize_256_f16_kernel(
     float* __restrict__         dst_scales,
     int64_t                     n_blocks
 ) {
-    constexpr bool kNeedsSign = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_IQ4_XS);
+    constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
+    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_IQ3_XXS || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ4_XS);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
         }
     }
     if constexpr (QT == QT_IQ3_XXS) {
@@ -3523,9 +3500,6 @@ __global__ __launch_bounds__(256, 4) void dequantize_256_f16_kernel(
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -3564,16 +3538,16 @@ __global__ __launch_bounds__(256, 4) void dequantize_256_f16_kernel(
         const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
         const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u)];
         const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u)];
-        unpack_signed_pair((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u], (g2 ^ s_xor[sg >> 4]) + s_add[sg >> 4], db);
+        unpack_signed_pair(sign_xor_add(g1, s_xor, sg & 15u), sign_xor_add(g2, s_xor, sg >> 4), db);
     } else if constexpr (QT == QT_IQ3_XXS) {
         const float d = rd_f16(b);
         const uint32_t aux32 = rd_u32(b + 66 + 4 * ib32);
         const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-        const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
         const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
-        unpack_signed_pair(
-            (s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-            (s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4], db);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7((aux32 >> (7 * l)) & 127u,
+            s_u32_lut[qs2 & 0xFFu], s_u32_lut[qs2 >> 8], w0, w1);
+        unpack_signed_pair(static_cast<uint32_t>(w0), static_cast<uint32_t>(w1), db);
     } else if constexpr (QT == QT_IQ2_S) {
         const float d = rd_f16(b);
         const uint8_t sc = b[74 + ib32];
@@ -3583,28 +3557,28 @@ __global__ __launch_bounds__(256, 4) void dequantize_256_f16_kernel(
         const uint64_t g64 = s_u64_lut[gidx];
         const uint8_t sg = b[34 + 4 * ib32 + l];
         unpack_signed_pair(
-            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], dl);
+            sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u),
+            sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4), dl);
     } else if constexpr (QT == QT_IQ2_XS) {
         const float d = rd_f16(b);
         const uint8_t sc = b[66 + ib32];
         const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
         const uint16_t q = rd_u16(b + 2 + 2 * lane);
         const uint64_t g64 = s_u64_lut[q & 511u];
-        const uint8_t sg = s_ksigns[q >> 9];
-        unpack_signed_pair(
-            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], db);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7(q >> 9,
+            static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
+        unpack_signed_pair(static_cast<uint32_t>(w0), static_cast<uint32_t>(w1), db);
     } else if constexpr (QT == QT_IQ2_XXS) {
         const float d = rd_f16(b);
         const uint32_t aux0 = rd_u32(b + 2 + 8 * ib32);
         const uint32_t aux1 = rd_u32(b + 6 + 8 * ib32);
         const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
         const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-        const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
-        unpack_signed_pair(
-            (static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u],
-            (static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4], db);
+        int32_t w0, w1;
+        iq_sign_pair_from_s7((aux1 >> (7 * l)) & 127u,
+            static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
+        unpack_signed_pair(static_cast<uint32_t>(w0), static_cast<uint32_t>(w1), db);
     } else if constexpr (QT == QT_IQ1_S) {
         const float d = rd_f16(b);
         const uint16_t qh = rd_u16(b + 34 + 2 * ib32);
@@ -3924,19 +3898,16 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch256_kernel(
     int32_t                      n,
     int32_t                      k
 ) {
-    constexpr bool kNeedsSign = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_IQ4_XS);
+    constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
+    constexpr bool kNeedsLds  = (kNeedsSign || QT == QT_IQ3_XXS || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ4_XS);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
-    __shared__ uint32_t s_add[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_u32_lut[(QT == QT_IQ3_XXS) ? 256 : ((QT == QT_IQ3_S) ? 512 : 1)];
     __shared__ uint64_t s_u64_lut[(QT == QT_IQ2_XXS) ? 256 : ((QT == QT_IQ2_XS) ? 512 : ((QT == QT_IQ2_S) ? 1024 : 1))];
-    __shared__ uint8_t  s_ksigns[(QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) ? 128 : 1];
     __shared__ int8_t   s_iq4nl[(QT == QT_IQ4_XS) ? 16 : 1];
 
     if constexpr (kNeedsSign) {
         if (threadIdx.x < 16) {
             s_xor[threadIdx.x] = kSignXor4[threadIdx.x];
-            s_add[threadIdx.x] = kSignAdd4[threadIdx.x];
         }
     }
     if constexpr (QT == QT_IQ3_XXS) {
@@ -3951,9 +3922,6 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch256_kernel(
         s_u64_lut[threadIdx.x + 256] = iq2xs_grid[threadIdx.x + 256];
     } else if constexpr (QT == QT_IQ2_S) {
         for (int i = threadIdx.x; i < 1024; i += 256) s_u64_lut[i] = iq2s_grid[i];
-    }
-    if constexpr (QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ3_XXS) {
-        if (threadIdx.x < 128) s_ksigns[threadIdx.x] = ksigns_iq2xs[threadIdx.x];
     }
     if constexpr (QT == QT_IQ4_XS) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
@@ -3993,16 +3961,15 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch256_kernel(
             const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
             const uint32_t g1 = s_u32_lut[(qs2 & 0xFFu) | ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u)];
             const uint32_t g2 = s_u32_lut[(qs2 >> 8)    | ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u)];
-            w0 = static_cast<int32_t>((g1 ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            w1 = static_cast<int32_t>((g2 ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+            w0 = static_cast<int32_t>(sign_xor_add(g1, s_xor, sg & 15u));
+            w1 = static_cast<int32_t>(sign_xor_add(g2, s_xor, sg >> 4));
         } else if constexpr (QT == QT_IQ3_XXS) {
             const float d = rd_f16(b);
             const uint32_t aux32 = rd_u32(b + 66 + 4 * ib32);
             dl = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-            const uint8_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
             const uint16_t qs2 = rd_u16(b + 2 + 8 * ib32 + 2 * l);
-            w0 = static_cast<int32_t>((s_u32_lut[qs2 & 0xFFu] ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            w1 = static_cast<int32_t>((s_u32_lut[qs2 >> 8]    ^ s_xor[sg >> 4])  + s_add[sg >> 4]);
+            iq_sign_pair_from_s7((aux32 >> (7 * l)) & 127u,
+                s_u32_lut[qs2 & 0xFFu], s_u32_lut[qs2 >> 8], w0, w1);
         } else if constexpr (QT == QT_IQ2_S) {
             const float d = rd_f16(b);
             const uint8_t sc = b[74 + ib32];
@@ -4011,26 +3978,24 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_batch256_kernel(
                 | ((static_cast<uint32_t>(b[66 + ib32]) << (8 - 2 * l)) & 0x300u);
             const uint64_t g64 = s_u64_lut[gidx];
             const uint8_t sg = b[34 + 4 * ib32 + l];
-            w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            w0 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64), s_xor, sg & 15u));
+            w1 = static_cast<int32_t>(sign_xor_add(static_cast<uint32_t>(g64 >> 32), s_xor, sg >> 4));
         } else if constexpr (QT == QT_IQ2_XS) {
             const float d = rd_f16(b);
             const uint8_t sc = b[66 + ib32];
             dl = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
             const uint16_t q = rd_u16(b + 2 + 2 * lane);
             const uint64_t g64 = s_u64_lut[q & 511u];
-            const uint8_t sg = s_ksigns[q >> 9];
-            w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            iq_sign_pair_from_s7(q >> 9,
+                static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
         } else if constexpr (QT == QT_IQ2_XXS) {
             const float d = rd_f16(b);
             const uint32_t aux0 = rd_u32(b + 2 + 8 * ib32);
             const uint32_t aux1 = rd_u32(b + 6 + 8 * ib32);
             dl = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
             const uint64_t g64 = s_u64_lut[(aux0 >> (8 * l)) & 0xFFu];
-            const uint8_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
-            w0 = static_cast<int32_t>((static_cast<uint32_t>(g64) ^ s_xor[sg & 15u]) + s_add[sg & 15u]);
-            w1 = static_cast<int32_t>((static_cast<uint32_t>(g64 >> 32) ^ s_xor[sg >> 4]) + s_add[sg >> 4]);
+            iq_sign_pair_from_s7((aux1 >> (7 * l)) & 127u,
+                static_cast<uint32_t>(g64), static_cast<uint32_t>(g64 >> 32), w0, w1);
         } else if constexpr (QT == QT_IQ1_S) {
             const float d = rd_f16(b);
             const uint16_t qh = rd_u16(b + 34 + 2 * ib32);
@@ -4195,6 +4160,29 @@ int32_t my_hip_matmul_quant_q8_1_batch_f32(
     }
     if (m == 1) {
         return my_hip_matmul_quant_q8_1_f32(x_q8_1, w, y, ggml_type, n, k, stream);
+    }
+    const Q81Block* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (m <= 8) {
+        return dispatch_matmul_quant_q8_1_batch<8>(xq, w, y, ggml_type, m, n, k, s);
+    }
+    return dispatch_matmul_quant_q8_1_batch<16>(xq, w, y, ggml_type, m, n, k, s);
+}
+
+int32_t my_hip_matmul_quant_q8_1_batch_consistent_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* w,
+    float*         y,
+    int32_t        ggml_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+) {
+    const int blk_elems = quant_block_elems(ggml_type);
+    const int blk_bytes = quant_block_bytes(ggml_type);
+    if (blk_bytes <= 0 || m <= 0 || n <= 0 || k <= 0 || (k % blk_elems) != 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
     }
     const Q81Block* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     hipStream_t s = static_cast<hipStream_t>(stream);

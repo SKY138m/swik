@@ -63,6 +63,38 @@ int32_t my_hip_device_info(
     return static_cast<int32_t>(hipSuccess);
 }
 
+int32_t my_hip_device_cu_count(int32_t device_id, int32_t* cu_out) {
+    hipDeviceProp_t prop;
+    hipError_t err = hipGetDeviceProperties(&prop, device_id);
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    if (cu_out) {
+        *cu_out = static_cast<int32_t>(prop.multiProcessorCount);
+    }
+    return static_cast<int32_t>(hipSuccess);
+}
+
+int32_t my_hip_versions(int32_t* runtime_out, int32_t* driver_out) {
+    int rt = 0, drv = 0;
+    hipError_t err = hipRuntimeGetVersion(&rt);
+    if (err == hipSuccess) {
+        err = hipDriverGetVersion(&drv);
+    }
+    if (err == hipSuccess) {
+        if (runtime_out) *runtime_out = rt;
+        if (driver_out) *driver_out = drv;
+    }
+    return static_cast<int32_t>(err);
+}
+
+int32_t my_hip_event_synchronize(void* event) {
+    if (!event) {
+        return static_cast<int32_t>(hipSuccess);
+    }
+    return static_cast<int32_t>(hipEventSynchronize(static_cast<hipEvent_t>(event)));
+}
+
 int32_t my_hip_malloc(void** ptr_out, size_t bytes) {
     return static_cast<int32_t>(hipMalloc(ptr_out, bytes));
 }

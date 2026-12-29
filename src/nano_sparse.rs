@@ -1,0 +1,849 @@
+//! NemoChonk (Nano) sparse-attention support.
+//!
+//! This module starts with the chunked KV cache used by the eight
+//! sparse-attention layers.  Each layer has three independent FP16 caches:
+//! K (256), V (256) and indexer K (128).  Rows are allocated in chunks of
+//! 4096 tokens; the device address of every chunk is written into a small
+//! table so kernels can follow the table instead of a contiguous allocation.
+//!
+//! The cache is lazy: a chunk is allocated only when a token first lands in
+//! it.  This keeps 262K-token capacity within about 2.5 GiB for all eight
+//! layers while allowing short contexts to use only the first chunk per
+//! layer.  FP16 is the default format; the FP8 slot is reserved.
+
+use crate::gpu::{self, DeviceBuf, GpuStream};
+use crate::gguf::GgufFile;
+use crate::glimmer_gpu::GpuQuantMatrix;
+use crate::nano::cpu::NanoCpuModel;
+use crate::nano::config::{KvFormat, NanoConfig};
+use crate::nano::sparse::{
+    PREFILTER_MAX_CANDIDATES, PREFILTER_MIN_CONTEXT, PREFILTER_STRIDE,
+};
+use half::f16;
+
+pub const SPARSE_KV_CHUNK: usize = 4096;
+pub const SPARSE_KEY_DIM: usize = 256;
+pub const SPARSE_VALUE_DIM: usize = 256;
+pub const SPARSE_INDEXER_DIM: usize = 128;
+
+/// One sparse-attention layer's chunked FP16 cache.
+pub struct SparseKvLayerCache {
+    key_length: usize,
+    value_length: usize,
+    indexer_length: usize,
+    chunk_size: usize,
+    max_tokens: usize,
+    max_chunks: usize,
+    format: KvFormat,
+    tokens: usize,
+    k_chunks: Vec<DeviceBuf<u16>>,
+    v_chunks: Vec<DeviceBuf<u16>>,
+    idx_chunks: Vec<DeviceBuf<u16>>,
+    k_table: DeviceBuf<u64>,
+    v_table: DeviceBuf<u64>,
+    idx_table: DeviceBuf<u64>,
+}
+
+impl SparseKvLayerCache {
+    pub fn new(
+        key_length: usize,
+        value_length: usize,
+        indexer_length: usize,
+        max_tokens: usize,
+        format: KvFormat,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        if key_length != SPARSE_KEY_DIM
+            || value_length != SPARSE_VALUE_DIM
+            || indexer_length != SPARSE_INDEXER_DIM
+        {
+            return Err(format!(
+                "unsupported sparse cache widths: key={key_length}, value={value_length}, indexer={indexer_length}"
+            ));
+        }
+        if format != KvFormat::F16 {
+            return Err(
+                "FP8 sparse KV cache is reserved but not implemented yet; use F16".into(),
+            );
+        }
+        if max_tokens == 0 {
+            return Err("sparse KV capacity must be positive".into());
+        }
+        let chunk_size = SPARSE_KV_CHUNK;
+        let max_chunks = max_tokens.div_ceil(chunk_size);
+        let zero_table = vec![0u64; max_chunks];
+        Ok(Self {
+            key_length,
+            value_length,
+            indexer_length,
+            chunk_size,
+            max_tokens,
+            max_chunks,
+            format,
+            tokens: 0,
+            k_chunks: Vec::new(),
+            v_chunks: Vec::new(),
+            idx_chunks: Vec::new(),
+            k_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
+            v_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
+            idx_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
+        })
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.k_chunks.len()
+    }
+
+    pub fn format(&self) -> KvFormat {
+        self.format
+    }
+
+    pub fn k_table(&self) -> &DeviceBuf<u64> {
+        &self.k_table
+    }
+
+    pub fn v_table(&self) -> &DeviceBuf<u64> {
+        &self.v_table
+    }
+
+    pub fn idx_table(&self) -> &DeviceBuf<u64> {
+        &self.idx_table
+    }
+
+    fn ensure_chunks(&mut self, need_tokens: usize, stream: &GpuStream) -> Result<(), String> {
+        if need_tokens > self.max_tokens {
+            return Err(format!(
+                "sparse cache capacity {need_tokens} exceeds allocated {} tokens",
+                self.max_tokens
+            ));
+        }
+        let need_chunks = need_tokens.div_ceil(self.chunk_size);
+        if need_chunks > self.max_chunks {
+            return Err(format!(
+                "sparse cache needs {need_chunks} chunks, table has {}",
+                self.max_chunks
+            ));
+        }
+        if need_chunks <= self.k_chunks.len() {
+            return Ok(());
+        }
+        for _ in self.k_chunks.len()..need_chunks {
+            self.k_chunks
+                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.key_length)?);
+            self.v_chunks
+                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.value_length)?);
+            self.idx_chunks
+                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.indexer_length)?);
+        }
+
+        let mut k_host = vec![0u64; self.max_chunks];
+        let mut v_host = vec![0u64; self.max_chunks];
+        let mut idx_host = vec![0u64; self.max_chunks];
+        for i in 0..self.k_chunks.len() {
+            k_host[i] = self.k_chunks[i].device_ptr() as u64;
+            v_host[i] = self.v_chunks[i].device_ptr() as u64;
+            idx_host[i] = self.idx_chunks[i].device_ptr() as u64;
+        }
+        self.k_table.copy_from_host(&k_host, Some(stream))?;
+        self.v_table.copy_from_host(&v_host, Some(stream))?;
+        self.idx_table.copy_from_host(&idx_host, Some(stream))?;
+        Ok(())
+    }
+
+    /// Append `t` tokens.  `k`, `v` and `idx_k` are FP32 device rows, each
+    /// `[t, width]`.  `idx_k` must already be the LayerNormed indexer key.
+    /// The kernel rounds them to FP16 and stores them at the absolute token
+    /// positions `self.tokens .. self.tokens + t`.
+    pub fn append_device(
+        &mut self,
+        k: &DeviceBuf<f32>,
+        v: &DeviceBuf<f32>,
+        idx_k: &DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if k.len() % self.key_length != 0
+            || v.len() != (k.len() / self.key_length) * self.value_length
+            || idx_k.len() != (k.len() / self.key_length) * self.indexer_length
+        {
+            return Err("sparse cache append rows have mismatched widths".into());
+        }
+        let t = k.len() / self.key_length;
+        if t == 0 {
+            return Err("sparse cache append received no tokens".into());
+        }
+        let new_tokens = self
+            .tokens
+            .checked_add(t)
+            .ok_or("sparse cache token count overflow")?;
+        self.ensure_chunks(new_tokens, stream)?;
+        gpu::nano_sparse_store_kv_f16(
+            k,
+            v,
+            idx_k,
+            &self.k_table,
+            &self.v_table,
+            &self.idx_table,
+            self.tokens,
+            t,
+            self.chunk_size,
+            Some(stream),
+        )?;
+        self.tokens = new_tokens;
+        Ok(())
+    }
+
+    /// Read one token's raw FP16 Q-word for a cache kind.  This copies the
+    /// whole chunk and is intended for checks, not the hot path.
+    fn read_token_raw(
+        &self,
+        chunks: &[DeviceBuf<u16>],
+        width: usize,
+        token: usize,
+        stream: &GpuStream,
+    ) -> Result<Vec<u16>, String> {
+        if token >= self.tokens {
+            return Err(format!(
+                "sparse cache token {token} is outside {} stored tokens",
+                self.tokens
+            ));
+        }
+        let chunk = token / self.chunk_size;
+        let off = token - chunk * self.chunk_size;
+        let raw = chunks
+            .get(chunk)
+            .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?
+            .to_vec(Some(stream))?;
+        Ok(raw[off * width..(off + 1) * width].to_vec())
+    }
+
+    pub fn read_k_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
+        self.read_token_raw(&self.k_chunks, self.key_length, token, stream)
+    }
+
+    pub fn read_v_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
+        self.read_token_raw(&self.v_chunks, self.value_length, token, stream)
+    }
+
+    pub fn read_idx_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
+        self.read_token_raw(&self.idx_chunks, self.indexer_length, token, stream)
+    }
+
+    pub fn read_k(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        Ok(self
+            .read_k_raw(token, stream)?
+            .into_iter()
+            .map(|bits| f16::from_bits(bits).to_f32())
+            .collect())
+    }
+
+    pub fn read_v(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        Ok(self
+            .read_v_raw(token, stream)?
+            .into_iter()
+            .map(|bits| f16::from_bits(bits).to_f32())
+            .collect())
+    }
+
+    pub fn read_idx(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        Ok(self
+            .read_idx_raw(token, stream)?
+            .into_iter()
+            .map(|bits| f16::from_bits(bits).to_f32())
+            .collect())
+    }
+}
+
+/// Sparse-attention KV caches for all sparse layers of a model.
+pub struct SparseKvCache {
+    pub cfg: NanoConfig,
+    pub layers: Vec<Option<SparseKvLayerCache>>,
+    pub max_tokens: usize,
+    pub format: KvFormat,
+}
+
+impl SparseKvCache {
+    pub fn new(
+        cfg: &NanoConfig,
+        max_tokens: usize,
+        format: KvFormat,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            if cfg.is_gdp(il) {
+                layers.push(None);
+            } else {
+                layers.push(Some(SparseKvLayerCache::new(
+                    cfg.key_length,
+                    cfg.value_length,
+                    cfg.indexer_head_size,
+                    max_tokens,
+                    format,
+                    stream,
+                )?));
+            }
+        }
+        Ok(Self {
+            cfg: cfg.clone(),
+            layers,
+            max_tokens,
+            format,
+        })
+    }
+
+    pub fn layer(&self, layer: usize) -> Option<&SparseKvLayerCache> {
+        self.layers.get(layer).and_then(|l| l.as_ref())
+    }
+
+    pub fn layer_mut(&mut self, layer: usize) -> Option<&mut SparseKvLayerCache> {
+        self.layers.get_mut(layer).and_then(|l| l.as_mut())
+    }
+
+    /// Token count of the first sparse layer.  Callers append the same tokens
+    /// to every layer, so all caches agree.
+    pub fn tokens(&self) -> usize {
+        self.layers
+            .iter()
+            .flatten()
+            .next()
+            .map(|l| l.tokens())
+            .unwrap_or(0)
+    }
+}
+
+struct NanoSparseLayer {
+    q: GpuQuantMatrix,
+    k: GpuQuantMatrix,
+    v: GpuQuantMatrix,
+    output: GpuQuantMatrix,
+    idx_k: GpuQuantMatrix,
+    idx_q_b: GpuQuantMatrix,
+    idx_proj: DeviceBuf<f32>,
+    idx_k_norm_w: DeviceBuf<f32>,
+    idx_k_norm_b: DeviceBuf<f32>,
+    idx_q_norm_w: DeviceBuf<f32>,
+    idx_q_norm_b: DeviceBuf<f32>,
+}
+
+pub struct NanoSparseModel {
+    pub cfg: NanoConfig,
+    layers: Vec<Option<NanoSparseLayer>>,
+    indexer_scale: f32,
+    attention_scale: f32,
+}
+
+fn load_vec(
+    gguf: &GgufFile,
+    name: &str,
+    stream: &GpuStream,
+) -> Result<DeviceBuf<f32>, String> {
+    let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
+    DeviceBuf::from_slice(&values, Some(stream))
+}
+
+fn load_matrix(
+    gguf: &GgufFile,
+    name: &str,
+    stream: &GpuStream,
+) -> Result<GpuQuantMatrix, String> {
+    GpuQuantMatrix::upload(gguf, name, stream)
+}
+
+fn check_len(name: &str, got: usize, want: usize) -> Result<(), String> {
+    if got != want {
+        return Err(format!("{name}: expected {want} values, got {got}"));
+    }
+    Ok(())
+}
+
+fn check_shape(
+    name: &str,
+    matrix: &GpuQuantMatrix,
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    if matrix.rows != rows || matrix.cols != cols {
+        return Err(format!(
+            "{name}: expected shape [{rows} x {cols}], got [{} x {}]",
+            matrix.rows, matrix.cols
+        ));
+    }
+    Ok(())
+}
+
+/// Diagnostic outputs of one sparse layer call.  `k`/`v`/`idx_k` are the F32
+/// projection/normalization values before the cache stores them in FP16.
+pub struct SparseForwardDebug {
+    pub q: DeviceBuf<f32>,
+    pub k: DeviceBuf<f32>,
+    pub v: DeviceBuf<f32>,
+    pub idx_k_raw: DeviceBuf<f32>,
+    pub idx_k: DeviceBuf<f32>,
+    pub idx_q_norm: Option<DeviceBuf<f32>>,
+    pub idx_q: Option<DeviceBuf<f32>>,
+    pub idx_w: Option<DeviceBuf<f32>>,
+    pub scores: Option<DeviceBuf<f32>>,
+    pub selected: DeviceBuf<u32>,
+    pub n_selected: Vec<i32>,
+    pub attn_out: DeviceBuf<f32>,
+    pub update: DeviceBuf<f32>,
+}
+
+impl NanoSparseModel {
+    pub fn from_cpu(cpu: &NanoCpuModel, stream: &GpuStream) -> Result<Self, String> {
+        let cfg = cpu.cfg.clone();
+        let e = cfg.n_embd;
+        if cfg.key_length != SPARSE_KEY_DIM
+            || cfg.value_length != SPARSE_VALUE_DIM
+            || cfg.indexer_head_size != SPARSE_INDEXER_DIM
+            || cfg.indexer_n_head != 4
+            || cfg.indexer_top_k != 2048
+        {
+            return Err(format!(
+                "unsupported sparse attention dimensions: key={}, value={}, indexer={}x{}, top_k={}",
+                cfg.key_length,
+                cfg.value_length,
+                cfg.indexer_n_head,
+                cfg.indexer_head_size,
+                cfg.indexer_top_k
+            ));
+        }
+        let gguf = &cpu.gguf;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            if cfg.is_gdp(il) {
+                layers.push(None);
+                continue;
+            }
+            if cfg.n_head_kv[il] != 1 {
+                return Err(format!(
+                    "sparse layer {il} has {} KV heads, expected 1",
+                    cfg.n_head_kv[il]
+                ));
+            }
+            let q = load_matrix(gguf, &format!("blk.{il}.attn_q.weight"), stream)?;
+            let k = load_matrix(gguf, &format!("blk.{il}.attn_k.weight"), stream)?;
+            let v = load_matrix(gguf, &format!("blk.{il}.attn_v.weight"), stream)?;
+            let output =
+                load_matrix(gguf, &format!("blk.{il}.attn_output.weight"), stream)?;
+            let idx_k =
+                load_matrix(gguf, &format!("blk.{il}.indexer.attn_k.weight"), stream)?;
+            let idx_q_b = load_matrix(
+                gguf,
+                &format!("blk.{il}.indexer.attn_q_b.weight"),
+                stream,
+            )?;
+
+            check_shape(
+                &format!("blk.{il}.attn_q.weight"),
+                &q,
+                cfg.n_head * cfg.key_length,
+                e,
+            )?;
+            check_shape(
+                &format!("blk.{il}.attn_k.weight"),
+                &k,
+                cfg.key_length,
+                e,
+            )?;
+            check_shape(
+                &format!("blk.{il}.attn_v.weight"),
+                &v,
+                cfg.value_length,
+                e,
+            )?;
+            check_shape(
+                &format!("blk.{il}.attn_output.weight"),
+                &output,
+                e,
+                cfg.n_head * cfg.value_length,
+            )?;
+            check_shape(
+                &format!("blk.{il}.indexer.attn_k.weight"),
+                &idx_k,
+                cfg.indexer_head_size,
+                e,
+            )?;
+            check_shape(
+                &format!("blk.{il}.indexer.attn_q_b.weight"),
+                &idx_q_b,
+                cfg.indexer_head_size * cfg.indexer_n_head,
+                e,
+            )?;
+
+            let (_, idx_proj) = crate::tensor::load_tensor_f32(
+                gguf,
+                &format!("blk.{il}.indexer.proj.weight"),
+            )?;
+            check_len(
+                &format!("blk.{il}.indexer.proj.weight"),
+                idx_proj.len(),
+                cfg.indexer_n_head * e,
+            )?;
+            let idx_proj = DeviceBuf::from_slice(&idx_proj, Some(stream))?;
+
+            let idx_k_norm_w =
+                load_vec(gguf, &format!("blk.{il}.indexer.k_norm.weight"), stream)?;
+            let idx_k_norm_b =
+                load_vec(gguf, &format!("blk.{il}.indexer.k_norm.bias"), stream)?;
+            let idx_q_norm_w =
+                load_vec(gguf, &format!("blk.{il}.indexer.q_norm.weight"), stream)?;
+            let idx_q_norm_b =
+                load_vec(gguf, &format!("blk.{il}.indexer.q_norm.bias"), stream)?;
+            check_len(
+                &format!("blk.{il}.indexer.k_norm.weight"),
+                idx_k_norm_w.len(),
+                cfg.indexer_head_size,
+            )?;
+            check_len(
+                &format!("blk.{il}.indexer.k_norm.bias"),
+                idx_k_norm_b.len(),
+                cfg.indexer_head_size,
+            )?;
+            check_len(
+                &format!("blk.{il}.indexer.q_norm.weight"),
+                idx_q_norm_w.len(),
+                e,
+            )?;
+            check_len(
+                &format!("blk.{il}.indexer.q_norm.bias"),
+                idx_q_norm_b.len(),
+                e,
+            )?;
+
+            layers.push(Some(NanoSparseLayer {
+                q,
+                k,
+                v,
+                output,
+                idx_k,
+                idx_q_b,
+                idx_proj,
+                idx_k_norm_w,
+                idx_k_norm_b,
+                idx_q_norm_w,
+                idx_q_norm_b,
+            }));
+        }
+
+        let indexer_scale =
+            1.0 / ((cfg.indexer_n_head * cfg.indexer_head_size) as f32).sqrt();
+        let attention_scale = 1.0 / (cfg.key_length as f32).sqrt();
+        Ok(Self {
+            cfg,
+            layers,
+            indexer_scale,
+            attention_scale,
+        })
+    }
+
+    fn quant_matmul(
+        &self,
+        x: &DeviceBuf<f32>,
+        w: &GpuQuantMatrix,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        if m == 0
+            || k % 32 != 0
+            || x.len() < m * k
+            || w.rows != n
+            || w.cols != k
+        {
+            return Err(format!(
+                "sparse quant_matmul size mismatch (m={m}, n={n}, k={k})"
+            ));
+        }
+        let mut x_q8 = DeviceBuf::<u8>::alloc(m * (k / 32) * 40)?;
+        gpu::quantize_q8_1_f32(x, &mut x_q8, m * k, Some(stream))?;
+        let mut y = DeviceBuf::<f32>::alloc(m * n)?;
+        gpu::matmul_quant_q8_1_batch_consistent_f32(
+            &x_q8,
+            &w.data,
+            &mut y,
+            w.exec_type,
+            m,
+            n,
+            k,
+            Some(stream),
+        )?;
+        Ok(y)
+    }
+
+    fn forward_all(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        force_indexer: bool,
+        stream: &GpuStream,
+    ) -> Result<SparseForwardDebug, String> {
+        let l = self
+            .layers
+            .get(layer)
+            .and_then(|l| l.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a sparse-attention layer"))?;
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let kd = cfg.key_length;
+        let vd = cfg.value_length;
+        let idx_heads = cfg.indexer_n_head;
+        let idx_dim = cfg.indexer_head_size;
+        let top_k = cfg.indexer_top_k;
+        if t == 0 || t > 8 {
+            return Err(format!("sparse layer expects 1..8 tokens, got {t}"));
+        }
+        if x.len() < t * e {
+            return Err("sparse layer input has too few tokens".into());
+        }
+        let first_pos = cache.tokens();
+        let n_total = first_pos
+            .checked_add(t)
+            .ok_or("sparse layer token count overflow")?;
+        if n_total > cache.max_tokens() {
+            return Err(format!(
+                "sparse layer needs {n_total} cache tokens, capacity is {}",
+                cache.max_tokens()
+            ));
+        }
+        if n_total > cfg.context_length {
+            return Err(format!(
+                "sparse layer context {n_total} exceeds model context {}",
+                cfg.context_length
+            ));
+        }
+
+        let q = self.quant_matmul(x, &l.q, t, n_head * kd, e, stream)?;
+        let k = self.quant_matmul(x, &l.k, t, kd, e, stream)?;
+        let v = self.quant_matmul(x, &l.v, t, vd, e, stream)?;
+
+        let idx_k_raw = self.quant_matmul(x, &l.idx_k, t, idx_dim, e, stream)?;
+        let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        gpu::nano_sparse_layernorm_f32(
+            &idx_k_raw,
+            &l.idx_k_norm_w,
+            &l.idx_k_norm_b,
+            &mut idx_k,
+            t,
+            idx_dim,
+            cfg.layer_norm_eps,
+            Some(stream),
+        )?;
+        cache.append_device(&k, &v, &idx_k, stream)?;
+        if cache.tokens() != n_total {
+            return Err("sparse cache did not advance by the requested tokens".into());
+        }
+
+        let indexer_active = n_total > top_k;
+        let compute_indexer = indexer_active || force_indexer;
+        let any_dense = first_pos + 1 <= top_k;
+        let mut selected = DeviceBuf::<u32>::alloc(t * top_k)?;
+        let mut idx_q_norm = None;
+        let mut idx_q = None;
+        let mut idx_w = None;
+        let mut scores = None;
+        if compute_indexer {
+            let mut q_norm = DeviceBuf::<f32>::alloc(t * e)?;
+            gpu::nano_sparse_layernorm_f32(
+                x,
+                &l.idx_q_norm_w,
+                &l.idx_q_norm_b,
+                &mut q_norm,
+                t,
+                e,
+                cfg.layer_norm_eps,
+                Some(stream),
+            )?;
+            let iq = self.quant_matmul(
+                &q_norm,
+                &l.idx_q_b,
+                t,
+                idx_heads * idx_dim,
+                e,
+                stream,
+            )?;
+            let mut iw = DeviceBuf::<f32>::alloc(t * idx_heads)?;
+            gpu::matmul_f32(x, &l.idx_proj, &mut iw, t, idx_heads, e, Some(stream))?;
+            let mut s = DeviceBuf::<f32>::alloc(t * n_total)?;
+            gpu::nano_sparse_indexer_scores_f32(
+                &iq,
+                &iw,
+                cache.idx_table(),
+                &mut s,
+                t,
+                n_total,
+                n_total,
+                cache.chunk_size(),
+                self.indexer_scale,
+                Some(stream),
+            )?;
+            idx_q_norm = Some(q_norm);
+            idx_q = Some(iq);
+            idx_w = Some(iw);
+            scores = Some(s);
+        }
+
+        let allowed_host: Option<Vec<i32>> = if t > 1 {
+            Some((0..t).map(|i| (first_pos + i + 1) as i32).collect())
+        } else {
+            None
+        };
+        let selected_counts_host: Option<Vec<i32>> = if t > 1 {
+            Some(
+                (0..t)
+                    .map(|i| ((first_pos + i + 1).min(top_k)) as i32)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let allowed_dev = match &allowed_host {
+            Some(values) => Some(DeviceBuf::from_slice(values, Some(stream))?),
+            None => None,
+        };
+        let nsel_dev = match &selected_counts_host {
+            Some(values) => Some(DeviceBuf::from_slice(values, Some(stream))?),
+            None => None,
+        };
+        let n_allowed_ref = allowed_dev.as_ref();
+        let nsel_ref = nsel_dev.as_ref();
+        let fixed_n = if t == 1 { n_total } else { 0 };
+        let fixed_n_selected = if t == 1 {
+            n_total.min(top_k)
+        } else {
+            0
+        };
+
+        let mut _candidate_keys_keep: Option<DeviceBuf<u64>> = None;
+        if indexer_active {
+            let scores_ref = scores.as_ref().ok_or("sparse top-k scores are missing")?;
+            if first_pos + 1 > PREFILTER_MIN_CONTEXT {
+                let capacity = PREFILTER_MAX_CANDIDATES;
+                let mut candidate_keys = DeviceBuf::<u64>::alloc(t * capacity)?;
+                gpu::nano_sparse_topk_prefilter_f32(
+                    scores_ref,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut candidate_keys,
+                    capacity,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    PREFILTER_STRIDE,
+                    None,
+                    Some(stream),
+                )?;
+                _candidate_keys_keep = Some(candidate_keys);
+            } else {
+                gpu::nano_sparse_topk_f32(
+                    scores_ref,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            }
+        }
+        if any_dense {
+            gpu::nano_sparse_fill_dense_indices_u32(
+                n_allowed_ref,
+                fixed_n,
+                &mut selected,
+                t,
+                top_k,
+                top_k,
+                Some(stream),
+            )?;
+        }
+
+        let mut attn_out = DeviceBuf::<f32>::alloc(t * n_head * vd)?;
+        gpu::nano_sparse_attention_f32(
+            &q,
+            &selected,
+            nsel_ref,
+            fixed_n_selected,
+            cache.k_table(),
+            cache.v_table(),
+            &mut attn_out,
+            t,
+            n_head,
+            top_k,
+            cache.chunk_size(),
+            self.attention_scale,
+            Some(stream),
+        )?;
+        let update = self.quant_matmul(
+            &attn_out,
+            &l.output,
+            t,
+            e,
+            n_head * vd,
+            stream,
+        )?;
+        let n_selected = match &selected_counts_host {
+            Some(values) => values.clone(),
+            None => vec![fixed_n_selected as i32],
+        };
+        Ok(SparseForwardDebug {
+            q,
+            k,
+            v,
+            idx_k_raw,
+            idx_k,
+            idx_q_norm,
+            idx_q,
+            idx_w,
+            scores,
+            selected,
+            n_selected,
+            attn_out,
+            update,
+        })
+    }
+
+    /// Run one sparse layer for `t` tokens and return only the layer update.
+    pub fn forward(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let all = self.forward_all(layer, x, t, cache, false, stream)?;
+        Ok(all.update)
+    }
+
+    /// Run one sparse layer and retain its intermediate tensors for checks.
+    /// This computes the indexer even while the context is at most top_k.
+    pub fn forward_debug(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<SparseForwardDebug, String> {
+        self.forward_all(layer, x, t, cache, true, stream)
+    }
+}

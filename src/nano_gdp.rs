@@ -1,0 +1,956 @@
+//! NemoChonk (Nano) GPU GDP (Gated DeltaProduct) layers.
+//!
+//! A GDP layer has `h` heads, each with a 128x128 state, three Householder
+//! steps per token, and a causal conv of length 4 in front.  The CPU reference
+//! is `src/nano/cpu.rs::gdp_layer`; this module mirrors its buffers and
+//! arithmetic through `hip/nano_gdp.hip`.
+//!
+//! Three drivers use the same kernels so their outputs are bitwise equal:
+//!   * decode: one token, state and conv updated in place;
+//!   * verify: 2..8 tokens applied to scratch state/conv, followed by a
+//!     `commit_prefix(k)` call that replays only the accepted prefix on the
+//!     real state;
+//!   * long batch: many tokens in one call, with state rows resident in
+//!     registers for the whole token loop.
+//!
+//! The state and conv tail are f32 here, matching the CPU reference.  The
+//! 768 KiB/layer figure in the design notes is the FP16 accounting of the
+//! 128x128 state; v is only 64 wide and is padded to 128 for the square state
+//! kernel, as in llama.cpp's Gated DeltaNet graph.
+
+#[cfg(feature = "hip")]
+use crate::gguf::GgufFile;
+#[cfg(feature = "hip")]
+use crate::glimmer_gpu::GpuQuantMatrix;
+#[cfg(feature = "hip")]
+use crate::gpu::{self, DeviceBuf, GpuStream};
+#[cfg(feature = "hip")]
+use crate::nano::config::{NanoConfig, GDP_HOUSEHOLDER_COUNT};
+#[cfg(feature = "hip")]
+use crate::nano::cpu::NanoCpuModel;
+
+const GDP_D: usize = 128;
+const GDP_DV: usize = 64;
+const GDP_R: usize = 3;
+const GDP_KERNEL: usize = 4;
+const GDP_L2_EPS: f32 = 1e-6;
+
+pub struct NanoGdpLayer {
+    pub q: GpuQuantMatrix,
+    pub k: GpuQuantMatrix,
+    pub v: GpuQuantMatrix,
+    pub gate: GpuQuantMatrix,
+    pub output: GpuQuantMatrix,
+    pub beta: GpuQuantMatrix,
+    pub alpha: GpuQuantMatrix,
+    pub conv_w: DeviceBuf<f32>,
+    pub a: DeviceBuf<f32>,
+    pub dt_b: DeviceBuf<f32>,
+    pub ssm_norm: DeviceBuf<f32>,
+}
+
+pub struct NanoGdpModel {
+    pub cfg: NanoConfig,
+    pub layers: Vec<Option<NanoGdpLayer>>,
+    pub h: usize,
+    pub d: usize,
+    pub dv: usize,
+    pub r: usize,
+    pub kernel: usize,
+    pub channels: usize,
+}
+
+/// One GDP layer's device state.  Only the 64 observable state rows are stored
+/// (768 KiB f32 for 24 heads); the CPU/ggml square state has 64 further padding
+/// rows that the q read-out never touches.  Verification scratch lives in the
+/// verification plan, not in every resident layer.  A failed mutation can leave
+/// `state`/`conv` partially advanced; treat the layer state as invalid and
+/// reload or rebuild it after a kernel error.
+pub struct GdpLayerState {
+    pub state: DeviceBuf<f32>,
+    pub conv: DeviceBuf<f32>,
+    version: u64,
+}
+
+impl GdpLayerState {
+    pub fn new_zeroed(
+        h: usize,
+        kernel: usize,
+        channels: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        let state_n = h * GDP_DV * GDP_D;
+        let conv_n = (kernel - 1) * channels;
+        Ok(Self {
+            state: DeviceBuf::from_slice(&vec![0.0f32; state_n], Some(stream))?,
+            conv: DeviceBuf::from_slice(&vec![0.0f32; conv_n], Some(stream))?,
+            version: 0,
+        })
+    }
+
+    pub fn load_state(
+        &mut self,
+        state: &[f32],
+        conv: &[f32],
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if state.len() != self.state.len() || conv.len() != self.conv.len() {
+            return Err(format!(
+                "GDP state/conv size mismatch: state {} vs {}, conv {} vs {}",
+                state.len(),
+                self.state.len(),
+                conv.len(),
+                self.conv.len()
+            ));
+        }
+        self.state.copy_from_host(state, Some(stream))?;
+        self.conv.copy_from_host(conv, Some(stream))?;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn read_state(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        self.state.to_vec(Some(stream))
+    }
+
+    pub fn read_conv(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        self.conv.to_vec(Some(stream))
+    }
+
+}
+
+struct GdpProjections {
+    q_raw: DeviceBuf<f32>,
+    k_raw: DeviceBuf<f32>,
+    v_raw: DeviceBuf<f32>,
+    gate: DeviceBuf<f32>,
+    beta_lin: DeviceBuf<f32>,
+    alpha_lin: DeviceBuf<f32>,
+}
+
+struct GdpPrepared {
+    q_norm: DeviceBuf<f32>,
+    k_norm: DeviceBuf<f32>,
+    v: DeviceBuf<f32>,
+    beta: DeviceBuf<f32>,
+    g: DeviceBuf<f32>,
+}
+
+/// Result of `prepare_verify`.  `updates` holds the tentative layer updates for
+/// all tokens; committing a prefix updates the real state only and does not
+/// modify these tentative updates.
+pub struct GdpVerifyPlan {
+    pub tokens: usize,
+    pub updates: DeviceBuf<f32>,
+    q_raw: DeviceBuf<f32>,
+    k_raw: DeviceBuf<f32>,
+    v_raw: DeviceBuf<f32>,
+    beta_lin: DeviceBuf<f32>,
+    alpha_lin: DeviceBuf<f32>,
+    prepared: GdpPrepared,
+    gdp_out: DeviceBuf<f32>,
+    scratch_state: DeviceBuf<f32>,
+    scratch_conv: DeviceBuf<f32>,
+    committed: bool,
+    state_version: u64,
+}
+
+impl GdpVerifyPlan {
+    pub fn read_scratch_state(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        self.scratch_state.to_vec(Some(stream))
+    }
+
+    pub fn read_scratch_conv(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
+        self.scratch_conv.to_vec(Some(stream))
+    }
+}
+
+/// Intermediates of one GDP token, exposed for diagnostics.
+pub struct GdpDebug {
+    pub q_raw: DeviceBuf<f32>,
+    pub k_raw: DeviceBuf<f32>,
+    pub v_raw: DeviceBuf<f32>,
+    pub beta_lin: DeviceBuf<f32>,
+    pub alpha_lin: DeviceBuf<f32>,
+    pub q_norm: DeviceBuf<f32>,
+    pub k_norm: DeviceBuf<f32>,
+    pub v: DeviceBuf<f32>,
+    pub beta: DeviceBuf<f32>,
+    pub g: DeviceBuf<f32>,
+}
+
+/// One token's GDP output stages, exposed for diagnostics.
+pub struct GdpDebugToken {
+    pub gate: DeviceBuf<f32>,
+    pub gdp_out: DeviceBuf<f32>,
+    pub gated: DeviceBuf<f32>,
+    pub update: DeviceBuf<f32>,
+}
+
+fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
+    let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
+    DeviceBuf::from_slice(&values, Some(stream))
+}
+
+fn load_matrix(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<GpuQuantMatrix, String> {
+    GpuQuantMatrix::upload(gguf, name, stream)
+}
+
+fn check_len(name: &str, got: usize, want: usize) -> Result<(), String> {
+    if got != want {
+        return Err(format!("{name}: expected {want} values, got {got}"));
+    }
+    Ok(())
+}
+
+fn check_shape(name: &str, matrix: &GpuQuantMatrix, rows: usize, cols: usize) -> Result<(), String> {
+    if matrix.rows != rows || matrix.cols != cols {
+        return Err(format!(
+            "{name}: expected shape [{rows} x {cols}], got [{} x {}]",
+            matrix.rows, matrix.cols
+        ));
+    }
+    Ok(())
+}
+
+impl NanoGdpModel {
+    pub fn from_cpu(cpu: &NanoCpuModel, stream: &GpuStream) -> Result<Self, String> {
+        let cfg = cpu.cfg.clone();
+        let h = cfg.ssm_group_count;
+        let d = cfg.ssm_state_size;
+        let dv = cfg.ssm_inner_size / h;
+        let r = GDP_HOUSEHOLDER_COUNT;
+        let kernel = cfg.ssm_conv_kernel;
+        if d != GDP_D || dv != GDP_DV || r != GDP_R || kernel != GDP_KERNEL {
+            return Err(format!(
+                "unsupported GDP dimensions: d={d}, dv={dv}, r={r}, kernel={kernel}"
+            ));
+        }
+        let channels = h * (d + r * (d + dv));
+        let e = cfg.n_embd;
+        let gguf = &cpu.gguf;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            if !cfg.is_gdp(il) {
+                layers.push(None);
+                continue;
+            }
+            let q = load_matrix(gguf, &format!("blk.{il}.attn_q.weight"), stream)?;
+            let k = load_matrix(gguf, &format!("blk.{il}.attn_k.weight"), stream)?;
+            let v = load_matrix(gguf, &format!("blk.{il}.attn_v.weight"), stream)?;
+            let gate = load_matrix(gguf, &format!("blk.{il}.attn_gate.weight"), stream)?;
+            let output = load_matrix(gguf, &format!("blk.{il}.attn_output.weight"), stream)?;
+            let beta = load_matrix(gguf, &format!("blk.{il}.ssm_beta.weight"), stream)?;
+            let alpha = load_matrix(gguf, &format!("blk.{il}.ssm_alpha.weight"), stream)?;
+            check_shape(&format!("blk.{il}.attn_q.weight"), &q, h * d, e)?;
+            check_shape(&format!("blk.{il}.attn_k.weight"), &k, r * h * d, e)?;
+            check_shape(&format!("blk.{il}.attn_v.weight"), &v, r * h * dv, e)?;
+            check_shape(&format!("blk.{il}.attn_gate.weight"), &gate, h * dv, e)?;
+            check_shape(
+                &format!("blk.{il}.attn_output.weight"),
+                &output,
+                e,
+                h * dv,
+            )?;
+            check_shape(&format!("blk.{il}.ssm_beta.weight"), &beta, r * h, e)?;
+            check_shape(&format!("blk.{il}.ssm_alpha.weight"), &alpha, h, e)?;
+
+            let conv_w = load_vec(gguf, &format!("blk.{il}.ssm_conv1d.weight"), stream)?;
+            check_len(
+                &format!("blk.{il}.ssm_conv1d.weight"),
+                conv_w.len(),
+                kernel * channels,
+            )?;
+            let a = load_vec(gguf, &format!("blk.{il}.ssm_a.weight"), stream)?;
+            check_len(&format!("blk.{il}.ssm_a.weight"), a.len(), h)?;
+            let dt_b = load_vec(gguf, &format!("blk.{il}.ssm_dt.bias"), stream)?;
+            check_len(&format!("blk.{il}.ssm_dt.bias"), dt_b.len(), h)?;
+            let ssm_norm = load_vec(gguf, &format!("blk.{il}.ssm_norm.weight"), stream)?;
+            check_len(
+                &format!("blk.{il}.ssm_norm.weight"),
+                ssm_norm.len(),
+                h * dv,
+            )?;
+            layers.push(Some(NanoGdpLayer {
+                q,
+                k,
+                v,
+                gate,
+                output,
+                beta,
+                alpha,
+                conv_w,
+                a,
+                dt_b,
+                ssm_norm,
+            }));
+        }
+        Ok(Self {
+            cfg,
+            layers,
+            h,
+            d,
+            dv,
+            r,
+            kernel,
+            channels,
+        })
+    }
+
+    pub fn is_gdp(&self, layer: usize) -> bool {
+        self.layers.get(layer).map_or(false, |l| l.is_some())
+    }
+
+    fn layer(&self, layer: usize) -> Result<&NanoGdpLayer, String> {
+        self.layers
+            .get(layer)
+            .and_then(|l| l.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a GDP layer"))
+    }
+
+    fn quantize_q8_1(
+        &self,
+        x: &DeviceBuf<f32>,
+        m: usize,
+        k: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<u8>, String> {
+        let mut q = DeviceBuf::<u8>::alloc(m * (k / 32) * 40)?;
+        gpu::quantize_q8_1_f32(x, &mut q, m * k, Some(stream))?;
+        Ok(q)
+    }
+
+    fn matmul_q8(
+        &self,
+        x_q8: &DeviceBuf<u8>,
+        w: &GpuQuantMatrix,
+        out: &mut DeviceBuf<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        gpu::matmul_quant_q8_1_batch_consistent_f32(
+            x_q8,
+            &w.data,
+            out,
+            w.exec_type,
+            m,
+            n,
+            k,
+            Some(stream),
+        )
+    }
+
+    fn project_x(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        stream: &GpuStream,
+    ) -> Result<GdpProjections, String> {
+        let w = self.layer(layer)?;
+        let e = self.cfg.n_embd;
+        let h = self.h;
+        let d = self.d;
+        let dv = self.dv;
+        let r = self.r;
+        if t == 0 || x.len() < t * e {
+            return Err("GDP projection: empty or undersized x".into());
+        }
+        let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
+        let mut q_raw = DeviceBuf::<f32>::alloc(t * h * d)?;
+        let mut k_raw = DeviceBuf::<f32>::alloc(t * r * h * d)?;
+        let mut v_raw = DeviceBuf::<f32>::alloc(t * r * h * dv)?;
+        let mut gate = DeviceBuf::<f32>::alloc(t * h * dv)?;
+        let mut beta_lin = DeviceBuf::<f32>::alloc(t * r * h)?;
+        let mut alpha_lin = DeviceBuf::<f32>::alloc(t * h)?;
+        self.matmul_q8(&x_q8, &w.q, &mut q_raw, t, h * d, e, stream)?;
+        self.matmul_q8(&x_q8, &w.k, &mut k_raw, t, r * h * d, e, stream)?;
+        self.matmul_q8(&x_q8, &w.v, &mut v_raw, t, r * h * dv, e, stream)?;
+        self.matmul_q8(&x_q8, &w.gate, &mut gate, t, h * dv, e, stream)?;
+        self.matmul_q8(&x_q8, &w.beta, &mut beta_lin, t, r * h, e, stream)?;
+        self.matmul_q8(&x_q8, &w.alpha, &mut alpha_lin, t, h, e, stream)?;
+        Ok(GdpProjections {
+            q_raw,
+            k_raw,
+            v_raw,
+            gate,
+            beta_lin,
+            alpha_lin,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prep_into(
+        &self,
+        layer: usize,
+        q_raw: &DeviceBuf<f32>,
+        k_raw: &DeviceBuf<f32>,
+        v_raw: &DeviceBuf<f32>,
+        beta_lin: &DeviceBuf<f32>,
+        alpha_lin: &DeviceBuf<f32>,
+        t: usize,
+        conv_in: Option<&DeviceBuf<f32>>,
+        conv_out: &mut DeviceBuf<f32>,
+        prepared: &mut GdpPrepared,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let w = self.layer(layer)?;
+        gpu::nano_gdp_prep_f32(
+            q_raw,
+            k_raw,
+            v_raw,
+            beta_lin,
+            alpha_lin,
+            &w.conv_w,
+            conv_in,
+            &w.a,
+            &w.dt_b,
+            &mut prepared.q_norm,
+            &mut prepared.k_norm,
+            &mut prepared.v,
+            &mut prepared.beta,
+            &mut prepared.g,
+            conv_out,
+            t,
+            self.h,
+            GDP_L2_EPS,
+            self.cfg.ssm_decay_min,
+            Some(stream),
+        )
+    }
+
+    fn prepare_inputs(
+        &self,
+        layer: usize,
+        proj: &GdpProjections,
+        t: usize,
+        conv_in: Option<&DeviceBuf<f32>>,
+        conv_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<GdpPrepared, String> {
+        let h = self.h;
+        let d = self.d;
+        let dv = self.dv;
+        let r = self.r;
+        let mut prepared = GdpPrepared {
+            q_norm: DeviceBuf::<f32>::alloc(t * h * d)?,
+            k_norm: DeviceBuf::<f32>::alloc(t * r * h * d)?,
+            v: DeviceBuf::<f32>::alloc(t * r * h * dv)?,
+            beta: DeviceBuf::<f32>::alloc(t * r * h)?,
+            g: DeviceBuf::<f32>::alloc(t * h)?,
+        };
+        self.prep_into(
+            layer,
+            &proj.q_raw,
+            &proj.k_raw,
+            &proj.v_raw,
+            &proj.beta_lin,
+            &proj.alpha_lin,
+            t,
+            conv_in,
+            conv_out,
+            &mut prepared,
+            stream,
+        )?;
+        Ok(prepared)
+    }
+
+    fn finish(
+        &self,
+        layer: usize,
+        proj: &GdpProjections,
+        gdp_out: &DeviceBuf<f32>,
+        t: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let w = self.layer(layer)?;
+        let h = self.h;
+        let dv = self.dv;
+        let e = self.cfg.n_embd;
+        let mut gated = DeviceBuf::<f32>::alloc(t * h * dv)?;
+        gpu::nano_gdp_post_f32(
+            gdp_out,
+            &proj.gate,
+            &w.ssm_norm,
+            &mut gated,
+            t,
+            h,
+            self.cfg.rms_eps,
+            Some(stream),
+        )?;
+        let gated_q8 = self.quantize_q8_1(&gated, t, h * dv, stream)?;
+        let mut updates = DeviceBuf::<f32>::alloc(t * e)?;
+        self.matmul_q8(&gated_q8, &w.output, &mut updates, t, e, h * dv, stream)?;
+        Ok(updates)
+    }
+
+    fn apply_and_finish(
+        &self,
+        layer: usize,
+        proj: &GdpProjections,
+        prepared: &GdpPrepared,
+        t: usize,
+        state_in: Option<&DeviceBuf<f32>>,
+        state_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+        gdp_out: &mut DeviceBuf<f32>,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let h = self.h;
+        gpu::nano_gdp_apply_f32(
+            &prepared.q_norm,
+            &prepared.k_norm,
+            &prepared.v,
+            &prepared.beta,
+            &prepared.g,
+            state_in,
+            state_out,
+            gdp_out,
+            t,
+            h,
+            self.scale(),
+            Some(stream),
+        )?;
+        self.finish(layer, proj, gdp_out, t, stream)
+    }
+
+    fn scale(&self) -> f32 {
+        1.0 / (self.d as f32).sqrt()
+    }
+
+    /// Decode one token, updating `state` and its conv tail in place.
+    pub fn decode(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        if x.len() < self.cfg.n_embd {
+            return Err("GDP decode: x must contain one token".into());
+        }
+        let proj = self.project_x(layer, x, 1, stream)?;
+        let result = {
+            let GdpLayerState {
+                state: real_state,
+                conv: real_conv,
+                ..
+            } = state;
+            let prepared = self.prepare_inputs(layer, &proj, 1, None, real_conv, stream)?;
+            let mut gdp_out = DeviceBuf::<f32>::alloc(self.h * self.dv)?;
+            self.apply_and_finish(
+                layer,
+                &proj,
+                &prepared,
+                1,
+                None,
+                real_state,
+                stream,
+                &mut gdp_out,
+            )
+        };
+        if result.is_ok() {
+            state.version = state.version.wrapping_add(1);
+        }
+        result
+    }
+
+    /// Run projections and the conv/normalization step for one token without
+    /// touching the real state.  The conv result is written to `scratch_conv`.
+    pub fn debug_prepare(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<GdpDebug, String> {
+        if x.len() < self.cfg.n_embd {
+            return Err("GDP debug_prepare: x must contain one token".into());
+        }
+        let proj = self.project_x(layer, x, 1, stream)?;
+        let GdpLayerState { conv: real_conv, .. } = state;
+        let mut scratch_conv =
+            DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?;
+        let prepared =
+            self.prepare_inputs(layer, &proj, 1, Some(real_conv), &mut scratch_conv, stream)?;
+        Ok(GdpDebug {
+            q_raw: proj.q_raw,
+            k_raw: proj.k_raw,
+            v_raw: proj.v_raw,
+            beta_lin: proj.beta_lin,
+            alpha_lin: proj.alpha_lin,
+            q_norm: prepared.q_norm,
+            k_norm: prepared.k_norm,
+            v: prepared.v,
+            beta: prepared.beta,
+            g: prepared.g,
+        })
+    }
+
+    /// Run one GDP token against scratch state and return the state read-out,
+    /// gated/normed vector and final layer update.
+    pub fn debug_token(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<GdpDebugToken, String> {
+        if x.len() < self.cfg.n_embd {
+            return Err("GDP debug_token: x must contain one token".into());
+        }
+        let proj = self.project_x(layer, x, 1, stream)?;
+        let GdpLayerState {
+            state: real_state,
+            conv: real_conv,
+            ..
+        } = state;
+        let mut scratch_state =
+            DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?;
+        let mut scratch_conv =
+            DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?;
+        let prepared =
+            self.prepare_inputs(layer, &proj, 1, Some(real_conv), &mut scratch_conv, stream)?;
+        let mut gdp_out = DeviceBuf::<f32>::alloc(self.h * self.dv)?;
+        gpu::nano_gdp_apply_f32(
+            &prepared.q_norm,
+            &prepared.k_norm,
+            &prepared.v,
+            &prepared.beta,
+            &prepared.g,
+            Some(real_state),
+            &mut scratch_state,
+            &mut gdp_out,
+            1,
+            self.h,
+            self.scale(),
+            Some(stream),
+        )?;
+        let w = self.layer(layer)?;
+        let mut gated = DeviceBuf::<f32>::alloc(self.h * self.dv)?;
+        gpu::nano_gdp_post_f32(
+            &gdp_out,
+            &proj.gate,
+            &w.ssm_norm,
+            &mut gated,
+            1,
+            self.h,
+            self.cfg.rms_eps,
+            Some(stream),
+        )?;
+        let gated_q8 = self.quantize_q8_1(&gated, 1, self.h * self.dv, stream)?;
+        let mut update = DeviceBuf::<f32>::alloc(self.cfg.n_embd)?;
+        self.matmul_q8(
+            &gated_q8,
+            &w.output,
+            &mut update,
+            1,
+            self.cfg.n_embd,
+            self.h * self.dv,
+            stream,
+        )?;
+        Ok(GdpDebugToken {
+            gate: proj.gate,
+            gdp_out,
+            gated,
+            update,
+        })
+    }
+
+    /// Apply a long chunk.  State rows stay in registers for all `t` tokens.
+    pub fn long_batch(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let e = self.cfg.n_embd;
+        if t == 0 || x.len() < t * e {
+            return Err("GDP long_batch: x has too few tokens".into());
+        }
+        let proj = self.project_x(layer, x, t, stream)?;
+        let result = {
+            let GdpLayerState {
+                state: real_state,
+                conv: real_conv,
+                ..
+            } = state;
+            let prepared = self.prepare_inputs(layer, &proj, t, None, real_conv, stream)?;
+            let mut gdp_out = DeviceBuf::<f32>::alloc(t * self.h * self.dv)?;
+            self.apply_and_finish(
+                layer,
+                &proj,
+                &prepared,
+                t,
+                None,
+                real_state,
+                stream,
+                &mut gdp_out,
+            )
+        };
+        if result.is_ok() {
+            state.version = state.version.wrapping_add(1);
+        }
+        result
+    }
+
+    /// Tentative 2..8-token verification.  Real state and conv stay untouched;
+    /// the tentative state/conv are owned by the returned plan.
+    pub fn prepare_verify(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<GdpVerifyPlan, String> {
+        let e = self.cfg.n_embd;
+        if t == 0 || t > 8 || x.len() < t * e {
+            return Err("GDP prepare_verify expects 1..8 tokens".into());
+        }
+        let state_version = state.version;
+        let proj = self.project_x(layer, x, t, stream)?;
+        let GdpLayerState {
+            state: real_state,
+            conv: real_conv,
+            ..
+        } = state;
+        let mut scratch_state =
+            DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?;
+        let mut scratch_conv =
+            DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?;
+        let prepared = self.prepare_inputs(
+            layer,
+            &proj,
+            t,
+            Some(real_conv),
+            &mut scratch_conv,
+            stream,
+        )?;
+        let mut gdp_out = DeviceBuf::<f32>::alloc(t * self.h * self.dv)?;
+        let updates = self.apply_and_finish(
+            layer,
+            &proj,
+            &prepared,
+            t,
+            Some(real_state),
+            &mut scratch_state,
+            stream,
+            &mut gdp_out,
+        )?;
+        let GdpProjections {
+            q_raw,
+            k_raw,
+            v_raw,
+            gate: _,
+            beta_lin,
+            alpha_lin,
+        } = proj;
+        Ok(GdpVerifyPlan {
+            tokens: t,
+            updates,
+            q_raw,
+            k_raw,
+            v_raw,
+            beta_lin,
+            alpha_lin,
+            prepared,
+            gdp_out,
+            scratch_state,
+            scratch_conv,
+            committed: false,
+            state_version,
+        })
+    }
+
+    /// Commit the accepted prefix of a verification plan to the real state.
+    /// `k == 0` leaves state and conv untouched but still consumes the plan.
+    /// The tentative `updates` in the plan are not changed.  This is not
+    /// transactional: if a kernel fails after prep has written conv, state and
+    /// conv can be partially advanced and the layer state must be reloaded.
+    pub fn commit_verify_prefix(
+        &self,
+        layer: usize,
+        plan: &mut GdpVerifyPlan,
+        k: usize,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if plan.committed {
+            return Err("verification plan was already committed".into());
+        }
+        if state.version != plan.state_version {
+            return Err(
+                "verification plan was prepared for a different state; prepare a new plan".into(),
+            );
+        }
+        if k > plan.tokens {
+            return Err(format!(
+                "commit prefix {k} exceeds verified token count {}",
+                plan.tokens
+            ));
+        }
+        if k == 0 {
+            plan.committed = true;
+            return Ok(());
+        }
+        {
+            let GdpVerifyPlan {
+                q_raw,
+                k_raw,
+                v_raw,
+                beta_lin,
+                alpha_lin,
+                prepared,
+                gdp_out,
+                ..
+            } = plan;
+            let GdpLayerState {
+                state: real_state,
+                conv: real_conv,
+                ..
+            } = state;
+            self.prep_into(
+                layer,
+                q_raw,
+                k_raw,
+                v_raw,
+                beta_lin,
+                alpha_lin,
+                k,
+                None,
+                real_conv,
+                prepared,
+                stream,
+            )?;
+            let h = self.h;
+            gpu::nano_gdp_apply_f32(
+                &prepared.q_norm,
+                &prepared.k_norm,
+                &prepared.v,
+                &prepared.beta,
+                &prepared.g,
+                None,
+                real_state,
+                gdp_out,
+                k,
+                h,
+                self.scale(),
+                Some(stream),
+            )?;
+        }
+        plan.committed = true;
+        state.version = state.version.wrapping_add(1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const D: usize = 128;
+    const DV: usize = 64;
+    const R: usize = 3;
+
+    /// Mirrors the CPU GDP recurrence for one head.  The GPU kernel splits a
+    /// row across four threads, but the CPU formula row loop is the authority
+    /// for the row-independence property used by that split.
+    fn cpu_step_head(
+        state: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        beta: &[f32],
+        g: f32,
+        out: &mut [f32],
+    ) {
+        let decay = g.exp();
+        for x in state.iter_mut() {
+            *x *= decay;
+        }
+        let scale = 1.0 / (D as f32).sqrt();
+        for step in 0..R {
+            let kk = &k[step * D..(step + 1) * D];
+            for j in 0..D {
+                let mut dot = 0.0f32;
+                for i in 0..D {
+                    dot += state[j * D + i] * kk[i];
+                }
+                let value = if j < DV {
+                    v[step * DV + j]
+                } else {
+                    0.0
+                };
+                let delta = (value - dot) * beta[step];
+                for i in 0..D {
+                    state[j * D + i] += kk[i] * delta;
+                }
+            }
+            if step == R - 1 {
+                for j in 0..DV {
+                    let mut dot = 0.0f32;
+                    for i in 0..D {
+                        dot += state[j * D + i] * q[i];
+                    }
+                    out[j] = dot * scale;
+                }
+            }
+        }
+    }
+
+    fn pattern(n: usize, seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let v = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed);
+                ((v & 0xFFFF) as f32 / 32_768.0) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gdp_state_rows_are_independent() {
+        let q = pattern(D, 1);
+        let k = pattern(R * D, 2);
+        let v = pattern(R * DV, 3);
+        let beta = vec![0.25f32, 0.5, 0.75];
+        let g = -0.3f32;
+        let base_state = pattern(D * D, 4);
+
+        let mut base = base_state.clone();
+        let mut base_out = vec![0.0f32; DV];
+        cpu_step_head(&mut base, &q, &k, &v, &beta, g, &mut base_out);
+
+        for &row in &[5usize, 70] {
+            let mut perturbed = base_state.clone();
+            for i in 0..D {
+                perturbed[row * D + i] += 0.25;
+            }
+            let mut out = vec![0.0f32; DV];
+            cpu_step_head(&mut perturbed, &q, &k, &v, &beta, g, &mut out);
+
+            for j in 0..D {
+                let a = &base[j * D..(j + 1) * D];
+                let b = &perturbed[j * D..(j + 1) * D];
+                let same = a
+                    .iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits());
+                if j == row {
+                    assert!(!same, "the perturbed row {j} should change");
+                } else {
+                    assert!(same, "row {j} changed when row {row} was perturbed");
+                }
+            }
+            for j in 0..DV {
+                let same = base_out[j].to_bits() == out[j].to_bits();
+                if j == row {
+                    assert!(!same, "output row {j} should change");
+                } else {
+                    assert!(same, "output row {j} changed when row {row} was perturbed");
+                }
+            }
+        }
+    }
+}

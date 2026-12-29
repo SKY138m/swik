@@ -1,0 +1,842 @@
+//! Full NemoChonk (Nano) GPU runner.
+//!
+//! Modes:
+//!   tokenize      show tokenizer output for a prompt (no GPU model load)
+//!   generate      run a prompt and greedily write answer tokens
+//!   eval-tokens   replay all tokens in a tokens.json and write SWIKLOG1 logits
+//!
+//! Prompts use the Nano chat wrapper
+//! `[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]...[/INST]`
+//! unless `--raw` is given.  The tokenizer adds BOS and parses special tokens
+//! exactly like the llama.cpp reference run.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use swik::gguf::GgufFile;
+use swik::probe::{default_cache_path, load_cache};
+use swik::gpu::GpuStream;
+use swik::nano::cpu::{NanoCpuModel, write_swiklog1};
+use swik::nano::expert::copy::unpacked_down_bytes;
+use swik::nano::expert::CpuKernel;
+use swik::nano::layout::NanoLayout;
+use swik::nano_full::{FullTimings, NanoFullModel};
+use swik::tokenizer::Tokenizer;
+use swik::warehouse::{
+    ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig,
+    default_ram_expert_limit, default_ram_pressure_thresholds,
+};
+
+const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
+
+fn usage() -> &'static str {
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME]\n  --cpu-experts computes the selected routed experts on the CPU from their RAM-resident matrices (unpacked down copies are used when the warehouse allocated them); --cpu-threads/--cpu-kernel override the stored PC probe choice\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+}
+
+fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args
+                .get(i + 1)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("missing value after {name}"));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn parse_usize(args: &[String], name: &str, default: usize) -> Result<usize, String> {
+    match get_opt(args, name)? {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid integer for {name}: {v}")),
+        None => Ok(default),
+    }
+}
+
+fn parse_f64_opt(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    match get_opt(args, name)? {
+        Some(v) => v
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| format!("invalid number for {name}: {v}")),
+        None => Ok(None),
+    }
+}
+
+/// Build the warehouse configuration from the CLI options and the PC probe
+/// cache.  Pinned RAM is opt-in through the measured startup decision; direct
+/// I/O defaults to on.  The RAM limit defaults to the budget rule
+/// (bounded by the value stored by `swik probe`).
+fn warehouse_config(
+    args: &[String],
+    cpu: &NanoCpuModel,
+    dry_run: bool,
+) -> Result<WarehouseConfig, String> {
+    let cache = load_cache(&default_cache_path()).0;
+    let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
+    let ram_info = swik::probe::system::ram_info();
+    let (ram_low_water_bytes, ram_target_bytes) =
+        default_ram_pressure_thresholds(ram_info.total_bytes);
+    if has_flag(args, "--pinned-ram") && has_flag(args, "--no-pinned-ram") {
+        return Err("give only one of --pinned-ram and --no-pinned-ram".into());
+    }
+    if has_flag(args, "--direct-io") && has_flag(args, "--no-direct-io") {
+        return Err("give only one of --direct-io and --no-direct-io".into());
+    }
+    let pinned_ram = if has_flag(args, "--pinned-ram") {
+        true
+    } else if has_flag(args, "--no-pinned-ram") {
+        false
+    } else {
+        startup.map(|s| s.pin_ram).unwrap_or(false)
+    };
+    let direct_io = if has_flag(args, "--no-direct-io") {
+        false
+    } else {
+        true
+    };
+    let ram_limit_bytes = match parse_f64_opt(args, "--ram-experts-gib")? {
+        Some(gib) if gib < 0.0 || !gib.is_finite() => {
+            return Err(format!("invalid RAM expert limit: {gib} GiB"));
+        }
+        Some(gib) => (gib * GIB as f64).round() as u64,
+        None => {
+            let layout = swik::nano::layout::NanoLayout::from_gguf(&cpu.gguf)?;
+            let mut limit = default_ram_expert_limit(
+                ram_info.total_bytes,
+                ram_info.available_bytes,
+                layout.expert_total_bytes,
+            );
+            if let Some(s) = startup {
+                if s.ram_experts_bytes > 0 {
+                    limit = limit.min(s.ram_experts_bytes);
+                }
+            }
+            limit
+        }
+    };
+    Ok(WarehouseConfig {
+        ram_limit_bytes,
+        pinned_ram,
+        direct_io,
+        dry_run,
+        cpu_copies: !has_flag(args, "--no-cpu-copies"),
+        preload_all_ram: has_flag(args, "--preload-ram"),
+        ram_low_water_bytes,
+        ram_target_bytes,
+        psi_some_limit_pct: 10.0,
+    })
+}
+
+/// Configure CPU expert execution.  The thread count and kernel default to the
+/// stored first-run PC measurement; `--cpu-threads` and `--cpu-kernel`
+/// override them.  CPU expert compute needs the selected experts resident in
+/// RAM; when the warehouse allocated an unpacked down copy for an expert, the
+/// copy path is used.  Overlap and SSD streaming are not implemented yet.
+fn configure_cpu_experts_from_args(
+    args: &[String],
+    model: &mut NanoFullModel,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    if !has_flag(args, "--cpu-experts") {
+        if get_opt(args, "--cpu-threads")?.is_some() || get_opt(args, "--cpu-kernel")?.is_some() {
+            return Err("--cpu-threads/--cpu-kernel require --cpu-experts".into());
+        }
+        return Ok(());
+    }
+    let cache = load_cache(&default_cache_path()).0;
+    let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
+    let kernel_name = match get_opt(args, "--cpu-kernel")? {
+        Some(v) => v,
+        None => match startup {
+            Some(s) => s.cpu_kernel.clone(),
+            None => CpuKernel::fastest_available().name().to_string(),
+        },
+    };
+    let kernel = CpuKernel::parse(&kernel_name)
+        .ok_or_else(|| format!("unknown CPU kernel {kernel_name:?} (use scalar, avx2 or avx512)"))?;
+    if !kernel.available() {
+        return Err(format!(
+            "CPU kernel {} is not available on this CPU",
+            kernel.name()
+        ));
+    }
+    let threads = match get_opt(args, "--cpu-threads")? {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --cpu-threads: {v}"))?,
+        None => match startup {
+            Some(s) => s.cpu_threads,
+            None => {
+                let info = swik::probe::system::cpu_info();
+                info.physical_cores.saturating_sub(1).max(1)
+            }
+        },
+    };
+    if threads == 0 {
+        return Err("--cpu-threads must be at least 1".into());
+    }
+    let checked = model.moe.validate_cpu_activation(stream)?;
+    eprintln!("[cpu] activation parity check: {checked} fixed inputs match GPU");
+    model.moe.configure_cpu_experts(kernel, threads)?;
+    if let Some(rt) = model.moe.cpu_experts.as_ref() {
+        eprintln!(
+            "[cpu] expert compute: kernel={} threads={} pinned={} l3_groups={} worker_cpus={:?}",
+            kernel.name(),
+            threads,
+            rt.pool.pinned(),
+            rt.pool.topology().groups.len(),
+            rt.pool.worker_cpus()
+        );
+    }
+    Ok(())
+}
+
+const GIB: u64 = 1 << 30;
+
+fn chat_prompt(question: &str, effort: &str) -> String {
+    format!(
+        "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{question}[/INST]"
+    )
+}
+
+fn prompt_source(args: &[String], questions: &Path) -> Result<(String, bool), String> {
+    let prompt = get_opt(args, "--prompt")?;
+    let prompt_file = get_opt(args, "--prompt-file")?;
+    let question_id = get_opt(args, "--question-id")?;
+    let sources = usize::from(prompt.is_some())
+        + usize::from(prompt_file.is_some())
+        + usize::from(question_id.is_some());
+    if sources != 1 {
+        return Err("give exactly one of --prompt, --prompt-file or --question-id".into());
+    }
+    if let Some(text) = prompt {
+        return Ok((text, false));
+    }
+    if let Some(path) = prompt_file {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {path}: {e}"))?;
+        return Ok((text, false));
+    }
+    let id = question_id.unwrap();
+    let value: serde_json::Value = {
+        let text = fs::read_to_string(questions)
+            .map_err(|e| format!("failed to read {}: {e}", questions.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", questions.display()))?
+    };
+    let questions_arr = value
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{}: missing questions array", questions.display()))?;
+    for q in questions_arr {
+        if q.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+            let prompt = q
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("question {id} has no prompt"))?
+                .to_string();
+            return Ok((prompt, true));
+        }
+    }
+    Err(format!("question {id} not found in {}", questions.display()))
+}
+
+fn render_prompt(question: &str, raw: bool, effort: &str) -> String {
+    if raw {
+        question.to_string()
+    } else {
+        chat_prompt(question, effort)
+    }
+}
+
+struct TimingAccum {
+    sum: FullTimings,
+    steps: usize,
+}
+
+impl TimingAccum {
+    fn new() -> Self {
+        Self {
+            sum: FullTimings::default(),
+            steps: 0,
+        }
+    }
+
+    fn add(&mut self, t: &FullTimings) {
+        self.sum.gdp_s += t.gdp_s;
+        self.sum.attention_s += t.attention_s;
+        self.sum.router_s += t.router_s;
+        self.sum.copy_s += t.copy_s;
+        self.sum.experts_s += t.experts_s;
+        self.sum.output_s += t.output_s;
+        self.sum.other_s += t.other_s;
+        self.sum.total_s += t.total_s;
+        self.steps += 1;
+    }
+
+    fn average(&self) -> FullTimings {
+        if self.steps == 0 {
+            return FullTimings::default();
+        }
+        let inv = 1.0 / self.steps as f64;
+        FullTimings {
+            gdp_s: self.sum.gdp_s * inv,
+            attention_s: self.sum.attention_s * inv,
+            router_s: self.sum.router_s * inv,
+            copy_s: self.sum.copy_s * inv,
+            experts_s: self.sum.experts_s * inv,
+            output_s: self.sum.output_s * inv,
+            other_s: self.sum.other_s * inv,
+            total_s: self.sum.total_s * inv,
+        }
+    }
+}
+
+fn timings_json(t: &FullTimings) -> serde_json::Value {
+    serde_json::json!({
+        "total_ms": t.total_s * 1e3,
+        "router_ms": t.router_s * 1e3,
+        "copy_ms": t.copy_s * 1e3,
+        "experts_ms": t.experts_s * 1e3,
+        "gdp_ms": t.gdp_s * 1e3,
+        "attention_ms": t.attention_s * 1e3,
+        "output_ms": t.output_s * 1e3,
+        "other_ms": t.other_s * 1e3,
+    })
+}
+
+fn print_timing(label: &str, avg: &FullTimings) {
+    let ms = 1e3;
+    println!(
+        "[timing] {label}: avg total {:.3} ms | router {:.3} | copy {:.3} | experts {:.3} | gdp {:.3} | attention {:.3} | output {:.3} | other {:.3}",
+        avg.total_s * ms,
+        avg.router_s * ms,
+        avg.copy_s * ms,
+        avg.experts_s * ms,
+        avg.gdp_s * ms,
+        avg.attention_s * ms,
+        avg.output_s * ms,
+        avg.other_s * ms
+    );
+}
+
+fn cmd_tokenize(args: &[String]) -> Result<(), String> {
+    let model_path = get_opt(args, "--model")?.ok_or("--model is required")?;
+    let (question, _) = prompt_source(args, Path::new(QUESTIONS))?;
+    let raw = has_flag(args, "--raw");
+    let effort = get_opt(args, "--reasoning-effort")?.unwrap_or_else(|| "low".into());
+    let rendered = render_prompt(&question, raw, &effort);
+    let gguf = GgufFile::open(&model_path)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let tokens = tokenizer.encode(&rendered, None);
+    println!(
+        "{}",
+        serde_json::json!({
+            "rendered_prompt": rendered,
+            "n_prompt_tokens": tokens.len(),
+            "prompt_tokens": tokens,
+        })
+    );
+    Ok(())
+}
+
+fn cmd_generate(args: &[String]) -> Result<(), String> {
+    let model_path = get_opt(args, "--model")?.ok_or("--model is required")?;
+    let (question, _) = prompt_source(args, Path::new(QUESTIONS))?;
+    let raw = has_flag(args, "--raw");
+    let effort = get_opt(args, "--reasoning-effort")?.unwrap_or_else(|| "low".into());
+    let rendered = render_prompt(&question, raw, &effort);
+    let n_gen = parse_usize(args, "--n-gen", 24)?;
+    let slots = parse_usize(args, "--expert-slots", 1000)?;
+    let timing = has_flag(args, "--timing");
+    let show_warehouse = has_flag(args, "--warehouse-status");
+    let out_dir = get_opt(args, "--out-dir")?;
+    let ctx_opt = get_opt(args, "--ctx")?
+        .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
+        .transpose()?;
+
+    let t_load = Instant::now();
+    let cpu = NanoCpuModel::open(Path::new(&model_path))?;
+    let tokenizer = Tokenizer::from_gguf(&cpu.gguf)?;
+    let prompt_tokens = tokenizer.encode(&rendered, None);
+    let max_needed = prompt_tokens.len() + n_gen + 16;
+    let max_tokens = match ctx_opt {
+        Some(v) if v < max_needed => {
+            return Err(format!(
+                "--ctx {v} is too small for {} prompt tokens and {n_gen} generated tokens",
+                prompt_tokens.len()
+            ))
+        }
+        Some(v) => v,
+        None => max_needed,
+    };
+    let eos = tokenizer.eos_id;
+    let warehouse_cfg = warehouse_config(args, &cpu, false)?;
+    let stream = GpuStream::new()?;
+    let mut model = NanoFullModel::from_cpu(cpu, slots, max_tokens, warehouse_cfg, &stream)?;
+    configure_cpu_experts_from_args(args, &mut model, &stream)?;
+    let slot_bytes = model.moe.slot_bytes_total();
+    let free_bytes = swik::gpu::free_mem_bytes(0).unwrap_or(0);
+    println!(
+        "[model] loaded in {:.2}s, expert slots {} ({:.3} GiB), free VRAM {:.3} GiB, max_tokens {}, prompt {} tokens",
+        t_load.elapsed().as_secs_f64(),
+        model.moe.slot_total,
+        slot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        max_tokens,
+        prompt_tokens.len()
+    );
+
+    let mut prompt_timings = TimingAccum::new();
+    let mut decode_timings = TimingAccum::new();
+    let prompt_start = Instant::now();
+    let mut next_token = None;
+    for (i, &token) in prompt_tokens.iter().enumerate() {
+        let last = i + 1 == prompt_tokens.len();
+        let token = u32::try_from(token).map_err(|_| "prompt token id overflows u32")?;
+        let step = model.forward_token(token, false, last, timing, &stream)?;
+        if timing {
+            prompt_timings.add(&step.timings);
+        }
+        if last {
+            next_token = step.next_token;
+        }
+    }
+    let prompt_secs = prompt_start.elapsed().as_secs_f64();
+    let mut current = next_token.ok_or("prompt produced no next token")? as usize;
+
+    let mut answer_tokens: Vec<usize> = Vec::new();
+    let mut stopped_on_eog = false;
+    let mut stop_reason = "length";
+    let decode_start = Instant::now();
+    let mut decode_steps = 0usize;
+    while answer_tokens.len() < n_gen {
+        if eos.is_some_and(|e| current == e) {
+            stopped_on_eog = true;
+            stop_reason = "eog";
+            break;
+        }
+        answer_tokens.push(current);
+        if answer_tokens.len() >= n_gen {
+            break;
+        }
+        let token = u32::try_from(current).map_err(|_| "answer token id overflows u32")?;
+        let step = model.forward_token(token, false, true, timing, &stream)?;
+        if timing {
+            decode_timings.add(&step.timings);
+        }
+        decode_steps += 1;
+        current = step.next_token.ok_or("generation produced no next token")? as usize;
+    }
+    let decode_secs = decode_start.elapsed().as_secs_f64();
+    let mut all_tokens = prompt_tokens.clone();
+    all_tokens.extend_from_slice(&answer_tokens);
+    let generated_text = tokenizer.decode(&answer_tokens);
+
+    let mut decode_avg = decode_timings.average();
+    if timing {
+        print_timing("decode", &decode_avg);
+        let prompt_avg = prompt_timings.average();
+        print_timing("prompt", &prompt_avg);
+    } else {
+        decode_avg = FullTimings::default();
+    }
+    println!(
+        "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s decode_time={:.3}s decode_steps={}",
+        prompt_tokens.len(),
+        answer_tokens.len(),
+        stop_reason,
+        prompt_secs,
+        decode_secs,
+        decode_steps
+    );
+    println!("[generate] generated_text: {generated_text}");
+
+    if let Some(dir) = out_dir {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        fs::write(dir.join("generated.txt"), &generated_text)
+            .map_err(|e| format!("failed to write generated.txt: {e}"))?;
+        let json = serde_json::json!({
+            "model": model_path,
+            "prompt": question,
+            "rendered_prompt": rendered,
+            "prompt_tokens": prompt_tokens,
+            "answer_tokens": answer_tokens,
+            "all_tokens": all_tokens,
+            "n_prompt_tokens": prompt_tokens.len(),
+            "n_generated": answer_tokens.len(),
+            "n_gen_requested": n_gen,
+            "stop_reason": stop_reason,
+            "stopped_on_eog": stopped_on_eog,
+            "expert_slots": model.moe.slot_total,
+            "expert_slots_requested": slots,
+            "slot_bytes": slot_bytes,
+            "max_tokens": max_tokens,
+            "generated_text": generated_text,
+            "timing": timing,
+            "prompt_time_s": prompt_secs,
+            "decode_time_s": decode_secs,
+            "decode_steps": decode_steps,
+            "decode_avg_ms": timings_json(&decode_avg),
+            "prompt_avg_ms": timings_json(&prompt_timings.average()),
+        });
+        fs::write(
+            dir.join("tokens.json"),
+            serde_json::to_string_pretty(&json).unwrap() + "\n",
+        )
+        .map_err(|e| format!("failed to write tokens.json: {e}"))?;
+        println!("[generate] wrote {}", dir.display());
+    }
+    if show_warehouse {
+        print!("{}", model.moe.warehouse.format_status());
+        println!("{}", model.moe.warehouse.format_stats());
+    }
+    Ok(())
+}
+
+/// One recorded token sequence in the `SWIKEXP1` format.
+struct ExpertRecord {
+    layer_ids: Vec<u32>,
+    n_experts: usize,
+    n_used: usize,
+    n_total: usize,
+    experts: Vec<u16>,
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn read_expert_record(path: &str) -> Result<ExpertRecord, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    if bytes.len() < 36 || &bytes[..8] != b"SWIKEXP1" {
+        return Err(format!("{path}: not a SWIKEXP1 expert record"));
+    }
+    let version = read_u32_le(&bytes, 8);
+    if version != 1 {
+        return Err(format!("{path}: unsupported record version {version}"));
+    }
+    let n_layers = read_u32_le(&bytes, 12) as usize;
+    let n_experts = read_u32_le(&bytes, 16) as usize;
+    let n_used = read_u32_le(&bytes, 20) as usize;
+    let n_prompt = read_u32_le(&bytes, 24) as usize;
+    let n_generated = read_u32_le(&bytes, 28) as usize;
+    let n_total = read_u32_le(&bytes, 32) as usize;
+    if n_total != n_prompt + n_generated {
+        return Err(format!(
+            "{path}: total {n_total} != prompt {n_prompt} + generated {n_generated}"
+        ));
+    }
+    let ids_off = 36usize;
+    let data_off = ids_off + n_layers * 4;
+    let n_values = n_total
+        .checked_mul(n_layers)
+        .and_then(|v| v.checked_mul(n_used))
+        .ok_or_else(|| format!("{path}: record size overflow"))?;
+    let data_end = data_off
+        .checked_add(n_values * 2)
+        .ok_or_else(|| format!("{path}: record size overflow"))?;
+    if bytes.len() < data_end {
+        return Err(format!(
+            "{path}: truncated record ({} bytes, need {data_end})",
+            bytes.len()
+        ));
+    }
+    let mut layer_ids = Vec::with_capacity(n_layers);
+    for i in 0..n_layers {
+        let v = read_u32_le(&bytes, ids_off + i * 4) as i32;
+        if v < 0 {
+            return Err(format!("{path}: negative layer id {v}"));
+        }
+        layer_ids.push(v as u32);
+    }
+    let mut experts = Vec::with_capacity(n_values);
+    for i in 0..n_values {
+        let off = data_off + i * 2;
+        let v = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        if v as usize >= n_experts {
+            return Err(format!(
+                "{path}: expert {v} out of range for n_experts={n_experts}"
+            ));
+        }
+        experts.push(v);
+    }
+    Ok(ExpertRecord {
+        layer_ids,
+        n_experts,
+        n_used,
+        n_total,
+        experts,
+    })
+}
+
+fn cmd_warehouse(args: &[String]) -> Result<(), String> {
+    let model_path = get_opt(args, "--model")?.ok_or("--model is required")?;
+    let slots = parse_usize(args, "--expert-slots", 1000)?;
+    let cpu = NanoCpuModel::open(Path::new(&model_path))?;
+    let cfg = cpu.cfg.clone();
+    let layout = NanoLayout::from_gguf(&cpu.gguf)?;
+    let n_moe = (0..cfg.n_layer).filter(|&il| cfg.is_moe(il)).count();
+    if n_moe == 0 {
+        return Err("model has no MoE layers".into());
+    }
+    if slots < n_moe * cfg.n_expert_used {
+        return Err(format!(
+            "expert slot total {slots} is below {n_moe} layers x {} used experts",
+            cfg.n_expert_used
+        ));
+    }
+    let base_slots = slots / n_moe;
+    let extra_slots = slots % n_moe;
+    let mut layer_configs = Vec::with_capacity(n_moe);
+    let mut layer_index = 0usize;
+    for il in 0..cfg.n_layer {
+        if !cfg.is_moe(il) {
+            continue;
+        }
+        let capacity = base_slots + usize::from(layer_index < extra_slots);
+        layer_index += 1;
+        layer_configs.push(LayerConfig {
+            layer: il as u32,
+            slot_capacity: capacity,
+        });
+    }
+    let mut down_dtypes = std::collections::HashMap::new();
+    for il in 0..cfg.n_layer {
+        if !cfg.is_moe(il) {
+            continue;
+        }
+        let info = cpu
+            .gguf
+            .tensor_info(&format!("blk.{il}.ffn_down_exps.weight"))?;
+        down_dtypes.insert(il, info.dtype);
+    }
+    let mut specs = Vec::with_capacity(layout.experts.len());
+    for e in &layout.experts {
+        let up_bytes = usize::try_from(e.up_bytes)
+            .map_err(|_| "expert up size overflows usize".to_string())?;
+        let down_bytes = usize::try_from(e.down_bytes)
+            .map_err(|_| "expert down size overflows usize".to_string())?;
+        specs.push(ExpertSpec {
+            layer: e.layer as u32,
+            expert: e.expert as u32,
+            up: ExpertPart {
+                file_offset: e.up_offset,
+                bytes: up_bytes,
+            },
+            down: ExpertPart {
+                file_offset: e.down_offset,
+                bytes: down_bytes,
+            },
+            cpu_copy_bytes: unpacked_down_bytes(
+                *down_dtypes
+                    .get(&e.layer)
+                    .ok_or_else(|| format!("missing down dtype for layer {}", e.layer))?,
+                cfg.moe_latent_size,
+                cfg.n_ff_exp[e.layer],
+            )?,
+        });
+    }
+    let warehouse_cfg = warehouse_config(args, &cpu, true)?;
+    let mut wh = ExpertWarehouse::new(None, specs, layer_configs, warehouse_cfg, None)?;
+    println!(
+        "[warehouse] plan: model={} experts={} expert_bytes={:.3} GiB slots={} pinned={} direct_io={} cpu_copies={} preload={}",
+        model_path,
+        wh.expert_count(),
+        wh.total_expert_bytes() as f64 / GIB as f64,
+        slots,
+        wh.config().pinned_ram,
+        wh.config().direct_io,
+        wh.config().cpu_copies,
+        wh.config().preload_all_ram
+    );
+    if wh.config().preload_all_ram {
+        let loaded = wh.preload_all_to_ram(None)?;
+        if loaded != wh.expert_count() {
+            return Err(format!(
+                "preload loaded {loaded} of {} experts",
+                wh.expert_count()
+            ));
+        }
+    }
+    let record_path = get_opt(args, "--record")?;
+    let load_all = has_flag(args, "--load-all");
+    if load_all && record_path.is_some() {
+        return Err("give only one of --load-all and --record".into());
+    }
+    let stats_before = wh.stats().clone();
+    if let Some(path) = record_path {
+        let rec = read_expert_record(&path)?;
+        if rec.n_experts != cfg.n_expert {
+            return Err(format!(
+                "{path}: record has {} experts but model has {}",
+                rec.n_experts, cfg.n_expert
+            ));
+        }
+        let stride = rec.layer_ids.len() * rec.n_used;
+        for t in 0..rec.n_total {
+            for (li, &layer) in rec.layer_ids.iter().enumerate() {
+                let start = t * stride + li * rec.n_used;
+                let ids: Vec<u32> = rec.experts[start..start + rec.n_used]
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect();
+                wh.ensure_experts(layer, &ids, None)?;
+            }
+        }
+        println!(
+            "[warehouse] simulated record {}: {} tokens, {} layers",
+            path,
+            rec.n_total,
+            rec.layer_ids.len()
+        );
+    } else {
+        // Default (and explicit --load-all): simulate loading every expert
+        // once in layer order.  This shows which experts the RAM budget and
+        // VRAM slots can hold after a full sweep.
+        for e in &layout.experts {
+            wh.ensure_experts(e.layer as u32, &[e.expert as u32], None)?;
+        }
+        println!(
+            "[warehouse] simulated loading all {} experts",
+            layout.experts.len()
+        );
+    }
+    let stats_after = wh.stats().clone();
+    println!(
+        "[warehouse] simulation delta: ensure_calls={} ssd_reads={} ssd_bytes={:.3} GiB d2h_bytes={:.3} GiB ram_evictions={} vram_loads={}",
+        stats_after.ensure_calls.saturating_sub(stats_before.ensure_calls),
+        stats_after.ssd_reads.saturating_sub(stats_before.ssd_reads),
+        (stats_after.ssd_bytes.saturating_sub(stats_before.ssd_bytes)) as f64 / GIB as f64,
+        (stats_after.d2h_bytes.saturating_sub(stats_before.d2h_bytes)) as f64 / GIB as f64,
+        stats_after.ram_evictions.saturating_sub(stats_before.ram_evictions),
+        stats_after.vram_loads.saturating_sub(stats_before.vram_loads)
+    );
+    print!("{}", wh.format_status());
+    println!("{}", wh.format_stats());
+    Ok(())
+}
+
+fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
+    let model_path = get_opt(args, "--model")?.ok_or("--model is required")?;
+    let tokens_path = get_opt(args, "--tokens")?.ok_or("--tokens is required")?;
+    let logits_out = get_opt(args, "--logits-out")?.ok_or("--logits-out is required")?;
+    let slots = parse_usize(args, "--expert-slots", 1000)?;
+    let timing = has_flag(args, "--timing");
+    let show_warehouse = has_flag(args, "--warehouse-status");
+    let ctx_opt = get_opt(args, "--ctx")?
+        .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
+        .transpose()?;
+
+    let text = fs::read_to_string(&tokens_path)
+        .map_err(|e| format!("failed to read {tokens_path}: {e}"))?;
+    let tokens_json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{tokens_path}: {e}"))?;
+    let all_tokens: Vec<u32> = tokens_json
+        .get("all_tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{tokens_path}: missing all_tokens"))?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("{tokens_path}: invalid token id"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if all_tokens.is_empty() {
+        return Err(format!("{tokens_path}: all_tokens is empty"));
+    }
+    let max_tokens = match ctx_opt {
+        Some(v) if v < all_tokens.len() => {
+            return Err(format!(
+                "--ctx {v} is smaller than {} tokens in the file",
+                all_tokens.len()
+            ))
+        }
+        Some(v) => v,
+        None => all_tokens.len(),
+    };
+
+    let t_load = Instant::now();
+    let cpu = NanoCpuModel::open(Path::new(&model_path))?;
+    let n_vocab = cpu.cfg.n_vocab;
+    let warehouse_cfg = warehouse_config(args, &cpu, false)?;
+    let stream = GpuStream::new()?;
+    let mut model = NanoFullModel::from_cpu(cpu, slots, max_tokens, warehouse_cfg, &stream)?;
+    configure_cpu_experts_from_args(args, &mut model, &stream)?;
+    let slot_bytes = model.moe.slot_bytes_total();
+    let free_bytes = swik::gpu::free_mem_bytes(0).unwrap_or(0);
+    println!(
+        "[model] loaded in {:.2}s, expert slots {} ({:.3} GiB), free VRAM {:.3} GiB, max_tokens {}, replay {} tokens",
+        t_load.elapsed().as_secs_f64(),
+        model.moe.slot_total,
+        slot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        max_tokens,
+        all_tokens.len()
+    );
+    let mut rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(all_tokens.len());
+    let mut acc = TimingAccum::new();
+    let t_run = Instant::now();
+    for &token in &all_tokens {
+        let step = model.forward_token(token, true, false, timing, &stream)?;
+        let logits = step.logits.ok_or("eval step produced no logits")?;
+        if logits.len() != n_vocab {
+            return Err(format!(
+                "logits length {} does not match n_vocab {n_vocab}",
+                logits.len()
+            ));
+        }
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err("GPU logits contain a non-finite value".into());
+        }
+        rows.push(Some(logits));
+        if timing {
+            acc.add(&step.timings);
+        }
+    }
+    let run_secs = t_run.elapsed().as_secs_f64();
+    write_swiklog1(Path::new(&logits_out), &all_tokens, n_vocab, &rows)?;
+    if timing {
+        print_timing("eval", &acc.average());
+    }
+    println!(
+        "[eval] wrote {} rows x {} vocab to {} in {:.3}s ({} tokens)",
+        rows.len(),
+        n_vocab,
+        logits_out,
+        run_secs,
+        all_tokens.len()
+    );
+    if show_warehouse {
+        print!("{}", model.moe.warehouse.format_status());
+        println!("{}", model.moe.warehouse.format_stats());
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    match mode {
+        "tokenize" => cmd_tokenize(&args[2..]),
+        "generate" => cmd_generate(&args[2..]),
+        "eval-tokens" => cmd_eval_tokens(&args[2..]),
+        "warehouse" => cmd_warehouse(&args[2..]),
+        "-h" | "--help" | "help" | "" => {
+            println!("{}", usage());
+            Ok(())
+        }
+        other => Err(format!("unknown mode `{other}`\n{}", usage())),
+    }
+}

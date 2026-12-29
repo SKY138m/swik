@@ -82,16 +82,16 @@ fn write_kv(
 ) -> Result<(), String> {
     let mut f = File::create(path).map_err(|e| format!("create kv {}: {e}", path.display()))?;
     f.write_all(KV_MAGIC).map_err(|e| format!("write kv magic: {e}"))?;
-    write_u64(&mut f, state.k_caches.len() as u64)?;
+    write_u64(&mut f, state.session.k_caches.len() as u64)?;
     write_u64(&mut f, max_seq_len as u64)?;
     write_u64(&mut f, kv_dim as u64)?;
     write_u64(&mut f, context_len as u64)?;
-    for il in 0..state.k_caches.len() {
-        let k = state.k_caches[il]
+    for il in 0..state.session.k_caches.len() {
+        let k = state.session.k_caches[il]
             .to_vec(Some(stream))
             .map_err(|e| format!("read k cache: {e}"))?;
         write_f32s(&mut f, &k)?;
-        let v = state.v_caches[il]
+        let v = state.session.v_caches[il]
             .to_vec(Some(stream))
             .map_err(|e| format!("read v cache: {e}"))?;
         write_f32s(&mut f, &v)?;
@@ -121,10 +121,10 @@ fn load_kv(
     kv_dim: usize,
 ) -> Result<usize, String> {
     let (n_layer, h_max_seq, h_kv_dim, context_len) = read_kv_header(path)?;
-    if n_layer != state.k_caches.len() || h_max_seq != max_seq_len || h_kv_dim != kv_dim {
+    if n_layer != state.session.k_caches.len() || h_max_seq != max_seq_len || h_kv_dim != kv_dim {
         return Err(format!(
             "kv header mismatch: file (layers={n_layer}, max_seq={h_max_seq}, kv_dim={h_kv_dim}) vs expected (layers={}, max_seq={max_seq_len}, kv_dim={kv_dim})",
-            state.k_caches.len()
+            state.session.k_caches.len()
         ));
     }
     let n_elems = max_seq_len
@@ -136,13 +136,13 @@ fn load_kv(
     for _ in 0..4 {
         let _ = read_u64(&mut f)?;
     }
-    for il in 0..state.k_caches.len() {
+    for il in 0..state.session.k_caches.len() {
         let k = read_f32s(&mut f, n_elems)?;
-        state.k_caches[il]
+        state.session.k_caches[il]
             .copy_from_host(&k, Some(stream))
             .map_err(|e| format!("upload k cache: {e}"))?;
         let v = read_f32s(&mut f, n_elems)?;
-        state.v_caches[il]
+        state.session.v_caches[il]
             .copy_from_host(&v, Some(stream))
             .map_err(|e| format!("upload v cache: {e}"))?;
     }
@@ -279,7 +279,7 @@ fn run_ref(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 
     let t_prefill = Instant::now();
     let first = model
-        .forward_batch(&prompt, 0, &mut state, &stream, true, None)
+        .forward_batch(&prompt, 0, &mut state.run(), &stream, true, None)
         .map_err(|e| format!("prefill: {e}"))?
         .ok_or("prefill did not return a next token")?;
     eprintln!(
@@ -305,7 +305,7 @@ fn run_ref(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     &[0],
                     &[1],
                     prompt.len() + i,
-                    &mut state,
+                    &mut state.run(),
                     &stream,
                     None,
                 )
@@ -327,10 +327,10 @@ fn run_ref(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let masks: Vec<i32> = (0..steps).map(|i| (1i32 << (i + 1)) - 1).collect();
     let t_ref = Instant::now();
     model
-        .forward_verify_tree(&batch, &depths, &masks, prompt.len(), &mut state, &stream, None)
+        .forward_verify_tree(&batch, &depths, &masks, prompt.len(), &mut state.run(), &stream, None)
         .map_err(|e| format!("F32 reference verify: {e}"))?;
     gpu::logit_scale_softcap_f32(
-        &mut state.verify_logits,
+        &mut state.work.verify_logits,
         steps * model.cfg.n_vocab,
         model.cfg.logit_scale,
         model.cfg.logit_softcap,
@@ -338,7 +338,7 @@ fn run_ref(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     )
     .map_err(|e| format!("logit transform: {e}"))?;
     let all_logits = state
-        .verify_logits
+        .work.verify_logits
         .to_vec(Some(&stream))
         .map_err(|e| format!("read ref logits: {e}"))?;
     let logits = &all_logits[..steps * model.cfg.n_vocab];
@@ -411,10 +411,10 @@ fn run_eval(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let masks: Vec<i32> = (0..16).map(|i| (1i32 << (i + 1)) - 1).collect();
     let t_verify = Instant::now();
     model
-        .forward_verify_tree(&batch, &depths, &masks, context_len, &mut state, &stream, None)
+        .forward_verify_tree(&batch, &depths, &masks, context_len, &mut state.run(), &stream, None)
         .map_err(|e| format!("verify: {e}"))?;
     gpu::logit_scale_softcap_f32(
-        &mut state.verify_logits,
+        &mut state.work.verify_logits,
         16 * model.cfg.n_vocab,
         model.cfg.logit_scale,
         model.cfg.logit_softcap,
@@ -422,7 +422,7 @@ fn run_eval(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     )
     .map_err(|e| format!("logit transform: {e}"))?;
     let all_logits = state
-        .verify_logits
+        .work.verify_logits
         .to_vec(Some(&stream))
         .map_err(|e| format!("read logits: {e}"))?;
     write_logits(&out_logits, &all_logits[..16 * model.cfg.n_vocab])?;

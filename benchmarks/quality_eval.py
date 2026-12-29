@@ -26,7 +26,9 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.environ.get("SWIK_MODEL", "")
-BIN = os.path.join(ROOT, "target", "release", "verify_eval")
+BIN = os.path.join(
+    ROOT, "target", "release", "verify_eval" + (".exe" if os.name == "nt" else "")
+)
 SUITE = os.path.join(ROOT, "benchmarks", "prompts.json")
 TOKENS = os.path.join(ROOT, "benchmarks", "tokens")
 STEPS = 16

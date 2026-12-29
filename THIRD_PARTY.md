@@ -8,23 +8,13 @@ Which files in `swik` come from, or follow, which upstream project.
 - **Commit**: `9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe` (tag `b13721`)
 - **License**: MIT, full text below
 - **What was referenced / ported in design**:
-  - `src/models/lfm3.cpp` & `src/models/lfm-base.cpp` → LFM3 hybrid layer graph,
-    ShortConv1D (`B`/`C`/`X` split, `l_cache = 7` causal depthwise conv), per-head
-    sigmoid attention gate, sandwich post-norms, and full/SWA attention layout
-    implemented in `src/model.rs` and `src/ops.rs`.
-  - `src/llama-hparams.h` (`is_masked_swa`, `LLAMA_SWA_TYPE_STANDARD`) → sliding
-    window boundary condition (`pos - k_pos < n_swa`) in `src/ops.rs`.
-  - `src/llama-model.cpp` & `ggml/src/ggml-cpu/ops.cpp` (`ggml_rope_cache_init`,
-    `ggml_compute_forward_rope_flt`, `GGML_ROPE_TYPE_NEOX`) → NeoX rotary embedding
-    and `rope_freqs.weight` frequency divisor formula in `src/ops.rs`.
-  - `src/llama-vocab.cpp` (`tokenizer_pre == "lfm2"`, `LLAMA_VOCAB_PRE_TYPE_LLAMA3`)
-    → pre-tokenizer rules and `ignore_merges` behavior in `src/tokenizer.rs`.
   - `ggml/src/ggml-common.h` & `ggml/src/ggml-quants.c` → I-Quant codebook tables
     (`iq1s_grid`, `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`, `iq3xxs_grid`,
     `iq3s_grid`, `ksigns_iq2xs`, `kmask_iq2xs`, `kvalues_iq4nl`) in
-    `hip/quant_tables.h` and block dequantization formulas (`Q8_0`, `Q2_0`,
-    `Q2_K`, `Q3_K`, `Q4_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
-    `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) in `hip/quant_matmul.hip` and
+    `hip/quant_tables.h`, `src/nano/quant_tables.rs` and
+    `src/probe/iq2s_tables.rs`, and block dequantization formulas (`Q8_0`,
+    `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
+    `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) in `hip/quant_matmul.hip` and
     `hip/quant_wmma16.hip`.
   - `src/models/muse-glimmer.cpp` → Glimmer 1.5 (`muse-glimmer`) architecture
     specification (weightless `embd_norm`, SWA Interleaved RoPE / Global NoPE,
@@ -32,6 +22,9 @@ Which files in `swik` come from, or follow, which upstream project.
     → `src/glimmer_gpu.rs`.
   - `src/llama-vocab.cpp` (`inkling2` pre-tokenizer: contractions stay attached to
     the preceding word) → `pretokenize_bpe` in `src/tokenizer.rs`.
+
+The benchmark C++ harnesses under `benchmarks/` use llama.cpp's public API and
+headers. They are not part of the swik library.
 
 *(Note: The prebuilt `llama-completion` / `libllama.so` used during local parity
 testing was built from `llama.cpp` commit `cbe12fcef`, build 13638, MIT License.)*
@@ -131,8 +124,74 @@ SOFTWARE.
   format and default system text of the model's GGUF `tokenizer.chat_template`
   (Meta). The model weights are not part of this repository.
 
-## 6. Rust Crate Dependencies (Cargo.toml)
+## 6. Benchmark models and data
+
+The model weights and benchmark datasets are not redistributed in this
+repository. The benchmark scripts only reference local files.
+
+- **Muse Glimmer 1.5 30B**: [ISTA-DASLab model card](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF).
+  Check the model card for the weight license and usage terms.
+- **DFlash-2**: [z-lab/dflash](https://github.com/z-lab/dflash). The draft method
+  is described in the repository; the draft weights are not included here.
+- **NemoChonk / Mistral 5 Nano**: [ISTA-DASLab model card](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+  and [Mistral model repository](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+  The weights are not included here.
+- **Prompts and questions**: `benchmarks/prompts.json`,
+  `benchmarks/expert_usage/questions.json`, `benchmarks/expert_usage/tools.json`
+  and `benchmarks/nano_cpu/prompts.json` are original to this repository.
+- **Local datasets**: the repository does not redistribute the 300-conversation
+  dataset or Wikipedia/code-repository text. If you build such a dataset
+  locally, follow the source licenses (Wikipedia text is CC BY-SA 4.0; code
+  repositories keep their own licenses).
+
+## 7. Rust Crate Dependencies (Cargo.toml)
 
 - `half` (MIT OR Apache-2.0) — IEEE 754 `f16` / `bf16` conversions.
 - `memmap2` (MIT OR Apache-2.0) — memory-mapped GGUF file I/O.
 - `rayon` (MIT OR Apache-2.0) — deterministic row-parallel matrix-vector product.
+- `serde` and `serde_json` (MIT OR Apache-2.0) — JSON metadata and benchmark
+  output.
+
+## 8. AMD rocjitsu hardware math models
+
+- **Repository**: https://github.com/ROCm/rocm-systems
+- **Paths**: `emulation/rocjitsu/lib/arith/src/math/exp_model.h` and
+  `emulation/rocjitsu/lib/arith/src/math/rcp_model.h` (develop branch, fetched
+  2026-12-29; see also PR #17899).
+- **License**: MIT, full text below
+- **What was used**: the empirical RDNA3/4 `v_exp_f32` and `v_rcp_f32` fixed-point
+  models, coefficient tables and sparse correction tables. `src/nano/expert/activation.rs`
+  uses those tables and a Rust implementation of the same
+  arithmetic to reproduce the RDNA4 device `tanhf` lowering bit for bit. The
+  GPU kernels still call the device `tanhf`; no rocjitsu code is linked into
+  swik.
+
+```text
+MIT License
+
+Copyright (c) 2026 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## License scope
+
+The MIT license in [LICENSE](LICENSE) covers the swik source code and
+documentation. It does not cover model weights, third-party datasets, or
+third-party trademarks. Those remain under their own terms.

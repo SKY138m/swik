@@ -1,4 +1,5 @@
 /target/
+runs/
 *.gguf
 *.bin
 *.f32
@@ -6,3 +7,5 @@ dumps/
 __pycache__/
 *.pyc
 .DS_Store
+benchmarks/expert_usage/runs/
+benchmarks/expert_usage/records/

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use crate::gguf::{GgmlType, GgufFile, MetadataValue};
 use crate::glimmer_gpu::{GlimmerGpuModel, GpuQuantMatrix};
 use crate::gpu::{self, DeviceBuf, GpuGraphExec, GpuStream};
+pub use crate::engine::DraftTree;
 
 #[derive(Debug, Clone)]
 pub struct DFlashConfig {
@@ -763,62 +764,6 @@ impl DFlashModel {
             depths,
             masks,
         })
-    }
-}
-
-/// Speculative verification tree (node 0 = anchor root, nodes 1..M-1 = draft tokens in topological order).
-#[derive(Debug, Clone)]
-pub struct DraftTree {
-    pub tokens: Vec<usize>,
-    pub parents: Vec<i32>,
-    pub depths: Vec<i32>,
-    pub masks: Vec<i32>,
-}
-
-impl DraftTree {
-    pub fn from_linear(anchor: usize, draft_toks: &[usize]) -> Self {
-        let m = 1 + draft_toks.len();
-        let mut tokens = Vec::with_capacity(m);
-        let mut parents = Vec::with_capacity(m);
-        let mut depths = Vec::with_capacity(m);
-        let mut masks = Vec::with_capacity(m);
-        tokens.push(anchor);
-        parents.push(-1);
-        depths.push(0);
-        masks.push(1i32);
-        for (i, &t) in draft_toks.iter().enumerate() {
-            let idx = i + 1;
-            tokens.push(t);
-            parents.push(i as i32);
-            depths.push(idx as i32);
-            masks.push(masks[i] | (1i32 << idx));
-        }
-        Self {
-            tokens,
-            parents,
-            depths,
-            masks,
-        }
-    }
-
-    /// Walk the tree greedily against target predictions `preds[0..M]`.
-    /// Returns `(accepted_draft_tokens, accepted_node_indices_incl_root, bonus_token)`.
-    pub fn walk_greedy(&self, preds: &[usize]) -> (Vec<usize>, Vec<i32>, usize) {
-        let mut cur = 0usize;
-        let mut acc_toks = Vec::new();
-        let mut path = vec![0i32];
-        loop {
-            let want = preds[cur];
-            let next_child = (1..self.tokens.len())
-                .find(|&j| self.parents[j] == cur as i32 && self.tokens[j] == want);
-            if let Some(child) = next_child {
-                acc_toks.push(want);
-                path.push(child as i32);
-                cur = child;
-            } else {
-                return (acc_toks, path, want);
-            }
-        }
     }
 }
 
