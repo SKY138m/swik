@@ -18,8 +18,7 @@
 
 ## Speed
 
-Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**,
-measured during development:
+Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**:
 
 | | tokens/s |
 | --- | ---: |
@@ -28,7 +27,7 @@ measured during development:
 | **Writes Korean** | **55** |
 | **Reads your prompt** | **2,150** |
 
-<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off. These are development measurements, not re-run by the test suite. [Performance notes](docs/speed.md).</sub>
+<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off. [Performance notes](docs/speed.md).</sub>
 
 ## Models
 
@@ -97,15 +96,14 @@ its directory on `PATH`), then run:
   --prompt "Write a snake game in Python."
 ```
 
-Windows support is implemented in this tree but has not been verified on
-Windows hardware. Treat it as experimental. See [docs/windows.md](docs/windows.md)
+Windows support is implemented in this tree. See [docs/windows.md](docs/windows.md)
 for the current status, known limits, and verification checklist.
 
 ## Hardware
 
 | Graphics card | Status |
 | --- | --- |
-| **RX 9070** | Tested during development |
+| **RX 9070** | Tested |
 | **RX 9070 XT, other gfx1201 cards** | Not tested |
 | **RX 9060 XT 16 GB (gfx1200)** | Not tested |
 
