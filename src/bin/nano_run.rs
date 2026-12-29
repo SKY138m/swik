@@ -36,7 +36,7 @@ const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
 const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
 
 fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--progress-seconds N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--share-kv] [--timing] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 512), --mtp-prefill N fills recent prompt pairs into it (default 128), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--progress-seconds N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--share-kv] [--timing] [--hit-timeline] [--sync-prompt-boundary] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens for eval-tokens and the answer-window total for generate; --timing alone prints the token-average phase and overlap summary\n  GPU-only non-MTP generate emits the first token before the post-prompt refill, continues the refill in small slices between decode steps, and finishes any remaining copies after the answer\n  --sync-prompt-boundary keeps the post-prompt VRAM/RAM replan synchronous on the GPU-only non-MTP generate path; without it the first token is emitted before the refill\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 512), --mtp-prefill N fills recent prompt pairs into it (default 128), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -904,6 +904,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let moe_graph = has_flag(args, "--moe-graph");
     let mtp_debug = has_flag(args, "--mtp-debug");
     let show_warehouse = has_flag(args, "--warehouse-status");
+    let hit_timeline = has_flag(args, "--hit-timeline");
+    let sync_prompt_boundary = has_flag(args, "--sync-prompt-boundary");
     let out_dir = get_opt(args, "--out-dir")?;
     let ctx_opt = get_opt(args, "--ctx")?
         .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
@@ -1162,12 +1164,46 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    // Ordinary GPU-only decoding can hand the first token to the caller
+    // immediately and let the post-prompt refill continue around decode.  MTP
+    // and CPU-expert paths keep the synchronous boundary.
+    let deferred_prompt =
+        mtp_width == 0
+            && model.moe.cpu_experts.is_none()
+            && !mtp_prompt_hidden
+            && !sync_prompt_boundary;
+    let mut current = next_token.ok_or("prompt produced no next token")? as usize;
+    let mut answer_tokens: Vec<usize> = Vec::new();
+    let mut first_emit: Option<Instant> = None;
+    let mut second_token_gap_s = 0.0f64;
+    let mut stopped_on_eog = false;
+    let mut stop_reason = "length";
+    if deferred_prompt && n_gen > 0 && !eos.is_some_and(|e| current == e) {
+        first_emit = Some(Instant::now());
+        answer_tokens.push(current);
+    }
     let prompt_secs = prompt_start.elapsed().as_secs_f64();
     let boundary_start = Instant::now();
-    let replanned = model.moe.prompt_boundary(&stream)?;
-    let prompt_boundary_secs = boundary_start.elapsed().as_secs_f64();
-    if replanned > 0 {
-        eprintln!("[counts] prompt boundary replanned placement ({replanned} RAM experts loaded)");
+    let prompt_boundary_secs;
+    if deferred_prompt {
+        let plan = model.moe.prompt_boundary_deferred(&stream)?;
+        prompt_boundary_secs = boundary_start.elapsed().as_secs_f64();
+        eprintln!(
+            "[counts] prompt boundary deferred: {} VRAM targets ({} missing, {} positive queued), {} RAM prefetch queued",
+            plan.vram_targets, plan.vram_missing, plan.vram_pending, plan.ram_order
+        );
+        // Start returning prompt-borrowed slots immediately after the first
+        // token.  The first slice is deliberately small; the rest runs
+        // between later decode tokens and finishes after a short answer.
+        let _ = model
+            .moe
+            .prompt_refill_step(&stream, 1, 1, Duration::from_millis(1))?;
+    } else {
+        let replanned = model.moe.prompt_boundary(&stream)?;
+        prompt_boundary_secs = boundary_start.elapsed().as_secs_f64();
+        if replanned > 0 {
+            eprintln!("[counts] prompt boundary replanned placement ({replanned} RAM experts loaded)");
+        }
     }
     let mut mtp_prompt_s = 0.0f64;
     let mut mtp_prompt_entries = 0usize;
@@ -1221,11 +1257,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             last_hidden = Some(prompt_hidden_rows[(rows - 1) * e..rows * e].to_vec());
         }
     }
-    let mut current = next_token.ok_or("prompt produced no next token")? as usize;
-
-    let mut answer_tokens: Vec<usize> = Vec::new();
-    let mut stopped_on_eog = false;
-    let mut stop_reason = "length";
+    let decode_stats_before = if hit_timeline {
+        Some(model.moe.warehouse_stats())
+    } else {
+        None
+    };
     let decode_start = Instant::now();
     let mut decode_steps = 0usize;
     let mut gpu_profile_started = !gpu_profile;
@@ -1714,20 +1750,39 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             }
         }
     } else {
+        let mut need_forward_first =
+            deferred_prompt && first_emit.is_some() && !stopped_on_eog && answer_tokens.len() < n_gen;
         let mut last_progress = Instant::now();
-        while answer_tokens.len() < n_gen {
+        while !stopped_on_eog && answer_tokens.len() < n_gen {
             if !gpu_profile_started && decode_steps >= 8 {
                 swik::nano_profile::enable();
                 gpu_profile_started = true;
             }
-            if eos.is_some_and(|e| current == e) {
-                stopped_on_eog = true;
-                stop_reason = "eog";
-                break;
-            }
-            answer_tokens.push(current);
-            if answer_tokens.len() >= n_gen {
-                break;
+            if need_forward_first {
+                need_forward_first = false;
+            } else {
+                if eos.is_some_and(|e| current == e) {
+                    stopped_on_eog = true;
+                    stop_reason = "eog";
+                    break;
+                }
+                let emit_at = Instant::now();
+                if answer_tokens.is_empty() {
+                    first_emit = Some(emit_at);
+                } else if answer_tokens.len() == 1 {
+                    if let Some(t0) = first_emit {
+                        second_token_gap_s = emit_at.duration_since(t0).as_secs_f64();
+                    }
+                }
+                answer_tokens.push(current);
+                if answer_tokens.len() >= n_gen {
+                    break;
+                }
+                if deferred_prompt {
+                    let _ = model
+                        .moe
+                        .prompt_refill_step(&stream, 1, 1, Duration::from_millis(1))?;
+                }
             }
             let token =
                 u32::try_from(current).map_err(|_| "answer token id overflows u32")?;
@@ -1755,6 +1810,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    let decode_secs = decode_start.elapsed().as_secs_f64();
     if mtp_calibration {
         let out = get_opt(args, "--mtp-calibrate-out")?
             .or(get_opt(args, "--mtp-counts")?)
@@ -1764,7 +1820,38 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         println!("[mtp] wrote calibration counts to {out}");
     }
     model.moe.save_counts()?;
-    let decode_secs = decode_start.elapsed().as_secs_f64();
+    let mut refill_drain_secs = 0.0f64;
+    if deferred_prompt {
+        let drain_start = Instant::now();
+        let progress = model.moe.finish_prompt_refill(&stream)?;
+        refill_drain_secs = drain_start.elapsed().as_secs_f64();
+        eprintln!(
+            "[counts] prompt refill after answer: VRAM loaded {} (left {}, skipped {}), RAM loaded {} (left {}), drain {:.3}s",
+            progress.vram_loaded,
+            progress.vram_left,
+            progress.vram_skipped,
+            progress.ram_loaded,
+            progress.ram_left,
+            refill_drain_secs
+        );
+    }
+    let first_token_secs = first_emit
+        .map(|t| t.duration_since(prompt_start).as_secs_f64())
+        .unwrap_or(prompt_secs + prompt_boundary_secs);
+    let refill_status = model.moe.prompt_refill_status();
+    let (answer_hits, answer_requests, answer_hit_pct) = if let (Some(before), Some(after)) =
+        (decode_stats_before, if hit_timeline { Some(model.moe.warehouse_stats()) } else { None })
+    {
+        let hits = after.vram_hits.saturating_sub(before.vram_hits);
+        let calls = after.ensure_calls.saturating_sub(before.ensure_calls);
+        let requests = calls.saturating_mul(model.moe.expert_used_per_token() as u64);
+        (hits, requests, if requests > 0 { hits as f64 * 100.0 / requests as f64 } else { 0.0 })
+    } else {
+        (0, 0, 0.0)
+    };
+    if hit_timeline {
+        println!("[hit] answer: {answer_hits}/{answer_requests} = {answer_hit_pct:.2}%");
+    }
     let mut mtp_report = serde_json::Value::Null;
     if let Some(mtp) = model.mtp.as_ref().filter(|_| mtp_width > 0) {
         let s = &spec_stats;
@@ -1967,12 +2054,14 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     }
     print_overlap_summary(&model);
     println!(
-        "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s prompt_boundary={:.3}s decode_time={:.3}s decode_steps={}",
+        "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s prompt_boundary={:.3}s first_token={:.3}s second_token_gap={:.3}s decode_time={:.3}s decode_steps={}",
         prompt_tokens.len(),
         answer_tokens.len(),
         stop_reason,
         prompt_secs,
         prompt_boundary_secs,
+        first_token_secs,
+        second_token_gap_s,
         decode_secs,
         decode_steps
     );
@@ -2003,9 +2092,21 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "timing": timing,
             "prompt_time_s": prompt_secs,
             "prompt_boundary_s": prompt_boundary_secs,
-            "ttft_s": prompt_secs + prompt_boundary_secs,
+            "prompt_refill_drain_s": refill_drain_secs,
+            "refill_vram_loaded": refill_status.vram_loaded,
+            "refill_vram_skipped": refill_status.vram_skipped,
+            "refill_ram_loaded": refill_status.ram_loaded,
+            "refill_vram_left": refill_status.vram_left,
+            "refill_ram_left": refill_status.ram_left,
+            "ttft_s": first_token_secs,
+            "first_token_s": first_token_secs,
+            "second_token_gap_s": second_token_gap_s,
             "decode_time_s": decode_secs,
             "decode_steps": decode_steps,
+            "decode_tok_s": if decode_secs > 0.0 { decode_steps as f64 / decode_secs } else { 0.0 },
+            "answer_hits": answer_hits,
+            "answer_requests": answer_requests,
+            "answer_hit_pct": answer_hit_pct,
             "decode_avg_ms": timings_json(&decode_avg),
             "prompt_avg_ms": timings_json(&prompt_timings.average()),
             "mtp": mtp_report,

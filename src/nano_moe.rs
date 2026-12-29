@@ -42,7 +42,7 @@ use crate::nano_gpu::{NanoGpuModel, quant_matmul_q8_1_consistent};
 use crate::nano_profile;
 use crate::warehouse::{
     ExpertPart, ExpertSpec, ExpertWarehouse, KvChunkShareConfig, LayerConfig, WarehouseConfig,
-    WarehouseStats,
+    PromptRefillPlan, PromptRefillProgress, WarehouseStats,
 };
 
 /// Free VRAM left untouched when the warehouse caps the requested slot count.
@@ -924,6 +924,39 @@ impl NanoMoeModel {
         let changed = self.warehouse.replan_after_prompt(Some(stream))?;
         self.warehouse.save_counts()?;
         Ok(changed)
+    }
+
+    /// Queue the post-prompt refill without copying.  The caller emits the
+    /// first token before any VRAM or RAM copy starts.
+    pub fn prompt_boundary_deferred(
+        &mut self,
+        stream: &GpuStream,
+    ) -> Result<PromptRefillPlan, String> {
+        self.warehouse.begin_prompt_refill(Some(stream))
+    }
+
+    /// One bounded slice of the queued post-prompt refill.
+    pub fn prompt_refill_step(
+        &mut self,
+        stream: &GpuStream,
+        max_vram: usize,
+        max_ram: usize,
+        budget: Duration,
+    ) -> Result<PromptRefillProgress, String> {
+        self.warehouse
+            .prompt_refill_step(Some(stream), max_vram, max_ram, Some(budget))
+    }
+
+    /// Finish the queued post-prompt refill after a short answer or at exit.
+    pub fn finish_prompt_refill(
+        &mut self,
+        stream: &GpuStream,
+    ) -> Result<PromptRefillProgress, String> {
+        self.warehouse.finish_prompt_refill(Some(stream))
+    }
+
+    pub fn prompt_refill_status(&self) -> PromptRefillProgress {
+        self.warehouse.prompt_refill_status()
     }
 
     /// Save the current decayed counts to the configured counts file.

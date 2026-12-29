@@ -17,13 +17,13 @@
 //! statistics.
 
 use std::alloc::{alloc, dealloc, Layout};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
 
@@ -818,6 +818,18 @@ pub struct ExpertWarehouse {
     /// Tokens observed since the current conversation began.  Drives the
     /// 64/600-token count decay and the periodic count-file save.
     token_clock: u64,
+    /// Deferred post-prompt refill: highest-score missing VRAM targets first,
+    /// followed by the RAM prefetch order.  Filled in small steps so a prompt
+    /// answer can start without waiting for the whole refill.
+    prompt_vram_pending: VecDeque<(u32, u32)>,
+    prompt_vram_target: usize,
+    prompt_vram_missing: usize,
+    prompt_vram_loaded: usize,
+    prompt_vram_skipped: usize,
+    prompt_ram_order: Vec<usize>,
+    prompt_ram_next: usize,
+    prompt_ram_protected: HashSet<usize>,
+    prompt_ram_loaded: usize,
     /// Structural fingerprint of the model file used with the counts file.
     model_fingerprint: String,
     model_path: Option<PathBuf>,
@@ -839,6 +851,25 @@ pub struct ExpertWarehouse {
     /// Shared KV/expert arena chunks.  Empty when `cfg.kv_share` is `None`.
     kv_chunks: Vec<DeviceBuf<u8>>,
     chunk_owner: Vec<ChunkOwner>,
+}
+
+/// Work queued by the deferred post-prompt refill.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PromptRefillPlan {
+    pub vram_targets: usize,
+    pub vram_missing: usize,
+    pub vram_pending: usize,
+    pub ram_order: usize,
+}
+
+/// Refill work that remains after one small refill step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PromptRefillProgress {
+    pub vram_left: usize,
+    pub ram_left: usize,
+    pub vram_loaded: usize,
+    pub ram_loaded: usize,
+    pub vram_skipped: usize,
 }
 
 struct DeferredObservation {
@@ -1071,6 +1102,15 @@ impl ExpertWarehouse {
             staging_busy: false,
             stats,
             token_clock: 0,
+            prompt_vram_pending: VecDeque::new(),
+            prompt_vram_target: 0,
+            prompt_vram_missing: 0,
+            prompt_vram_loaded: 0,
+            prompt_vram_skipped: 0,
+            prompt_ram_order: Vec::new(),
+            prompt_ram_next: 0,
+            prompt_ram_protected: HashSet::new(),
+            prompt_ram_loaded: 0,
             model_fingerprint,
             model_path: model_path.map(|p| p.to_path_buf()),
             prior_fast: vec![0.0; n_experts],
@@ -1092,6 +1132,183 @@ impl ExpertWarehouse {
 
     pub fn config(&self) -> &WarehouseConfig {
         &self.cfg
+    }
+
+    /// Prepare the post-prompt refill without copying anything.  The prompt
+    /// answer can be emitted first; [`Self::prompt_refill_step`] then moves
+    /// the missing positive-score VRAM targets and refills RAM in small
+    /// slices between decode tokens.
+    pub fn begin_prompt_refill(
+        &mut self,
+        _stream: Option<&GpuStream>,
+    ) -> Result<PromptRefillPlan, String> {
+        self.prompt_vram_pending.clear();
+        self.prompt_vram_target = 0;
+        self.prompt_vram_missing = 0;
+        self.prompt_vram_loaded = 0;
+        self.prompt_vram_skipped = 0;
+        self.prompt_ram_order.clear();
+        self.prompt_ram_next = 0;
+        self.prompt_ram_protected.clear();
+        self.prompt_ram_loaded = 0;
+        if self.cfg.freeze_placement {
+            return Ok(PromptRefillPlan::default());
+        }
+        let vram_plan = self.vram_plan();
+        let order = self.expert_order();
+        let mut pending: Vec<(f64, u32, u32)> = Vec::new();
+        for (pos, ids) in vram_plan.iter().enumerate() {
+            let layer = self.layers[pos].layer;
+            self.prompt_vram_target += ids.len();
+            for &id in ids {
+                let Some(&idx) = self.lookup.get(&(layer, id)) else {
+                    continue;
+                };
+                if self.states[idx].vram_slot.is_none() {
+                    self.prompt_vram_missing += 1;
+                    let score = self.policy_key(idx);
+                    // Zero-score slots are already full of an arbitrary
+                    // zero-score resident.  Reloading a different zero-score
+                    // expert is pure copy work, so leave the current resident.
+                    if score > 0.0 {
+                        pending.push((score, layer, id));
+                    }
+                }
+            }
+        }
+        pending.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        self.prompt_vram_pending = pending
+            .into_iter()
+            .map(|(_, layer, id)| (layer, id))
+            .collect();
+        let vram_pending = self.prompt_vram_pending.len();
+        self.set_lru_ranks(&order);
+        self.prompt_ram_order = order;
+        Ok(PromptRefillPlan {
+            vram_targets: self.prompt_vram_target,
+            vram_missing: self.prompt_vram_missing,
+            vram_pending,
+            ram_order: self.prompt_ram_order.len(),
+        })
+    }
+
+    /// Perform one bounded slice of the deferred post-prompt refill.  VRAM
+    /// targets are loaded highest score first, then the RAM prefetch advances
+    /// from its saved cursor.  A target that no longer beats the current
+    /// victim is skipped.  A zero time budget means no work; `None` means no
+    /// time limit.  The caller must run on the model's compute stream.
+    pub fn prompt_refill_step(
+        &mut self,
+        stream: Option<&GpuStream>,
+        max_vram: usize,
+        max_ram: usize,
+        max_time: Option<Duration>,
+    ) -> Result<PromptRefillProgress, String> {
+        let start = Instant::now();
+        let mut vram_done = 0usize;
+        while vram_done < max_vram {
+            if max_time.is_some_and(|limit| start.elapsed() >= limit) {
+                break;
+            }
+            let Some((layer, id)) = self.prompt_vram_pending.pop_front() else {
+                break;
+            };
+            let Some(&idx) = self.lookup.get(&(layer, id)) else {
+                continue;
+            };
+            if self.states[idx].vram_slot.is_some() {
+                continue;
+            }
+            // The target's score and the resident set can change while the
+            // answer is decoded.  Do not copy an expert that no longer beats
+            // the current victim; replacing an equally or more valuable
+            // resident would only add a copy and could evict decode-hot state.
+            if !self.prompt_vram_target_improves(layer, idx) {
+                self.prompt_vram_skipped += 1;
+                continue;
+            }
+            self.ensure_experts_impl(layer, &[id], stream, false, false, true)?;
+            if self.states[idx].vram_slot.is_some() {
+                self.prompt_vram_loaded += 1;
+                vram_done += 1;
+            }
+        }
+        let mut ram_done = 0usize;
+        let mut protected = std::mem::take(&mut self.prompt_ram_protected);
+        while ram_done < max_ram && self.prompt_ram_next < self.prompt_ram_order.len() {
+            if max_time.is_some_and(|limit| start.elapsed() >= limit) {
+                break;
+            }
+            let idx = self.prompt_ram_order[self.prompt_ram_next];
+            self.prompt_ram_next += 1;
+            protected.insert(idx);
+            if self.states[idx].ram.is_some() {
+                continue;
+            }
+            let need = self.specs[idx].ram_bytes();
+            if need == 0 {
+                continue;
+            }
+            let Some(range) = self.allocate_ram(need, &protected, stream)? else {
+                self.prompt_ram_next = self.prompt_ram_order.len();
+                break;
+            };
+            self.read_expert_into_ram(idx, range, stream)?;
+            self.states[idx].ram = Some(range);
+            self.prompt_ram_loaded += 1;
+            ram_done += 1;
+        }
+        self.prompt_ram_protected = protected;
+        Ok(self.prompt_refill_status())
+    }
+
+    /// Finish all queued post-prompt refill work.  Used after a short answer
+    /// or at shutdown so the remaining copies still continue.
+    pub fn finish_prompt_refill(
+        &mut self,
+        stream: Option<&GpuStream>,
+    ) -> Result<PromptRefillProgress, String> {
+        self.prompt_refill_step(stream, usize::MAX, usize::MAX, None)
+    }
+
+    pub fn prompt_refill_status(&self) -> PromptRefillProgress {
+        PromptRefillProgress {
+            vram_left: self.prompt_vram_pending.len(),
+            ram_left: self.prompt_ram_order.len().saturating_sub(self.prompt_ram_next),
+            vram_loaded: self.prompt_vram_loaded,
+            ram_loaded: self.prompt_ram_loaded,
+            vram_skipped: self.prompt_vram_skipped,
+        }
+    }
+
+    /// Whether a missing VRAM target is still worth copying in place of the
+    /// expert the replacement policy would evict right now.  An empty slot
+    /// always accepts the target; with full slots, an equal or colder target
+    /// is skipped rather than causing a copy and a later round trip.
+    fn prompt_vram_target_improves(&self, layer: u32, idx: usize) -> bool {
+        let Some(&layer_pos) = self.layer_pos.get(&layer) else {
+            return false;
+        };
+        if self.find_free_slot(layer_pos).is_some() {
+            return true;
+        }
+        let mut selected = HashSet::new();
+        selected.insert(idx);
+        let Some(slot) = self.choose_vram_victim(layer_pos, &selected) else {
+            return false;
+        };
+        let Some(victim) = self.layers[layer_pos].owner[slot] else {
+            return true;
+        };
+        match self.cfg.replace {
+            ReplacePolicy::Score => self.policy_key(idx) > self.policy_key(victim),
+            ReplacePolicy::Lru => self.states[idx].last_use > self.states[victim].last_use,
+        }
     }
 
     fn policy_key(&self, idx: usize) -> f64 {
@@ -3490,6 +3707,48 @@ mod tests {
             assert_eq!(wh.states[idx].fast, 1.0);
             assert_eq!(wh.states[idx].slow, 1.0);
         }
+    }
+
+    #[test]
+    fn deferred_refill_queues_only_positive_missing_targets() {
+        let mut wh = small_model(0);
+        let idx0 = *wh.lookup.get(&(0, 0)).unwrap();
+        wh.states[idx0].fast = 1.0;
+        let plan = wh.begin_prompt_refill(None).unwrap();
+        assert_eq!(plan.vram_targets, 8);
+        assert_eq!(plan.vram_missing, 8);
+        // Layer 0's plan takes expert 0 plus three zero-score fillers; only
+        // the positive-score expert is worth loading immediately.
+        assert_eq!(plan.vram_pending, 1);
+        assert_eq!(plan.ram_order, wh.specs.len());
+        assert_eq!(wh.prompt_vram_pending.front().copied(), Some((0, 0)));
+        assert_eq!(wh.prompt_ram_next, 0);
+    }
+
+    #[test]
+    fn deferred_refill_skips_cold_targets_and_loads_hot_ones() {
+        let mut wh = small_model(0);
+        for (expert, score) in [(0u32, 10.0), (1, 8.0), (2, 6.0), (3, 4.0)] {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            wh.states[idx].fast = score;
+        }
+        wh.begin_prompt_refill(None).unwrap();
+        for expert in 4..8u32 {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            wh.states[idx].fast = 100.0 + expert as f64;
+        }
+        wh.ensure_experts_impl(0, &[4, 5, 6, 7], None, false, false, false)
+            .unwrap();
+
+        // Expert 0 (score 10) is colder than the worst resident (score 104),
+        // so the refill drops it.  Expert 1 is hotter, so it is loaded.
+        let idx1 = *wh.lookup.get(&(0, 1)).unwrap();
+        wh.states[idx1].fast = 500.0;
+        let progress = wh.prompt_refill_step(None, 1, 0, None).unwrap();
+        assert_eq!(progress.vram_loaded, 1);
+        assert_eq!(progress.vram_skipped, 1);
+        assert_eq!(progress.vram_left, 2);
+        assert!(wh.states[idx1].vram_slot.is_some());
     }
 
     #[test]

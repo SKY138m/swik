@@ -1314,3 +1314,269 @@ does not establish a recovery time.
 | tok/s, swap use and free VRAM during and after the tests | **Met:** RAM run 31.5 tok/s during / 30.3 after, swap 13.67 GiB mean (13.84 max) during / 11.14 after, free VRAM 1.71 during / 1.56 after; VRAM run 32.6 tok/s during / 32.5 after, swap 10.90 GiB throughout, free VRAM 2.87 during / 4.44 after. |
 | Answers are the same as before | **Met:** next token 1073 at 8K/32K and the 211-token generated text are unchanged, and 512-token generations that completed under the RAM and VRAM hogs matched the no-hog baseline prefix byte-for-byte.  The 10-minute runs themselves were terminated while decoding, so their long continuations were not captured. |
 | Host pointers passed to GPU copies are pinned | **Met for the Mistral 5 Nano non-MTP path:** model weights (quantized and f32 vectors), embedding streams, expert RAM/staging/tables, router outputs, combine weights, sparse index arrays and CPU expert outputs use pinned staging or persistent pinned buffers.  Remaining pageable copies are MTP drafting (out of scope), the Glimmer 30B engine's own token/position copies (out of scope), diagnostic binaries/tests, and the rare warehouse fallbacks when a pinned allocation fails (RAM range, staging buffer or table update). |
+
+## Prompt handoff and long-prompt hit counts
+
+### What changed
+
+The Mistral 5 Nano GPU-only prompt path does not borrow expert slots for a
+separate prompt buffer: the prompt batch scratch is its own per-chunk
+`DeviceBuf`, and the expert slots hold the prompt experts themselves.  The
+post-prompt work in the previous path was a synchronous VRAM replan followed
+by a RAM prefetch, both before the first token was emitted.  In the baseline
+runs that VRAM part took 1.771 s (1K prompt, 5,500 slots) and 1.154 s (32K
+prompt, 1,000 slots), and the RAM prefetch took 5.413 s and 3.739 s.
+
+The non-MTP GPU-only `generate` path now does three things:
+
+- It emits the first token immediately after the prompt read, before the
+  post-prompt plan and before any copy.
+- It queues the post-prompt refill without copying: missing VRAM targets with
+  a positive prompt score in descending score order, then the RAM prefetch
+  order.  Zero-score VRAM targets are left alone because their slots already
+  hold an equally scored resident.  Each VRAM target is rechecked against the
+  current replacement victim when processed and dropped if it no longer beats
+  that resident.
+- It runs a small 1 ms slice immediately after the first token, then a bounded
+  slice (at most one VRAM target and one RAM expert, checking the 1 ms budget
+  between items) after each later emitted token.  The remaining queue is
+  finished after the answer.  Refill calls do not count toward `ensure_calls`
+  or `vram_hits`, so the hit-rate window stays decode-only.
+
+The task's first-token wording assumes a separate prompt buffer whose slots
+are borrowed.  This engine has no such loan: the prompt scratch is separate
+and the expert slots hold the prompt experts.  The post-prompt VRAM placement
+is therefore the resident-set update for the next token, and the final path
+defers both that placement and the RAM prefetch.  A hybrid that performed
+the VRAM placement before the first token was measured and not kept; it made
+the second-token gap and the after-answer RAM drain worse (see Limits).
+
+MTP and CPU-expert paths keep the synchronous boundary.  The prompt scratch is
+still fixed by the matrix dimensions and is not part of the expert slots;
+prompts of 100 tokens or fewer do not use the batch path.  The Atomic-style
+"smaller prompt buffer for short follow-ups" item has no separate engine
+counterpart in this design.
+
+### Prompt batch ordering experiment
+
+The prompt batch processes active experts in expert id order.  A temporary
+switch also tried sorting them by projected score per byte so the highest
+score experts would stay resident after the last chunk.  In an A/B with all
+post-prompt work deferred, one run each, the sorted run reduced missing VRAM
+targets from 2,503 to 820 at 1K and from 915 to 149 at 32K, and at 256 tokens
+it gave 90.12% vs 88.64% hit and 29.69 vs 25.06 tok/s at 1K, and 50.81% vs
+50.76% hit and 12.97 vs 12.00 tok/s at 32K.  The 1K and 32K 256-token answers
+matched, but on longer language prompts the sorted run changed answers:
+`ko-06` first differed at token 113 (53699 vs 43779) and `en-05` at token 25
+(47429 vs 39250), while `code-04` matched.  Because the task requires the
+answers to stay the same, the sorting experiment was removed; the prompt
+batch and its arithmetic order are unchanged.  After removal, the final
+binary matched the before binary token for token on the 305-token Korean
+`ko-06` and 345-token English `en-05` prompts.
+
+### Twenty fresh 8K starts
+
+The same 8,192-token prompt was read from a fresh process 20 times with the
+pre-change build, 5,500 slots, 16 GiB of RAM experts, saved counts and one
+8,192-token chunk.  The
+prefill times in seconds, in ascending order, were:
+
+```text
+9.297 9.327 9.335 9.382 9.498 9.874 9.975 10.010 10.230 10.259
+10.434 10.501 10.567 10.601 10.608 10.627 10.673 10.676 10.699 10.779
+```
+
+The mean was 10.168 s, the median 10.346 s and the standard deviation 0.537 s.
+The largest one-dimensional gap was 0.376 s between the fifth and sixth runs,
+but the slower side spans 9.874-10.779 s and the 9.87/9.98/10.01 runs fill the
+middle; there was no clean two-cluster split.  The compute stream is created
+before the model, the router stream in the MoE model, and the worker pool and
+CPU-expert copy stream after both, so the queue creation order was already
+fixed.  The queue-order change was skipped and no second distribution was run.
+
+### First and second token, 1K and 32K
+
+TTFT is measured from the start of prompt reading; model load (17.4-18.3 s in
+these runs) is separate.  The 1K prompt had 1,029 raw tokens, 5,500 slots,
+context 2,048 and an 8,192-token chunk.  The 32K prompt had 32,758 raw tokens,
+1,000 slots, context 33,030 and a 32,768-token chunk.  Both used 16 GiB RAM
+experts, saved counts, `--raw` and `--n-gen 2`.  "Before" is one run with the
+previous path; "after" is the final binary and is the median of three runs
+(range in parentheses).  The after boundary is only the scheduling time; the
+small first refill slice is inside the second-token gap.
+
+| Path | 1K before | 1K after | 32K before | 32K after |
+| --- | ---: | ---: | ---: | ---: |
+| prompt read | 7.893 s | 7.818 s (7.563-7.856) | 36.144 s | 36.661 s (36.658-37.168) |
+| post-prompt boundary | 7.190 s | 0.003 s | 4.898 s | 0.004 s |
+| first token | 15.083 s | 7.818 s (7.563-7.856) | 41.042 s | 36.661 s (36.658-37.168) |
+| second-token gap | 0.616 s | 0.078 s (0.077-0.078) | 0.852 s | 0.214 s (0.209-0.214) |
+| one decode step | 0.618 s | 0.073 s (0.072-0.073) | 0.854 s | 0.191 s (0.186-0.191) |
+
+The cost is explicit: the first token and second-token gap improve, but decode
+throughput and the 256-token post-prompt total worsen (next section).  At 1K
+the post-prompt total goes 15.4 -> 15.6 s and decode 31.59 -> 26.38 tok/s; at
+32K it goes 22.6 -> 28.8 s and 14.68 -> 11.86 tok/s.  This is a
+responsiveness change paid for with throughput and total time, not an
+all-round speedup.  `--sync-prompt-boundary` keeps the previous synchronous
+VRAM/RAM boundary on the GPU-only non-MTP path when throughput matters more
+than the first-token delay.
+
+The baseline boundary split was 1.771 s VRAM + 5.413 s RAM for 1K and 1.154 s
+VRAM + 3.739 s RAM for 32K.  The 256-token runs (three before and three after
+each) gave similar first-token and second-gap values (1K before median
+15.073 s / 0.636 s, after 7.566 s / 0.080 s; 32K before 42.143 s / 0.812 s,
+after 36.095 s / 0.386 s).
+
+### 256 tokens after 1K and 32K
+
+Both binaries generated a fixed 256 tokens with `--ignore-eos`; the first
+token is produced by prompt processing, so 255 decode steps are timed.  The
+window hit rate is VRAM hits over the 255 decode steps, and decode throughput
+is 255 / decode time.  Decode time includes the per-token refill slices but
+not model load, prompt reading or the post-answer drain.  The 1K and 32K
+answers were token-for-token identical before and after (all 256 token IDs
+and the generated text matched).  Both rows are medians of three before and
+three after runs.
+
+| Prompt | Answer hit before | Answer hit after | Decode tok/s before | Decode tok/s after |
+| --- | ---: | ---: | ---: | ---: |
+| 1K, 5,500 slots | 90.25% | 88.64% | 31.59 | 26.38 |
+| 32K, 1,000 slots | 50.84% | 50.76% | 14.68 | 11.86 |
+
+The 32K hit rate is for a 1,000-slot cache (about 7% of the experts).  With
+one 32,768-token chunk, 4,000 and 5,500 slots did not fit in VRAM; 5,500 did
+not fit with 8,192-token chunks either, and 4,000 with 8,192-token chunks fit
+but read the prompt in 72.3 s and produced EOG immediately.  The 1,000-slot
+single-chunk setting is therefore the primary long-context result and is not
+directly comparable to the 11.5 GiB simulator capacity.  The 32K decode rate
+is 19.2% lower than before (the 1K rate is 16.5% lower), while the 32K hit
+rate is essentially unchanged and the 1K hit rate is 1.6 points lower.  This
+is consistent with RAM prefetch and VRAM refill work that used to block the
+first token now running around decode; the 32K after-answer drain also varied
+with how much RAM was resident when the answer ended.  The 32K 256-token
+post-prompt total (boundary plus decode before vs decode plus drain after)
+was 22.6 s vs 28.8 s median (range 23.5-29.3 s after), and the 1K total was
+15.4 s vs 15.6 s median (range 15.0-15.9 s after).  A 256-token answer can
+therefore end later even though its first token is about 6 s earlier at 32K
+and 7.5 s earlier at 1K.  A background copy worker was not added, so the
+refill runs on the model's compute stream.
+
+The after-answer drain shows the remaining copies continuing after short
+answers.  With `--n-gen 2`, the 1K runs loaded 2,378 queued VRAM targets (3
+more were skipped as stale) and 4,198-4,205 RAM experts and drained for
+7.433-7.633 s (median 7.605 s); the 32K runs loaded 816 VRAM targets (6
+skipped) and 2,786-2,951 RAM experts and drained for 5.034-5.267 s (median
+5.044 s).  With 256 tokens the 1K runs loaded 342 VRAM targets (188 skipped)
+and 4,635-5,384 RAM experts (median 4,806) and drained for 5.845-6.212 s
+(median 5.909 s); the 32K runs loaded 295 VRAM targets (8 skipped) and
+2,387-7,287 RAM experts and drained for 3.224-7.821 s (median 7.287 s).  Some
+target experts became resident through decode's own
+on-demand loads, and the stale-target check can drop targets that no longer
+beat the current resident, so the prefetch's own loaded count can be below
+the initial missing count.  The 32K drain spread follows how much RAM was
+resident at the end.  Total command wall time includes this drain; TTFT,
+second-token gap and decode throughput do not.
+
+### Prompt-count rule comparison
+
+A simulator comparison counted a long prompt as at most 32 tokens (`cap 32`)
+or counted only its last 32 tokens (`window 32`).  On all 300 recorded
+conversations at 11.5 GiB VRAM / 16 GiB RAM, score policy, four moves per token
+and prompt decay it gave:
+
+| Rule | Answer hit | 256 after 30K+ prompt | 2,000 after 30K+ prompt | Moves / answer token |
+| --- | ---: | ---: | ---: | ---: |
+| Current prompt-decay rule | 92.04% | 87.69% | 92.97% | 6.80 |
+| Prompt cap 32 tokens | 92.15% | 87.61% | 93.18% | 6.79 |
+| Last-32-token window | 91.44% | 82.69% | 91.65% | 6.82 |
+
+The 32-token mass cap improved overall and 2,000-token hit rates slightly
+(0.11 and 0.20 points) but the first 256 answer tokens after the 100 long
+prompts (30K+ tokens) were 0.08 points lower (paired bootstrap 95% CI -0.14 to
+-0.03 points, 46 wins and 53 losses across the 100 records).  It was not added
+to the engine; the engine keeps the current prompt-decay counting rule.  The
+last-32-token window was much worse.
+
+### Implementation notes
+
+- `src/nano_moe.rs`: the prompt batch stays in expert id order; the deferred
+  boundary and refill wrappers are added here.
+- `src/warehouse.rs`: the deferred refill queue, bounded `prompt_refill_step`,
+  final drain, the recheck that drops a VRAM target which no longer beats the
+  current victim.  The refill uses the existing RAM staging buffer and
+  warehouse allocation path; no new worker thread is involved.
+- `src/bin/nano_run.rs`: the ordinary GPU-only path emits the first token
+  before the boundary, runs the refill slices around decode, drains after the
+  answer, and reports `first_token`, `second_token_gap`, the answer-window hit
+  total and the refill drain time.  `--hit-timeline` now works for `generate`
+  as well as `eval-tokens`.
+
+### Limits
+
+- The engine has no Atomic-style prompt-buffer slot loan; the handoff is the
+  post-prompt VRAM/RAM replan.  Short follow-up buffer sizing has no separate
+  counterpart.
+- Only the non-MTP GPU-only generation path uses the handoff.  MTP drafting and
+  CPU-expert paths still run the synchronous boundary; MTP drafting is outside
+  this change's scope.
+- The per-token refill runs on the same thread and waits for its bounded slice.
+  A true background upload worker (with its own staging and publication) was
+  not added.  The lower decode rate is consistent with the RAM copies
+  continuing around and after decode.
+- For a 256-token answer the post-prompt total at 32K can be larger than
+  before (median 28.8 s vs 22.6 s) even though the first token is about 6 s
+  earlier; at 1K the total was 15.4 s before and 15.6 s after median, with
+  the first token 7.5 s earlier.  The deferred work is paid during decode
+  and the after-answer drain; it is not hidden by another thread.
+- The deferred refill has no separate memory-pressure pause.  The existing
+  token-boundary pressure handler can evict RAM experts while the answer is
+  decoded, and the after-answer refill may then load them again.  The 3.2-7.8
+  s drain spread at 32K coincides with loading 2,387-7,287 RAM experts.
+- A hybrid that performed the post-prompt VRAM placement before the first
+  token was measured at 1K.  It gave a first token of 10.3-10.6 s, a
+  second-token gap of 0.75-0.82 s (the before gap is 0.62 s), and an
+  after-answer RAM drain of 9.6-9.7 s; it was not kept because the early
+  placement changed RAM residency and made the second-token pause and the
+  total drain worse.
+- A RAM-target guard that skipped a queued RAM target whenever it would evict
+  a hotter resident was tested on the fully deferred path.  At 1K it skipped
+  about 6,250 targets and changed the drain from 7.43-7.63 s to 9.29-9.56 s
+  while loading 4,117-4,223 RAM experts (4,198-4,205 without it); at 32K one
+  run drained in 6.85 s with the guard vs 5.04-5.27 s without it.  The
+  guard scans the resident set for each skipped target, and that cost
+  dominated, so it was removed.
+- The VRAM stale-target check uses a strict comparison and does not apply the
+  1.15x prompt-boundary margin.  Under `ReplacePolicy::Lru` the check compares
+  `last_use`; a prompt-time target is usually older than a decode-time
+  resident, so the deferred refill is effectively off for LRU.
+- The prompt-order sort improved hit rate and decode speed in the A/B runs
+  but changed answers on two longer language prompts (see the experiment
+  section).  It remains a possible follow-up only with an answer-preserving
+  way to keep the post-prompt favourites resident.
+- The prompt batch order is unchanged, so prompt arithmetic matches the
+  previous path.  Without the rejected prompt-order sort, the boundary has
+  more missing VRAM targets (2,503 at 1K and 915 at 32K in the A/B runs) and
+  the deferred refill must load more of them during decode.  This is a cost of
+  keeping answers unchanged.
+- The 32K primary run uses 1,000 slots because larger caches did not fit with
+  the single-chunk prompt scratch.  The long-prompt hit rate is therefore much
+  lower than the simulator's 11.5 GiB result and is a capacity comparison, not
+  a rule comparison.
+- Answer equality was checked on the 1K and 32K prompts and the Korean and
+  English question prompts; it is not an exhaustive test of every near-tie.
+- Startup variance remains (9.3-10.8 s for the 8K read) and is not a queue
+  ordering effect in these runs.
+- The simulator cap/window comparison covers the recorded 30K+ and short
+  prompts in this dataset; it has no 512- or 4,096-token conversation bucket.
+  The paired interval uses 100 long records and is not a general workload
+  guarantee.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Fresh-start 8K read distribution before and after | **Conditional item not triggered; queue order unchanged:** 20 fresh starts spanned 9.297-10.779 s (median 10.346 s, mean 10.168 s); no clean two-cluster split was found, and the compute/router/copy queue creation order was already fixed, so no queue change or after distribution was required. |
+| First token and second-token pause at 1K and 32K, before and after | **Met:** 1K 15.083 -> 7.818 s first token and 0.616 -> 0.078 s second gap; 32K 41.042 -> 36.661 s first token and 0.852 -> 0.214 s second gap (after is median of three). |
+| 256 tokens after 32K: hit rate and tok/s | **Met as a measurement, with a tradeoff:** 50.84% -> 50.76% answer-window VRAM hit and 14.68 -> 11.86 decode tok/s at 1,000 slots; the 1K hit went 90.25% -> 88.64% and 31.59 -> 26.38 tok/s.  All four values are medians of three runs.  Answers were identical, but the post-prompt total rose from 22.6 to 28.8 s median at 32K and from 15.4 to 15.6 s at 1K.  The simulator comparison is in the table above. |
+| Answers stay the same | **Met on the checked prompts:** 1K and 32K 256-token runs matched all token IDs and generated text before and after, and the `--n-gen 2` runs also matched; the 305-token Korean `ko-06` and 345-token English `en-05` prompts matched the before binary token for token. |
