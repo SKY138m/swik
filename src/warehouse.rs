@@ -20,7 +20,8 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
@@ -29,6 +30,64 @@ const PAGE: usize = crate::platform::PAGE_SIZE;
 const ALIGN: usize = 64;
 const RAM_CHUNK_BYTES: usize = 256 << 20;
 const GIB: u64 = 1 << 30;
+
+fn fnv1a64(bytes: &[u8], mut h: u64) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn read_exact_at_cross(file: &File, mut buf: &mut [u8], mut offset: u64) -> bool {
+    while !buf.is_empty() {
+        match crate::platform::read_at(file, buf, offset) {
+            Ok(0) => return false,
+            Ok(n) => {
+                let (_, rest) = buf.split_at_mut(n);
+                buf = rest;
+                offset += n as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Fast structural model fingerprint.  It hashes the expert geometry and a
+/// small sample of the file (first and last 64 KiB) so another model with a
+/// different layout or header is not silently given this model's counts.
+fn model_fingerprint(model_path: Option<&Path>, specs: &[ExpertSpec]) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a64(&(specs.len() as u64).to_le_bytes(), h);
+    for s in specs {
+        h = fnv1a64(&s.layer.to_le_bytes(), h);
+        h = fnv1a64(&s.expert.to_le_bytes(), h);
+        h = fnv1a64(&s.up.file_offset.to_le_bytes(), h);
+        h = fnv1a64(&s.up.bytes.to_le_bytes(), h);
+        h = fnv1a64(&s.down.file_offset.to_le_bytes(), h);
+        h = fnv1a64(&s.down.bytes.to_le_bytes(), h);
+        h = fnv1a64(&(s.cpu_copy_bytes as u64).to_le_bytes(), h);
+    }
+    if let Some(path) = model_path
+        && let Ok(mut f) = File::open(path)
+        && let Ok(meta) = f.metadata()
+    {
+        h = fnv1a64(&meta.len().to_le_bytes(), h);
+        let mut head = vec![0u8; 64 * 1024];
+        if let Ok(n) = f.read(&mut head) {
+            h = fnv1a64(&head[..n], h);
+        }
+        let tail_len = meta.len().min(64 * 1024);
+        if tail_len > 0 {
+            let mut tail = vec![0u8; tail_len as usize];
+            if read_exact_at_cross(&f, &mut tail, meta.len() - tail_len) {
+                h = fnv1a64(&tail, h);
+            }
+        }
+    }
+    format!("{h:016x}")
+}
 
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) / a * a
@@ -107,6 +166,42 @@ pub struct LayerGeometry {
     pub slot_stride: usize,
 }
 
+/// Online VRAM replacement policy.  Score evicts the lowest decayed-use-per-
+/// byte expert and is the default; LRU keeps the existing last-use order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReplacePolicy {
+    Lru,
+    #[default]
+    Score,
+}
+
+impl ReplacePolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lru" => Some(Self::Lru),
+            "score" => Some(Self::Score),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lru => "lru",
+            Self::Score => "score",
+        }
+    }
+}
+
+/// Persistent expert-use counts.  `path` is both the save target and, when it
+/// already exists, the load source.  If it does not exist, `default_path` is
+/// tried before starting without a prior placement.
+#[derive(Clone, Debug)]
+pub struct CountsConfig {
+    pub path: PathBuf,
+    pub default_path: Option<PathBuf>,
+    pub warm_start: bool,
+}
+
 /// Warehouse tuning.  `ram_limit_bytes` is a hard limit on allocated RAM
 /// (experts, CPU copies and alignment padding).
 #[derive(Clone, Debug)]
@@ -125,6 +220,13 @@ pub struct WarehouseConfig {
     /// Linux `/proc/pressure/memory` `some avg10` threshold in percent.
     /// Ignored on platforms without PSI (Windows).
     pub psi_some_limit_pct: f64,
+    /// Online VRAM replacement policy.
+    pub replace: ReplacePolicy,
+    /// Keep the loaded VRAM placement fixed; no online replacement or
+    /// prompt-boundary replan.
+    pub freeze_placement: bool,
+    /// Optional expert-use counts file for startup placement and saving.
+    pub counts: Option<CountsConfig>,
 }
 
 impl WarehouseConfig {
@@ -139,6 +241,9 @@ impl WarehouseConfig {
             ram_low_water_bytes: 1_342_177_280,
             ram_target_bytes: 2_147_483_648,
             psi_some_limit_pct: 10.0,
+            replace: ReplacePolicy::Score,
+            freeze_placement: false,
+            counts: None,
         }
     }
 
@@ -153,6 +258,9 @@ impl WarehouseConfig {
             ram_low_water_bytes: 1_342_177_280,
             ram_target_bytes: 2_147_483_648,
             psi_some_limit_pct: 10.0,
+            replace: ReplacePolicy::Score,
+            freeze_placement: false,
+            counts: None,
         }
     }
 }
@@ -541,6 +649,9 @@ struct ExpertState {
     last_use: u64,
     use_count: u64,
     miss_count: u64,
+    /// Decayed use counters: half-life 64 and 600 tokens.
+    fast: f64,
+    slow: f64,
 }
 
 struct LayerState {
@@ -644,6 +755,20 @@ pub struct ExpertWarehouse {
     staging: Option<StagingBuf>,
     staging_busy: bool,
     stats: WarehouseStats,
+    /// Tokens observed since the current conversation began.  Drives the
+    /// 64/600-token count decay and the periodic count-file save.
+    token_clock: u64,
+    /// Structural fingerprint of the model file used with the counts file.
+    model_fingerprint: String,
+    model_path: Option<PathBuf>,
+    /// Counts loaded from a previous run.  Online counters start at zero for
+    /// this conversation, while saved files merge these aged priors with the
+    /// current conversation's counts.
+    prior_fast: Vec<f64>,
+    prior_slow: Vec<f64>,
+    /// True when the latest successful load came from the user's saved counts
+    /// file rather than the fallback default counts file.
+    loaded_from_saved: bool,
 }
 
 impl ExpertWarehouse {
@@ -811,6 +936,8 @@ impl ExpertWarehouse {
                 last_use: 0,
                 use_count: 0,
                 miss_count: 0,
+                fast: 0.0,
+                slow: 0.0,
             })
             .collect();
         let ram = RamStore::new(cfg.ram_limit_bytes, cfg.pinned_ram, cfg.dry_run);
@@ -820,6 +947,8 @@ impl ExpertWarehouse {
             stats.direct_io_fallback = true;
         }
         stats.pinned_fallback = cfg.pinned_ram && !ram.pinned_active && !cfg.dry_run;
+        let model_fingerprint = model_fingerprint(model_path, &specs);
+        let n_experts = specs.len();
         Ok(Self {
             specs,
             lookup,
@@ -835,11 +964,510 @@ impl ExpertWarehouse {
             staging,
             staging_busy: false,
             stats,
+            token_clock: 0,
+            model_fingerprint,
+            model_path: model_path.map(|p| p.to_path_buf()),
+            prior_fast: vec![0.0; n_experts],
+            prior_slow: vec![0.0; n_experts],
+            loaded_from_saved: false,
         })
     }
 
     pub fn config(&self) -> &WarehouseConfig {
         &self.cfg
+    }
+
+    fn policy_key(&self, idx: usize) -> f64 {
+        let s = &self.states[idx];
+        let score = s.fast + 0.5 * s.slow;
+        let bytes = self.specs[idx].total_bytes().max(1) as f64;
+        score / bytes
+    }
+
+    fn expert_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.specs.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.policy_key(b)
+                .partial_cmp(&self.policy_key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.specs[a].layer.cmp(&self.specs[b].layer))
+                .then_with(|| self.specs[a].expert.cmp(&self.specs[b].expert))
+        });
+        order
+    }
+
+    fn layer_expert_order(&self, layer: u32) -> Vec<usize> {
+        let mut order: Vec<usize> = self
+            .specs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.layer == layer)
+            .map(|(i, _)| i)
+            .collect();
+        order.sort_by(|&a, &b| {
+            self.policy_key(b)
+                .partial_cmp(&self.policy_key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.specs[a].expert.cmp(&self.specs[b].expert))
+        });
+        order
+    }
+
+    fn layer_expert_count(&self, pos: usize) -> usize {
+        let layer = self.layers[pos].layer;
+        self.specs
+            .iter()
+            .filter(|s| s.layer == layer)
+            .map(|s| s.expert as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn note_selected(&mut self, selected: &[usize]) {
+        for &idx in selected {
+            let resident = self.states[idx].vram_slot.is_some();
+            let st = &mut self.states[idx];
+            if !resident {
+                st.miss_count += 1;
+            }
+            st.use_count += 1;
+            st.last_use = self.clock;
+            st.fast += 1.0;
+            st.slow += 1.0;
+        }
+    }
+
+    pub fn reset_conversation_counts(&mut self) {
+        for st in &mut self.states {
+            st.fast = 0.0;
+            st.slow = 0.0;
+            st.use_count = 0;
+            st.miss_count = 0;
+        }
+        self.token_clock = 0;
+    }
+
+    /// Start one model token.  The decay and periodic save happen in
+    /// [`Self::end_token`] after the token's selections have been observed.
+    pub fn begin_token(&mut self) {
+        self.token_clock = self.token_clock.saturating_add(1);
+    }
+
+    /// Finish one model token: halves the fast counter every 64 tokens and the
+    /// slow counter every 600 tokens, and saves periodically when a counts
+    /// file is configured.
+    pub fn end_token(&mut self) {
+        if self.token_clock % 64 == 0 {
+            for st in &mut self.states {
+                st.fast *= 0.5;
+            }
+        }
+        if self.token_clock % 600 == 0 {
+            for st in &mut self.states {
+                st.slow *= 0.5;
+            }
+        }
+        if self.token_clock % 1024 == 0 {
+            if let Err(e) = self.save_counts() {
+                eprintln!("[counts] periodic save failed: {e}");
+            }
+        }
+    }
+
+    fn set_lru_ranks(&mut self, order: &[usize]) {
+        let n = order.len();
+        for (rank, &idx) in order.iter().enumerate() {
+            // `order` is best-to-worst, so the best expert must get the
+            // largest last-use clock and the worst the smallest.
+            self.states[idx].last_use = (n - rank) as u64;
+        }
+        self.clock = n as u64 + 1;
+    }
+
+    fn capture_prior_counts(&mut self) {
+        self.prior_fast = self.states.iter().map(|st| st.fast).collect();
+        self.prior_slow = self.states.iter().map(|st| st.slow).collect();
+    }
+
+    fn load_counts_from_json(&mut self, value: &serde_json::Value, saved: bool) -> Result<usize, String> {
+        if let Some(fp) = value.get("fingerprint").and_then(|v| v.as_str()) {
+            if fp != self.model_fingerprint {
+                return Err(format!(
+                    "expert counts fingerprint {fp} does not match model {}",
+                    self.model_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".into())
+                ));
+            }
+        } else if saved {
+            return Err("saved expert counts have no model fingerprint".into());
+        }
+        let has_fingerprint = value.get("fingerprint").and_then(|v| v.as_str()).is_some();
+        if !has_fingerprint
+            && let Some(model) = value.get("model").and_then(|v| v.as_str())
+            && let Some(path) = self.model_path.as_ref()
+        {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if model != name {
+                return Err(format!(
+                    "expert counts were made for model {model}, not {name}"
+                ));
+            }
+        }
+        let layer_ids = value
+            .get("layer_ids")
+            .and_then(|v| v.as_array())
+            .ok_or("expert counts missing layer_ids")?;
+        let ours: Vec<u64> = self.layers.iter().map(|l| l.layer as u64).collect();
+        let theirs: Vec<u64> = layer_ids
+            .iter()
+            .map(|v| v.as_u64().ok_or("expert counts layer_ids must be integers"))
+            .collect::<Result<_, _>>()?;
+        if ours != theirs {
+            return Err(format!(
+                "expert counts layer list {:?} does not match model {:?}",
+                theirs, ours
+            ));
+        }
+        if let Some(bytes) = value.get("expert_bytes").and_then(|v| v.as_array()) {
+            for (pos, got) in bytes.iter().enumerate() {
+                let Some(got) = got.as_u64() else {
+                    return Err("expert_bytes must be integers".into());
+                };
+                if pos >= self.layers.len() {
+                    return Err("expert_bytes has too many layers".into());
+                }
+                let layer = self.layers[pos].layer;
+                let want = self
+                    .specs
+                    .iter()
+                    .find(|s| s.layer == layer)
+                    .map(|s| s.total_bytes() as u64)
+                    .unwrap_or(0);
+                if got != want {
+                    return Err(format!(
+                        "expert counts layer {layer} expert_bytes {got} does not match model {want}"
+                    ));
+                }
+            }
+        }
+        let (fast_rows, slow_rows): (Vec<Vec<f64>>, Vec<Vec<f64>>) = if let (Some(fast), Some(slow)) =
+            (value.get("fast"), value.get("slow"))
+        {
+            let parse = |v: &serde_json::Value| -> Result<Vec<Vec<f64>>, String> {
+                v.as_array()
+                    .ok_or("fast/slow counts must be arrays")?
+                    .iter()
+                    .map(|row| {
+                        row.as_array()
+                            .ok_or("fast/slow rows must be arrays")?
+                            .iter()
+                            .map(|x| x.as_f64().ok_or_else(|| "fast/slow values must be numbers".into()))
+                            .collect()
+                    })
+                    .collect()
+            };
+            (parse(fast)?, parse(slow)?)
+        } else if let Some(counts) = value.get("counts") {
+            let rows: Vec<Vec<f64>> = counts
+                .as_array()
+                .ok_or("counts must be an array")?
+                .iter()
+                .map(|row| {
+                    row.as_array()
+                        .ok_or("counts rows must be arrays")?
+                        .iter()
+                        .map(|x| {
+                            x.as_f64()
+                                .filter(|v| v.is_finite() && *v >= 0.0)
+                                .ok_or_else(|| "counts values must be non-negative numbers".into())
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, String>>()?;
+            (rows.clone(), rows)
+        } else {
+            return Err("expert counts need fast/slow arrays or counts".into());
+        };
+        if fast_rows.len() != self.layers.len() || slow_rows.len() != self.layers.len() {
+            return Err(format!(
+                "expert counts have {} layers, model has {}",
+                fast_rows.len(),
+                self.layers.len()
+            ));
+        }
+        let mut nonzero = 0usize;
+        for pos in 0..self.layers.len() {
+            let layer = self.layers[pos].layer;
+            let expected = self.layer_expert_count(pos);
+            let frow = &fast_rows[pos];
+            let srow = &slow_rows[pos];
+            if frow.len() != expected || srow.len() != expected {
+                return Err(format!(
+                    "expert counts layer {layer} has {}/{} experts, model has {expected}",
+                    frow.len(),
+                    srow.len()
+                ));
+            }
+            for expert in 0..expected {
+                let Some(&idx) = self.lookup.get(&(layer, expert as u32)) else {
+                    continue;
+                };
+                let f = frow[expert];
+                let s = srow[expert];
+                if !f.is_finite() || !s.is_finite() || f < 0.0 || s < 0.0 {
+                    return Err(format!(
+                        "expert counts layer {layer} expert {expert} must be finite and non-negative"
+                    ));
+                }
+                self.states[idx].fast = f;
+                self.states[idx].slow = s;
+                if f > 0.0 || s > 0.0 {
+                    nonzero += 1;
+                }
+            }
+        }
+        Ok(nonzero)
+    }
+
+    fn load_counts(&mut self) -> Result<usize, String> {
+        let Some(cc) = self.cfg.counts.clone() else {
+            return Ok(0);
+        };
+        self.loaded_from_saved = false;
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if cc.path.exists() {
+            candidates.push((cc.path.clone(), true));
+        }
+        if let Some(p) = cc.default_path.as_ref().filter(|p| p.exists())
+            && !candidates.iter().any(|(q, _)| q == p)
+        {
+            candidates.push((p.clone(), false));
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        for (path, is_saved) in candidates {
+            self.reset_conversation_counts();
+            self.clear_prior_counts();
+            let loaded = (|| -> Result<usize, String> {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("read expert counts {}: {e}", path.display()))?;
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("parse expert counts {}: {e}", path.display()))?;
+                let saved_schema = value.get("fingerprint").is_some();
+                self.load_counts_from_json(&value, is_saved && saved_schema)
+            })();
+            match loaded {
+                Ok(n) => {
+                    self.loaded_from_saved = is_saved;
+                    return Ok(n);
+                }
+                Err(e) => eprintln!("[counts] ignoring {}: {e}", path.display()),
+            }
+        }
+        self.reset_conversation_counts();
+        self.clear_prior_counts();
+        eprintln!("[counts] no usable counts file; starting with no prior placement");
+        Ok(0)
+    }
+
+    fn clear_prior_counts(&mut self) {
+        self.prior_fast.fill(0.0);
+        self.prior_slow.fill(0.0);
+    }
+
+    /// Per-layer VRAM selection for the current counts.  This must be taken
+    /// before the online counts are reset after a warm start.
+    fn vram_plan(&self) -> Vec<Vec<u32>> {
+        let mut plan = Vec::with_capacity(self.layers.len());
+        for pos in 0..self.layers.len() {
+            let layer = self.layers[pos].layer;
+            let cap = self.layers[pos].slot_capacity;
+            let ids = self
+                .layer_expert_order(layer)
+                .into_iter()
+                .take(cap)
+                .map(|i| self.specs[i].expert)
+                .collect();
+            plan.push(ids);
+        }
+        plan
+    }
+
+    /// Fill VRAM and RAM from the loaded/default counts and start a fresh
+    /// conversation observation window.  The counts that selected this
+    /// startup placement are kept as LRU order but not as current usage.
+    pub fn warm_start(&mut self, stream: Option<&GpuStream>) -> Result<usize, String> {
+        let Some(cc) = self.cfg.counts.clone() else {
+            return Ok(0);
+        };
+        let nonzero = self.load_counts()?;
+        if nonzero == 0 {
+            self.reset_conversation_counts();
+            return Ok(0);
+        }
+        let vram_plan = self.vram_plan();
+        let order = self.expert_order();
+        if self.loaded_from_saved {
+            self.capture_prior_counts();
+        } else {
+            self.clear_prior_counts();
+        }
+        self.reset_conversation_counts();
+        if !cc.warm_start || self.cfg.dry_run {
+            return Ok(nonzero);
+        }
+        for (pos, ids) in vram_plan.iter().enumerate() {
+            let layer = self.layers[pos].layer;
+            if !ids.is_empty() {
+                self.ensure_experts_impl(layer, ids, stream, false, false)?;
+            }
+        }
+        self.fill_ram_from_order(&order, stream)?;
+        self.set_lru_ranks(&order);
+        Ok(nonzero)
+    }
+
+    fn fill_ram_from_order(
+        &mut self,
+        order: &[usize],
+        stream: Option<&GpuStream>,
+    ) -> Result<usize, String> {
+        if self.cfg.dry_run {
+            return Ok(0);
+        }
+        let mut protected: HashSet<usize> = HashSet::new();
+        let mut loaded = 0usize;
+        for &idx in order {
+            if self.states[idx].ram.is_some() {
+                protected.insert(idx);
+                continue;
+            }
+            let need = self.specs[idx].ram_bytes();
+            if need == 0 {
+                protected.insert(idx);
+                continue;
+            }
+            let Some(range) = self.allocate_ram(need, &protected, stream)? else {
+                break;
+            };
+            self.read_expert_into_ram(idx, range, stream)?;
+            self.states[idx].ram = Some(range);
+            protected.insert(idx);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Replan all VRAM placements after a prompt from the counts observed so
+    /// far, then fill free RAM in descending score/byte order.  This is the
+    /// one-shot prompt-boundary reordering, not an online move.
+    pub fn replan_after_prompt(&mut self, stream: Option<&GpuStream>) -> Result<usize, String> {
+        if self.cfg.freeze_placement {
+            return Ok(0);
+        }
+        if let Some(s) = stream {
+            s.sync()?;
+        }
+        let vram_plan = self.vram_plan();
+        let order = self.expert_order();
+        for (pos, ids) in vram_plan.iter().enumerate() {
+            let layer = self.layers[pos].layer;
+            if !ids.is_empty() {
+                self.ensure_experts_impl(layer, ids, stream, false, false)?;
+            }
+        }
+        let loaded = self.fill_ram_from_order(&order, stream)?;
+        self.set_lru_ranks(&order);
+        Ok(loaded)
+    }
+
+    fn counts_json(&self) -> serde_json::Value {
+        let layer_ids: Vec<u64> = self.layers.iter().map(|l| l.layer as u64).collect();
+        let expert_bytes: Vec<u64> = self
+            .layers
+            .iter()
+            .map(|l| {
+                self.specs
+                    .iter()
+                    .find(|s| s.layer == l.layer)
+                    .map(|s| s.total_bytes() as u64)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let mut fast_rows = Vec::with_capacity(self.layers.len());
+        let mut slow_rows = Vec::with_capacity(self.layers.len());
+        let fast_decay = 2f64.powf(-(self.token_clock as f64) / 64.0);
+        let slow_decay = 2f64.powf(-(self.token_clock as f64) / 600.0);
+        for (pos, l) in self.layers.iter().enumerate() {
+            let n = self.layer_expert_count(pos);
+            let mut f = Vec::with_capacity(n);
+            let mut s = Vec::with_capacity(n);
+            for expert in 0..n {
+                let idx = self
+                    .lookup
+                    .get(&(l.layer, expert as u32))
+                    .copied();
+                if let Some(idx) = idx {
+                    f.push(self.states[idx].fast + self.prior_fast[idx] * fast_decay);
+                    s.push(self.states[idx].slow + self.prior_slow[idx] * slow_decay);
+                } else {
+                    f.push(0.0);
+                    s.push(0.0);
+                }
+            }
+            fast_rows.push(f);
+            slow_rows.push(s);
+        }
+        serde_json::json!({
+            "schema": "swik_expert_counts_v1",
+            "model": self.model_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
+            "fingerprint": self.model_fingerprint,
+            "layer_ids": layer_ids,
+            "expert_bytes": expert_bytes,
+            "tokens_observed": self.token_clock,
+            "fast": fast_rows,
+            "slow": slow_rows,
+        })
+    }
+
+    /// Save current decayed counts to the configured counts file.  No-op when
+    /// no counts file was configured.
+    pub fn save_counts(&self) -> Result<(), String> {
+        let Some(cc) = self.cfg.counts.as_ref() else {
+            return Ok(());
+        };
+        if let Some(parent) = cc.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create counts directory {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string(&self.counts_json())
+            .map_err(|e| format!("serialize expert counts: {e}"))?;
+        let mut tmp = cc.path.clone().into_os_string();
+        tmp.push(format!(".tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "write expert counts temp {}: {e}",
+                tmp.display()
+            ));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &cc.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "replace expert counts {}: {e}",
+                cc.path.display()
+            ));
+        }
+        Ok(())
     }
 
     pub fn layer_geometry(&self, layer: u32) -> Result<LayerGeometry, String> {
@@ -1530,24 +2158,32 @@ impl ExpertWarehouse {
 
     fn choose_ram_victim(&self, protected: &HashSet<usize>) -> Option<(usize, bool)> {
         // Priority: CPU copies, RAM copies of VRAM-resident experts, then
-        // other RAM experts.  Within each class evict the least recently used.
-        let mut best: Option<(usize, bool, u64)> = None;
+        // other RAM experts.  Within each class use the configured policy.
+        let ram_key = |i: usize, st: &ExpertState| -> f64 {
+            match self.cfg.replace {
+                ReplacePolicy::Lru => st.last_use as f64,
+                ReplacePolicy::Score => self.policy_key(i),
+            }
+        };
+        let mut best: Option<(usize, bool, f64, u64)> = None;
         for (i, st) in self.states.iter().enumerate() {
             if st.cpu_copy.is_some() {
                 if protected.contains(&i) {
                     continue;
                 }
-                let key = st.last_use;
-                if best.map_or(true, |(_, _, k)| key < k) {
-                    best = Some((i, true, key));
+                let key = ram_key(i, st);
+                if best.map_or(true, |(_, _, k, last)| {
+                    key < k || (key == k && st.last_use < last)
+                }) {
+                    best = Some((i, true, key, st.last_use));
                 }
             }
         }
-        if let Some((i, _, _)) = best {
+        if let Some((i, _, _, _)) = best {
             return Some((i, true));
         }
         for category in [true, false] {
-            let mut best: Option<(usize, u64)> = None;
+            let mut best: Option<(usize, f64, u64)> = None;
             for (i, st) in self.states.iter().enumerate() {
                 if protected.contains(&i) || st.ram.is_none() {
                     continue;
@@ -1556,12 +2192,14 @@ impl ExpertWarehouse {
                 if also_vram != category {
                     continue;
                 }
-                let key = st.last_use;
-                if best.map_or(true, |(_, k)| key < k) {
-                    best = Some((i, key));
+                let key = ram_key(i, st);
+                if best.map_or(true, |(_, k, last)| {
+                    key < k || (key == k && st.last_use < last)
+                }) {
+                    best = Some((i, key, st.last_use));
                 }
             }
-            if let Some((i, _)) = best {
+            if let Some((i, _, _)) = best {
                 return Some((i, false));
             }
         }
@@ -1651,6 +2289,42 @@ impl ExpertWarehouse {
         Ok(())
     }
 
+    /// Pick a non-selected VRAM slot owner to evict under the configured
+    /// replacement policy.  The caller must already know there is no empty
+    /// slot.
+    fn choose_vram_victim(
+        &self,
+        layer_pos: usize,
+        selected: &HashSet<usize>,
+    ) -> Option<usize> {
+        if self.cfg.freeze_placement {
+            return None;
+        }
+        let l = &self.layers[layer_pos];
+        let mut best: Option<(usize, f64, u64)> = None;
+        for (slot, owner) in l.owner.iter().enumerate() {
+            let Some(v) = *owner else { continue };
+            if selected.contains(&v) {
+                continue;
+            }
+            let last = self.states[v].last_use;
+            let key = match self.cfg.replace {
+                ReplacePolicy::Lru => last as f64,
+                ReplacePolicy::Score => self.policy_key(v),
+            };
+            let better = match best {
+                None => true,
+                Some((_, bk, bt)) => {
+                    key < bk || (key == bk && (last < bt || (last == bt && slot < best.unwrap().0)))
+                }
+            };
+            if better {
+                best = Some((slot, key, last));
+            }
+        }
+        best.map(|(slot, _, _)| slot)
+    }
+
     /// Make the selected experts resident in VRAM.  The stream must be the
     /// same stream used by the model's kernels.  The method synchronizes at
     /// the end so copy sources can be safely reused by the next layer.
@@ -1660,11 +2334,21 @@ impl ExpertWarehouse {
         ids: &[u32],
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
+        self.ensure_experts_impl(layer, ids, stream, true, true)
+    }
+
+    fn ensure_experts_impl(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        stream: Option<&GpuStream>,
+        observe: bool,
+        record_stats: bool,
+    ) -> Result<(), String> {
         if !self.cfg.dry_run && stream.is_none() {
             return Err("ensure_experts requires a GPU stream".into());
         }
         self.clock = self.clock.wrapping_add(1);
-        let clock = self.clock;
         let layer_pos = self
             .layer_pos
             .get(&layer)
@@ -1689,20 +2373,17 @@ impl ExpertWarehouse {
                 self.layers[layer_pos].slot_capacity
             ));
         }
-        for &idx in &selected {
-            let st = &mut self.states[idx];
-            if st.vram_slot.is_none() {
-                st.miss_count += 1;
-            }
-            st.use_count += 1;
-            st.last_use = clock;
+        if observe {
+            self.note_selected(&selected);
         }
         let selected_set: HashSet<usize> = selected.iter().copied().collect();
         let mut protected_ram: HashSet<usize> = selected_set.clone();
 
         for &new_idx in &selected {
             if self.states[new_idx].vram_slot.is_some() {
-                self.stats.vram_hits += 1;
+                if record_stats {
+                    self.stats.vram_hits += 1;
+                }
                 continue;
             }
             let (slot, victim_opt) = {
@@ -1710,24 +2391,18 @@ impl ExpertWarehouse {
                 if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
                     (slot, None)
                 } else {
-                    let mut best: Option<(usize, u64)> = None;
-                    for (slot, owner) in l.owner.iter().enumerate() {
-                        let Some(v) = *owner else { continue };
-                        if selected_set.contains(&v) {
-                            continue;
+                    let slot = self.choose_vram_victim(layer_pos, &selected_set).ok_or_else(|| {
+                        if self.cfg.freeze_placement {
+                            format!(
+                                "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
+                                self.layers[layer_pos].slot_capacity
+                            )
+                        } else {
+                            format!(
+                                "layer {layer}: no evictable VRAM slot (capacity {})",
+                                self.layers[layer_pos].slot_capacity
+                            )
                         }
-                        let last = self.states[v].last_use;
-                        if best.map_or(true, |(bs, bl)| {
-                            last < bl || (last == bl && slot < bs)
-                        }) {
-                            best = Some((slot, last));
-                        }
-                    }
-                    let slot = best.map(|(s, _)| s).ok_or_else(|| {
-                        format!(
-                            "layer {layer}: no evictable VRAM slot (capacity {})",
-                            self.layers[layer_pos].slot_capacity
-                        )
                     })?;
                     (slot, l.owner[slot])
                 }
@@ -1789,7 +2464,9 @@ impl ExpertWarehouse {
             self.states[new_idx].vram_slot = Some(slot as u32);
             table_changes.push((self.specs[new_idx].expert, slot_addr));
             self.queue_table_changes(layer_pos, &table_changes, stream)?;
-            self.stats.vram_loads += 1;
+            if record_stats {
+                self.stats.vram_loads += 1;
+            }
         }
 
         if self.cfg.cpu_copies {
@@ -1801,7 +2478,9 @@ impl ExpertWarehouse {
             }
             self.staging_busy = false;
         }
-        self.stats.ensure_calls += 1;
+        if record_stats {
+            self.stats.ensure_calls += 1;
+        }
         Ok(())
     }
 
@@ -1840,7 +2519,6 @@ impl ExpertWarehouse {
             return Err("ensure_experts_overlap requires a GPU stream".into());
         }
         self.clock = self.clock.wrapping_add(1);
-        let clock = self.clock;
         let layer_pos = self
             .layer_pos
             .get(&layer)
@@ -1865,16 +2543,17 @@ impl ExpertWarehouse {
                 gpu_count, self.layers[layer_pos].slot_capacity
             ));
         }
-        for &idx in &selected {
-            let st = &mut self.states[idx];
-            if st.vram_slot.is_none() {
-                st.miss_count += 1;
-            }
-            st.use_count += 1;
-            st.last_use = clock;
-        }
+        self.note_selected(&selected);
         let selected_set: HashSet<usize> = selected.iter().copied().collect();
         let mut protected_ram: HashSet<usize> = selected_set.clone();
+        let vram_protected: HashSet<usize> = selected
+            .iter()
+            .enumerate()
+            .filter(|(choice, idx)| {
+                (gpu_mask >> choice) & 1u64 != 0 && self.states[**idx].vram_slot.is_some()
+            })
+            .map(|(_, idx)| *idx)
+            .collect();
         let stream_ref = stream;
 
         // Make the RAM source available for every selected expert first.
@@ -1906,12 +2585,6 @@ impl ExpertWarehouse {
 
         // Load only the GPU/PCIe subset into VRAM.  All selected experts in
         // VRAM stay protected from LRU eviction for the whole layer.
-        let mut vram_protected: HashSet<usize> = HashSet::new();
-        for (choice, &idx) in selected.iter().enumerate() {
-            if (gpu_mask >> choice) & 1u64 != 0 && self.states[idx].vram_slot.is_some() {
-                vram_protected.insert(idx);
-            }
-        }
         let mut table_changes: Vec<(u32, u64)> = Vec::new();
         for (choice, &idx) in selected.iter().enumerate() {
             if (gpu_mask >> choice) & 1u64 == 0 {
@@ -1919,7 +2592,6 @@ impl ExpertWarehouse {
             }
             if self.states[idx].vram_slot.is_some() {
                 self.stats.vram_hits += 1;
-                vram_protected.insert(idx);
                 continue;
             }
             let (slot, victim_opt) = {
@@ -1927,24 +2599,18 @@ impl ExpertWarehouse {
                 if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
                     (slot, None)
                 } else {
-                    let mut best: Option<(usize, u64)> = None;
-                    for (slot, owner) in l.owner.iter().enumerate() {
-                        let Some(v) = *owner else { continue };
-                        if vram_protected.contains(&v) {
-                            continue;
+                    let slot = self.choose_vram_victim(layer_pos, &vram_protected).ok_or_else(|| {
+                        if self.cfg.freeze_placement {
+                            format!(
+                                "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
+                                self.layers[layer_pos].slot_capacity
+                            )
+                        } else {
+                            format!(
+                                "layer {layer}: no evictable VRAM slot (capacity {})",
+                                self.layers[layer_pos].slot_capacity
+                            )
                         }
-                        let last = self.states[v].last_use;
-                        if best.map_or(true, |(bs, bl)| {
-                            last < bl || (last == bl && slot < bs)
-                        }) {
-                            best = Some((slot, last));
-                        }
-                    }
-                    let slot = best.map(|(s, _)| s).ok_or_else(|| {
-                        format!(
-                            "layer {layer}: no evictable VRAM slot (capacity {})",
-                            self.layers[layer_pos].slot_capacity
-                        )
                     })?;
                     (slot, l.owner[slot])
                 }
@@ -2282,5 +2948,135 @@ mod tests {
         assert_eq!(after.stats.ssd_reads, ssd_before);
         assert_eq!(after.stats.d2h_bytes, d2h_before);
         assert_eq!(after.layers.iter().map(|l| l.ssd_only).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn counts_roundtrip_and_fingerprint_mismatch() {
+        let specs: Vec<ExpertSpec> = (0..2u32)
+            .flat_map(|layer| {
+                (0..4u32).map(move |expert| make_spec(layer, expert, 1 << 20, 1 << 20, 1 << 20))
+            })
+            .collect();
+        let layers = vec![
+            LayerConfig { layer: 0, slot_capacity: 2 },
+            LayerConfig { layer: 1, slot_capacity: 2 },
+        ];
+        let mut wh = ExpertWarehouse::new(
+            None,
+            specs.clone(),
+            layers.clone(),
+            WarehouseConfig::dry_run(0),
+            None,
+        )
+        .unwrap();
+        // states[0] is layer 0 expert 0; states[5] is layer 1 expert 1.
+        wh.states[0].fast = 3.5;
+        wh.states[0].slow = 1.25;
+        wh.states[5].fast = 0.5;
+        wh.states[5].slow = 2.0;
+        let json = wh.counts_json();
+        let mut wh2 = ExpertWarehouse::new(
+            None,
+            specs,
+            layers,
+            WarehouseConfig::dry_run(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wh2.load_counts_from_json(&json, true).unwrap(), 2);
+        assert_eq!(wh2.states[0].fast, 3.5);
+        assert_eq!(wh2.states[0].slow, 1.25);
+        assert_eq!(wh2.states[5].fast, 0.5);
+        assert_eq!(wh2.states[5].slow, 2.0);
+
+        // Reloaded counts become an aged prior for later saves, while the
+        // online window starts at zero.
+        wh2.capture_prior_counts();
+        wh2.reset_conversation_counts();
+        wh2.states[0].fast = 1.0;
+        wh2.token_clock = 64;
+        let merged = wh2.counts_json();
+        assert!((merged["fast"][0][0].as_f64().unwrap() - 2.75).abs() < 1e-9);
+        assert!((merged["slow"][0][0].as_f64().unwrap() - 1.25 * 2f64.powf(-64.0 / 600.0)).abs() < 1e-9);
+
+        let mut bad = json;
+        bad["fingerprint"] = serde_json::Value::String("0000000000000000".into());
+        assert!(wh2.load_counts_from_json(&bad, true).is_err());
+    }
+
+    #[test]
+    fn decay_halves_fast_and_slow_clocks() {
+        let mut wh = small_model(0);
+        wh.states[0].fast = 8.0;
+        wh.states[0].slow = 8.0;
+        wh.token_clock = 63;
+        wh.begin_token();
+        assert_eq!(wh.token_clock, 64);
+        assert_eq!(wh.states[0].fast, 8.0);
+        wh.end_token();
+        assert_eq!(wh.states[0].fast, 4.0);
+        assert_eq!(wh.states[0].slow, 8.0);
+        wh.token_clock = 599;
+        wh.begin_token();
+        assert_eq!(wh.token_clock, 600);
+        wh.end_token();
+        assert_eq!(wh.states[0].fast, 4.0);
+        assert_eq!(wh.states[0].slow, 4.0);
+    }
+
+    #[test]
+    fn lru_ranks_put_best_score_first_and_default_is_score() {
+        assert_eq!(ReplacePolicy::default(), ReplacePolicy::Score);
+        let mut wh = small_model(0);
+        wh.states[0].fast = 1.0;
+        wh.states[1].fast = 3.0;
+        wh.states[2].fast = 2.0;
+        let order = wh.expert_order();
+        wh.set_lru_ranks(&order);
+        let n = wh.states.len() as u64;
+        assert_eq!(wh.states[order[0]].last_use, n);
+        assert_eq!(wh.states[order[n as usize - 1]].last_use, 1);
+        assert!(wh.states[order[0]].last_use > wh.states[order[1]].last_use);
+    }
+
+    #[test]
+    fn vram_plan_uses_scores_before_count_reset() {
+        let mut wh = small_model(0);
+        let idx0 = *wh.lookup.get(&(0, 0)).unwrap();
+        let idx7 = *wh.lookup.get(&(0, 7)).unwrap();
+        wh.states[idx0].fast = 1.0;
+        wh.states[idx7].fast = 10.0;
+        let plan = wh.vram_plan();
+        assert_eq!(plan[0].len(), 4);
+        assert_eq!(plan[0][0], 7, "highest-score expert (not first id) must lead");
+        assert!(plan[0].contains(&0));
+    }
+
+    #[test]
+    fn score_evicts_lowest_score_per_byte_and_freeze_refuses() {
+        let specs: Vec<ExpertSpec> = (0..3u32)
+            .map(|expert| make_spec(0, expert, 1 << 20, 1 << 20, 1 << 20))
+            .collect();
+        let layers = vec![LayerConfig { layer: 0, slot_capacity: 2 }];
+        let mut cfg = WarehouseConfig::dry_run(0);
+        cfg.replace = ReplacePolicy::Score;
+        let mut wh = ExpertWarehouse::new(None, specs.clone(), layers.clone(), cfg, None)
+            .unwrap();
+        wh.ensure_experts(0, &[0, 1], None).unwrap();
+        wh.states[0].fast = 1.0;
+        wh.states[0].slow = 0.0;
+        wh.states[1].fast = 10.0;
+        wh.states[1].slow = 0.0;
+        wh.ensure_experts(0, &[2], None).unwrap();
+        assert!(wh.states[0].vram_slot.is_none());
+        assert!(wh.states[1].vram_slot.is_some());
+        assert!(wh.states[2].vram_slot.is_some());
+
+        let mut freeze = WarehouseConfig::dry_run(0);
+        freeze.freeze_placement = true;
+        let mut wh = ExpertWarehouse::new(None, specs, layers, freeze, None).unwrap();
+        wh.ensure_experts(0, &[0, 1], None).unwrap();
+        let err = wh.ensure_experts(0, &[2], None).unwrap_err();
+        assert!(err.contains("frozen"), "{err}");
     }
 }

@@ -24,14 +24,15 @@ use swik::nano::layout::NanoLayout;
 use swik::nano_full::{FullTimings, NanoFullModel};
 use swik::tokenizer::Tokenizer;
 use swik::warehouse::{
-    ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig,
+    CountsConfig, ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, ReplacePolicy,
+    WarehouseConfig,
     default_ram_expert_limit, default_ram_pressure_thresholds,
 };
 
 const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
 
 fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--warmup] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --timeline prints one overlap timeline line per eval token; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--hit-timeline] [--warmup] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -124,6 +125,29 @@ fn warehouse_config(
             limit
         }
     };
+    let replace = match get_opt(args, "--replace")? {
+        Some(v) => ReplacePolicy::parse(&v)
+            .ok_or_else(|| format!("unknown --replace {v:?} (use lru or score)"))?,
+        None => ReplacePolicy::Score,
+    };
+    if has_flag(args, "--freeze-placement") && !has_flag(args, "--cpu-experts") {
+        return Err(
+            "--freeze-placement requires --cpu-experts: frozen misses are served on the CPU instead of replacing VRAM slots"
+                .into(),
+        );
+    }
+    let counts_file = get_opt(args, "--counts-file")?;
+    let default_counts = get_opt(args, "--default-counts")?;
+    if default_counts.is_some() && counts_file.is_none() && !dry_run {
+        return Err("--default-counts requires --counts-file".into());
+    }
+    let counts = counts_file.map(|path| CountsConfig {
+        path: PathBuf::from(path),
+        default_path: default_counts
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from("benchmarks/expert_usage/default_counts.json"))),
+        warm_start: !has_flag(args, "--no-warm-start"),
+    });
     Ok(WarehouseConfig {
         ram_limit_bytes,
         pinned_ram,
@@ -134,6 +158,9 @@ fn warehouse_config(
         ram_low_water_bytes,
         ram_target_bytes,
         psi_some_limit_pct: 10.0,
+        replace,
+        freeze_placement: has_flag(args, "--freeze-placement"),
+        counts,
     })
 }
 
@@ -527,6 +554,10 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
     }
     let prompt_secs = prompt_start.elapsed().as_secs_f64();
+    let replanned = model.moe.prompt_boundary(&stream)?;
+    if replanned > 0 {
+        eprintln!("[counts] prompt boundary replanned placement ({replanned} RAM experts loaded)");
+    }
     let mut current = next_token.ok_or("prompt produced no next token")? as usize;
 
     let mut answer_tokens: Vec<usize> = Vec::new();
@@ -552,6 +583,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         decode_steps += 1;
         current = step.next_token.ok_or("generation produced no next token")? as usize;
     }
+    model.moe.save_counts()?;
     let decode_secs = decode_start.elapsed().as_secs_f64();
     let mut all_tokens = prompt_tokens.clone();
     all_tokens.extend_from_slice(&answer_tokens);
@@ -849,11 +881,15 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
     let logits_out = get_opt(args, "--logits-out")?.ok_or("--logits-out is required")?;
     let slots = parse_usize(args, "--expert-slots", 1000)?;
     let timeline = has_flag(args, "--timeline");
+    let hit_timeline = has_flag(args, "--hit-timeline");
     let timing = has_flag(args, "--timing") || timeline;
     let warmup = has_flag(args, "--warmup");
     let show_warehouse = has_flag(args, "--warehouse-status");
     let ctx_opt = get_opt(args, "--ctx")?
         .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
+        .transpose()?;
+    let prompt_tokens_opt = get_opt(args, "--prompt-tokens")?
+        .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --prompt-tokens: {v}")))
         .transpose()?;
 
     let text = fs::read_to_string(&tokens_path)
@@ -915,10 +951,20 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
         stream.sync()?;
         model.reset_state(&stream)?;
         model.moe.set_overlap_paused(false);
+        model.moe.reset_counts();
         println!("[warmup] one GPU-only pass over {} tokens completed; state reset", all_tokens.len());
     }
     let t_run = Instant::now();
+    let mut hit_window_hits = 0u64;
+    let mut hit_window_calls = 0u64;
+    let mut hit_window_start = 0usize;
+    let used_per_token = model.moe.expert_used_per_token() as u64;
     for (token_index, &token) in all_tokens.iter().enumerate() {
+        let before_stats = if hit_timeline {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
         let step = model.forward_token(token, true, false, timing, &stream)?;
         let logits = step.logits.ok_or("eval step produced no logits")?;
         if logits.len() != n_vocab {
@@ -963,7 +1009,43 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
                 o.contended_layers
             );
         }
+        let after_stats = if hit_timeline {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
+        if prompt_tokens_opt == Some(token_index + 1) {
+            let loaded = model.moe.prompt_boundary(&stream)?;
+            eprintln!(
+                "[counts] prompt boundary after {} tokens replanned placement ({loaded} RAM experts loaded)",
+                token_index + 1
+            );
+        }
+        if let (Some(before), Some(after)) = (before_stats, after_stats) {
+            hit_window_hits += after.vram_hits.saturating_sub(before.vram_hits);
+            hit_window_calls += after.ensure_calls.saturating_sub(before.ensure_calls);
+            if (token_index + 1) % 128 == 0 || token_index + 1 == all_tokens.len() {
+                let req = hit_window_calls * used_per_token;
+                let pct = if req > 0 {
+                    hit_window_hits as f64 * 100.0 / req as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "[hit] tokens {}-{}: {}/{} = {:.2}%",
+                    hit_window_start + 1,
+                    token_index + 1,
+                    hit_window_hits,
+                    req,
+                    pct
+                );
+                hit_window_hits = 0;
+                hit_window_calls = 0;
+                hit_window_start = token_index + 1;
+            }
+        }
     }
+    model.moe.save_counts()?;
     let run_secs = t_run.elapsed().as_secs_f64();
     write_swiklog1(Path::new(&logits_out), &all_tokens, n_vocab, &rows)?;
     if timing {

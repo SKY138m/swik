@@ -228,6 +228,7 @@ impl NanoFullModel {
             stream.sync()?;
         }
         let token_start = Instant::now();
+        moe.begin_token();
         let mut timings = FullTimings::default();
         let overlap = moe.overlap_enabled();
         if overlap {
@@ -416,6 +417,7 @@ impl NanoFullModel {
         } else {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
+        moe.end_token();
         Ok(FullStep {
             next_token,
             logits,

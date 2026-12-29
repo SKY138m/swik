@@ -39,7 +39,9 @@ use crate::nano::expert::pool::{ExpertPool, WorkItem};
 use crate::nano::expert::{expert_forward, CpuKernel};
 use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, quant_matmul_q8_1_consistent};
-use crate::warehouse::{ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig};
+use crate::warehouse::{
+    ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig, WarehouseStats,
+};
 
 /// Free VRAM left untouched when the warehouse caps the requested slot count.
 /// The per-token temporary buffers and driver bookkeeping fit well inside it.
@@ -652,6 +654,20 @@ impl NanoMoeModel {
             warehouse_config,
             Some(stream),
         )?;
+        if let Some(cc) = warehouse.config().counts.clone() {
+            let loaded = warehouse.warm_start(Some(stream))?;
+            if loaded > 0 {
+                if cc.warm_start {
+                    eprintln!(
+                        "[counts] warm start loaded {loaded} nonzero expert counts and filled VRAM/RAM"
+                    );
+                } else {
+                    eprintln!(
+                        "[counts] loaded {loaded} prior expert counts for later saving (warm start disabled)"
+                    );
+                }
+            }
+        }
         if preload {
             let loaded = warehouse.preload_all_to_ram(Some(stream))?;
             if loaded != warehouse.expert_count() {
@@ -689,6 +705,42 @@ impl NanoMoeModel {
     /// Slot capacity and bytes for each MoE layer, for diagnostics.
     pub fn slot_plan(&self) -> Vec<(usize, usize, usize)> {
         self.warehouse.slot_plan()
+    }
+
+    /// Start one model token's use-count window.
+    pub fn begin_token(&mut self) {
+        self.warehouse.begin_token();
+    }
+
+    /// Decay the use counters and do the periodic counts save after
+    /// the token's selections have been observed.
+    pub fn end_token(&mut self) {
+        self.warehouse.end_token();
+    }
+
+    /// After reading a prompt, replan VRAM/RAM once from the counts
+    /// observed so far and save them.  No-op when placement is frozen.
+    pub fn prompt_boundary(&mut self, stream: &GpuStream) -> Result<usize, String> {
+        let changed = self.warehouse.replan_after_prompt(Some(stream))?;
+        self.warehouse.save_counts()?;
+        Ok(changed)
+    }
+
+    /// Save the current decayed counts to the configured counts file.
+    pub fn save_counts(&self) -> Result<(), String> {
+        self.warehouse.save_counts()
+    }
+
+    pub fn reset_counts(&mut self) {
+        self.warehouse.reset_conversation_counts();
+    }
+
+    pub fn warehouse_stats(&self) -> WarehouseStats {
+        self.warehouse.stats().clone()
+    }
+
+    pub fn expert_used_per_token(&self) -> usize {
+        self.cfg.n_expert_used
     }
 
     /// Verify that the CPU activation replica matches this GPU build before
@@ -1142,7 +1194,14 @@ impl NanoMoeModel {
             rt.recovery_layers_remaining -= 1;
             feedback_allowed = false;
         }
-        let pcie_count = rt.pcie.choose(miss_count);
+        // A frozen placement must not use VRAM replacement.  With the CPU
+        // expert path, route every miss to CPU instead of asking the adaptive
+        // controller to promote some of them into VRAM.
+        let pcie_count = if warehouse.config().freeze_placement {
+            0
+        } else {
+            rt.pcie.choose(miss_count)
+        };
         let was_probe = rt.pcie.last_was_probe();
         let mut gpu_mask = 0u64;
         let mut misses_seen = 0usize;
