@@ -11,7 +11,7 @@
 //! layers while allowing short contexts to use only the first chunk per
 //! layer.  FP16 is the default format; the FP8 slot is reserved.
 
-use crate::gpu::{self, DeviceBuf, GpuStream, PinnedUpload};
+use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf, PinnedUpload};
 use crate::gguf::GgufFile;
 use crate::glimmer_gpu::GpuQuantMatrix;
 use crate::nano::cpu::NanoCpuModel;
@@ -25,6 +25,12 @@ pub const SPARSE_KV_CHUNK: usize = 4096;
 pub const SPARSE_KEY_DIM: usize = 256;
 pub const SPARSE_VALUE_DIM: usize = 256;
 pub const SPARSE_INDEXER_DIM: usize = 128;
+
+struct SparseVerifyIdx {
+    pinned: HostPinnedBuf,
+    allowed_dev: DeviceBuf<i32>,
+    nsel_dev: DeviceBuf<i32>,
+}
 
 /// One sparse-attention layer's chunked FP16 cache.
 pub struct SparseKvLayerCache {
@@ -50,6 +56,9 @@ pub struct SparseKvLayerCache {
     idx_table: DeviceBuf<u64>,
     /// Keeps the pinned address-table staging alive until its copy completes.
     table_upload: Option<PinnedUpload>,
+    /// Lazily-allocated pinned + device buffers for multi-token verify (`t = 2..=16`)
+    /// so `forward_all` never allocates or syncs per layer.
+    verify_idx: Option<SparseVerifyIdx>,
 }
 
 impl SparseKvLayerCache {
@@ -141,6 +150,7 @@ impl SparseKvLayerCache {
             v_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             idx_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             table_upload: None,
+            verify_idx: None,
         })
     }
 
@@ -888,6 +898,29 @@ impl NanoSparseModel {
         })
     }
 
+    fn quant_matmul_from_q8(
+        &self,
+        x_q8: &DeviceBuf<u8>,
+        w: &GpuQuantMatrix,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let mut y = DeviceBuf::<f32>::alloc(m * n)?;
+        gpu::matmul_quant_q8_1_batch_consistent_f32(
+            x_q8,
+            &w.data,
+            &mut y,
+            w.exec_type,
+            m,
+            n,
+            k,
+            Some(stream),
+        )?;
+        Ok(y)
+    }
+
     fn quant_matmul(
         &self,
         x: &DeviceBuf<f32>,
@@ -909,18 +942,7 @@ impl NanoSparseModel {
         }
         let mut x_q8 = DeviceBuf::<u8>::alloc(m * (k / 32) * 40)?;
         gpu::quantize_q8_1_f32(x, &mut x_q8, m * k, Some(stream))?;
-        let mut y = DeviceBuf::<f32>::alloc(m * n)?;
-        gpu::matmul_quant_q8_1_batch_consistent_f32(
-            &x_q8,
-            &w.data,
-            &mut y,
-            w.exec_type,
-            m,
-            n,
-            k,
-            Some(stream),
-        )?;
-        Ok(y)
+        self.quant_matmul_from_q8(&x_q8, w, m, n, k, stream)
     }
 
     fn forward_all(
@@ -968,11 +990,13 @@ impl NanoSparseModel {
             ));
         }
 
-        let q = self.quant_matmul(x, &l.q, t, n_head * kd, e, stream)?;
-        let k = self.quant_matmul(x, &l.k, t, kd, e, stream)?;
-        let v = self.quant_matmul(x, &l.v, t, vd, e, stream)?;
+        let mut x_q8 = DeviceBuf::<u8>::alloc(t * (e / 32) * 40)?;
+        gpu::quantize_q8_1_f32(x, &mut x_q8, t * e, Some(stream))?;
+        let q = self.quant_matmul_from_q8(&x_q8, &l.q, t, n_head * kd, e, stream)?;
+        let k = self.quant_matmul_from_q8(&x_q8, &l.k, t, kd, e, stream)?;
+        let v = self.quant_matmul_from_q8(&x_q8, &l.v, t, vd, e, stream)?;
 
-        let idx_k_raw = self.quant_matmul(x, &l.idx_k, t, idx_dim, e, stream)?;
+        let idx_k_raw = self.quant_matmul_from_q8(&x_q8, &l.idx_k, t, idx_dim, e, stream)?;
         let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
         gpu::nano_sparse_layernorm_f32(
             &idx_k_raw,
@@ -1038,53 +1062,52 @@ impl NanoSparseModel {
             scores = Some(s);
         }
 
-        let allowed_host: Option<Vec<i32>> = if t > 1 {
-            Some((0..t).map(|i| (first_pos + i + 1) as i32).collect())
+        let mut selected_counts_host: Option<Vec<i32>> = None;
+        if t > 1 {
+            if cache.verify_idx.is_none() {
+                cache.verify_idx = Some(SparseVerifyIdx {
+                    pinned: HostPinnedBuf::alloc(32 * std::mem::size_of::<i32>(), false)?,
+                    allowed_dev: DeviceBuf::<i32>::alloc(16)?,
+                    nsel_dev: DeviceBuf::<i32>::alloc(16)?,
+                });
+            }
+            let vi = cache.verify_idx.as_mut().unwrap();
+            let buf = unsafe {
+                std::slice::from_raw_parts_mut(vi.pinned.as_mut_ptr() as *mut i32, 32)
+            };
+            let mut nsel = Vec::with_capacity(t);
+            for i in 0..t {
+                let allowed = (first_pos + i + 1) as i32;
+                let s = ((first_pos + i + 1).min(top_k)) as i32;
+                buf[i] = allowed;
+                buf[16 + i] = s;
+                nsel.push(s);
+            }
+            selected_counts_host = Some(nsel);
+            let bytes = t * std::mem::size_of::<i32>();
+            gpu::memcpy_h2d_async(
+                vi.allowed_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                vi.pinned.as_ptr() as *const std::ffi::c_void,
+                bytes,
+                Some(stream),
+            )?;
+            gpu::memcpy_h2d_async(
+                vi.nsel_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                unsafe { (vi.pinned.as_ptr() as *const i32).add(16) } as *const std::ffi::c_void,
+                bytes,
+                Some(stream),
+            )?;
+        }
+        let n_allowed_ref = if t > 1 {
+            Some(&cache.verify_idx.as_ref().unwrap().allowed_dev)
         } else {
             None
         };
-        let selected_counts_host: Option<Vec<i32>> = if t > 1 {
-            Some(
-                (0..t)
-                    .map(|i| ((first_pos + i + 1).min(top_k)) as i32)
-                    .collect(),
-            )
+        let nsel_ref = if t > 1 {
+            Some(&cache.verify_idx.as_ref().unwrap().nsel_dev)
         } else {
             None
         };
-        let mut selection_upload = PinnedUpload::new()?;
-        let allowed_dev = match &allowed_host {
-            Some(values) => {
-                let mut dst = DeviceBuf::<i32>::alloc(values.len())?;
-                let ptr = selection_upload.stage(values)?;
-                gpu::memcpy_h2d_async(
-                    dst.as_mut_ptr() as *mut std::ffi::c_void,
-                    ptr,
-                    values.len() * std::mem::size_of::<i32>(),
-                    Some(stream),
-                )?;
-                selection_upload.record(Some(stream))?;
-                Some(dst)
-            }
-            None => None,
-        };
-        let nsel_dev = match &selected_counts_host {
-            Some(values) => {
-                let mut dst = DeviceBuf::<i32>::alloc(values.len())?;
-                let ptr = selection_upload.stage(values)?;
-                gpu::memcpy_h2d_async(
-                    dst.as_mut_ptr() as *mut std::ffi::c_void,
-                    ptr,
-                    values.len() * std::mem::size_of::<i32>(),
-                    Some(stream),
-                )?;
-                selection_upload.record(Some(stream))?;
-                Some(dst)
-            }
-            None => None,
-        };
-        let n_allowed_ref = allowed_dev.as_ref();
-        let nsel_ref = nsel_dev.as_ref();
         let fixed_n = if t == 1 { n_total } else { 0 };
         let fixed_n_selected = if t == 1 {
             n_total.min(top_k)

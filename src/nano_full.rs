@@ -156,6 +156,7 @@ pub struct FullVerifyPlan {
 
 struct FullVerifyRuntime {
     argmax_dev: DeviceBuf<i32>,
+    streams_pinned: HostPinnedBuf,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -1118,6 +1119,10 @@ impl NanoFullModel {
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
                 argmax_dev: DeviceBuf::<i32>::alloc(8)?,
+                streams_pinned: HostPinnedBuf::alloc(
+                    8 * n_stream * n_embd * std::mem::size_of::<f32>(),
+                    false,
+                )?,
             });
         }
 
@@ -1132,7 +1137,8 @@ impl NanoFullModel {
                 verify_rt,
                 ..
             } = self;
-            let verify_argmax_dev = &mut verify_rt.as_mut().unwrap().argmax_dev;
+            let vrt = verify_rt.as_mut().unwrap();
+            let verify_argmax_dev = &mut vrt.argmax_dev;
             if timing {
                 stream.sync()?;
             }
@@ -1140,8 +1146,29 @@ impl NanoFullModel {
             let mut timings = FullTimings::default();
 
             let t0 = Instant::now();
-            let (mut streams, _stream_upload) =
-                upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
+            let total_elems = n_tokens * n_stream * n_embd;
+            {
+                let pinned_f32 = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        vrt.streams_pinned.as_mut_ptr() as *mut f32,
+                        total_elems,
+                    )
+                };
+                for (ti, &token) in tokens.iter().enumerate() {
+                    let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+                    for s in 0..n_stream {
+                        let dst = (ti * n_stream + s) * n_embd;
+                        pinned_f32[dst..dst + n_embd].copy_from_slice(&emb);
+                    }
+                }
+            }
+            let mut streams = DeviceBuf::<f32>::alloc(total_elems)?;
+            gpu::memcpy_h2d_async(
+                streams.as_mut_ptr() as *mut std::ffi::c_void,
+                vrt.streams_pinned.as_ptr() as *const std::ffi::c_void,
+                total_elems * std::mem::size_of::<f32>(),
+                Some(stream),
+            )?;
             if timing {
                 stream.sync()?;
                 timings.other_s += t0.elapsed().as_secs_f64();

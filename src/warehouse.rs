@@ -3347,26 +3347,64 @@ impl ExpertWarehouse {
 
         let mut protected_ram: HashSet<usize> = selected_set.clone();
         let mut table_changes: Vec<(u32, u64)> = Vec::new();
-        let mut out_ptrs = Vec::with_capacity(miss_entries.len());
+        let mut out_ptrs = vec![0u64; miss_entries.len()];
         let mut scratch_used = 0usize;
         let mut needs_sync = false;
 
-        for &(miss_id, promote_ok) in miss_entries {
+        // Two-pass scheduling: enqueue all RAM/VRAM misses FIRST so pinned H2D
+        // DMAs start flowing over PCIe immediately on `stream`, THEN handle SSD
+        // misses so NVMe `pread` on CPU overlaps with in-flight PCIe DMA!
+        let mut ram_pass: Vec<usize> = Vec::with_capacity(miss_entries.len());
+        let mut ssd_pass: Vec<usize> = Vec::new();
+        for (mi, &(miss_id, _)) in miss_entries.iter().enumerate() {
+            let new_idx = *self
+                .lookup
+                .get(&(layer, miss_id))
+                .ok_or_else(|| format!("layer {layer} has no expert {miss_id}"))?;
+            if self.states[new_idx].vram_slot.is_some() || self.states[new_idx].ram.is_some() {
+                ram_pass.push(mi);
+            } else {
+                ssd_pass.push(mi);
+            }
+        }
+
+        for mi in ram_pass.into_iter().chain(ssd_pass.into_iter()) {
+            let (miss_id, promote_ok) = miss_entries[mi];
             let new_idx = *self
                 .lookup
                 .get(&(layer, miss_id))
                 .ok_or_else(|| format!("layer {layer} has no expert {miss_id}"))?;
             if let Some(slot) = self.states[new_idx].vram_slot {
-                out_ptrs.push(self.layers[layer_pos].slot_addr(slot as usize));
+                out_ptrs[mi] = self.layers[layer_pos].slot_addr(slot as usize);
                 continue;
             }
 
+            // Under Score replacement, only evict a resident VRAM victim when
+            // the accepted token-0 miss's post-commit score strictly beats the
+            // coldest victim; otherwise stream it through VRAM scratch with
+            // zero eviction and zero D2H writeback.
             let promote_slot: Option<(usize, Option<usize>)> =
                 if let Some(slot) = self.find_free_slot(layer_pos) {
                     Some((slot, None))
                 } else if promote_ok && !self.cfg.freeze_placement {
-                    self.choose_vram_victim(layer_pos, &selected_set)
-                        .map(|slot| (slot, self.layers[layer_pos].owner[slot]))
+                    self.choose_vram_victim(layer_pos, &selected_set).and_then(|slot| {
+                        let victim_opt = self.layers[layer_pos].owner[slot];
+                        match (self.cfg.replace, victim_opt) {
+                            (ReplacePolicy::Score, Some(victim)) => {
+                                let s_new = &self.states[new_idx];
+                                let post_score =
+                                    (s_new.fast + 1.0) + 0.5 * (s_new.slow + 1.0);
+                                let new_key = post_score
+                                    / self.specs[new_idx].total_bytes().max(1) as f64;
+                                if new_key > self.policy_key(victim) {
+                                    Some((slot, Some(victim)))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => Some((slot, victim_opt)),
+                        }
+                    })
                 } else {
                     None
                 };
@@ -3432,7 +3470,7 @@ impl ExpertWarehouse {
                 self.layers[layer_pos].owner[slot] = Some(new_idx);
                 self.states[new_idx].vram_slot = Some(slot as u32);
                 table_changes.push((miss_id, slot_addr));
-                out_ptrs.push(slot_addr);
+                out_ptrs[mi] = slot_addr;
                 self.stats.vram_loads += 1;
             } else {
                 if scratch_used >= scratch_cap {
@@ -3446,12 +3484,19 @@ impl ExpertWarehouse {
                 let spec_ram = self.specs[new_idx].ram_bytes();
                 let total_bytes = self.specs[new_idx].total_bytes() as u64;
                 let mut ram_source = self.states[new_idx].ram;
-                // Always cache SSD misses in RAM so accepted drafts and
-                // recurring experts are not re-read from SSD on later rounds.
+                // Cache recurring or token-0 SSD misses in RAM; for one-time
+                // cold draft-only SSD misses when RAM is full, stream directly
+                // from SSD staging into VRAM scratch to avoid RAM thrashing
+                // and expensive `choose_ram_victim` scans.
                 if ram_source.is_none() && spec_ram > 0 {
-                    if let Some(range) =
+                    let want_ram_evict = promote_ok
+                        || (self.states[new_idx].fast + self.states[new_idx].slow > 0.0);
+                    let ram_alloc = if want_ram_evict {
                         self.allocate_ram(spec_ram, &protected_ram, stream)?
-                    {
+                    } else {
+                        self.ram.try_allocate(spec_ram)?
+                    };
+                    if let Some(range) = ram_alloc {
                         if self.cfg.dry_run {
                             self.stats.ssd_reads += 2;
                             self.stats.ssd_bytes += total_bytes;
@@ -3484,7 +3529,7 @@ impl ExpertWarehouse {
                         stream,
                     )?;
                 }
-                out_ptrs.push(dst_addr);
+                out_ptrs[mi] = dst_addr;
                 self.stats.vram_loads += 1;
             }
         }
