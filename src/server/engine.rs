@@ -67,7 +67,11 @@ pub struct BackendStats {
 }
 
 /// Abstraction over a real GPU model (`NanoFullModel`) or a CPU-only fake model.
-pub trait ChatBackend: Send {
+///
+/// Backends live exclusively on the dedicated inference worker thread and do
+/// not need to implement `Send` when constructed through
+/// [`ServerEngine::spawn_with`].
+pub trait ChatBackend {
     fn model_info(&self) -> ModelInfo;
 
     fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String>;
@@ -285,22 +289,56 @@ pub struct ServerEngine {
 
 impl ServerEngine {
     /// Start the single-flight FIFO inference worker owning `backend`.
-    pub fn spawn(mut backend: Box<dyn ChatBackend>) -> Self {
-        let info = backend.model_info();
-        let shared = Arc::new(EngineShared {
-            info,
-            next_id: AtomicU64::new(1),
-            state: Mutex::new(QueueState::default()),
-            cv: Condvar::new(),
-        });
-        let worker_shared = Arc::clone(&shared);
+    pub fn spawn(backend: Box<dyn ChatBackend + Send>) -> Self {
+        Self::spawn_with(move || Ok(backend as Box<dyn ChatBackend>))
+            .expect("infallible backend init")
+    }
+
+    /// Start the worker thread and construct the backend on that same thread.
+    /// This keeps `!Send` GPU handles (`NanoFullModel`, `GpuStream`) bound to
+    /// the thread that created them without any `unsafe impl Send`.
+    pub fn spawn_with<F>(init: F) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<Box<dyn ChatBackend>, String> + Send + 'static,
+    {
+        let (init_tx, init_rx) = mpsc::channel::<Result<Arc<EngineShared>, String>>();
         let worker = thread::Builder::new()
             .name("swik-engine".into())
-            .spawn(move || worker_loop(backend.as_mut(), &worker_shared))
-            .expect("failed to spawn swik-engine thread");
-        Self {
-            handle: EngineHandle { shared },
-            worker: Some(worker),
+            .spawn(move || {
+                let mut backend = match init() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let info = backend.model_info();
+                let shared = Arc::new(EngineShared {
+                    info,
+                    next_id: AtomicU64::new(1),
+                    state: Mutex::new(QueueState::default()),
+                    cv: Condvar::new(),
+                });
+                if init_tx.send(Ok(Arc::clone(&shared))).is_err() {
+                    return;
+                }
+                worker_loop(backend.as_mut(), &shared);
+            })
+            .map_err(|e| format!("failed to spawn swik-engine thread: {e}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok(shared)) => Ok(Self {
+                handle: EngineHandle { shared },
+                worker: Some(worker),
+            }),
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err("swik-engine thread exited before initialization completed".into())
+            }
         }
     }
 
