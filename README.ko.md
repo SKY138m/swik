@@ -123,7 +123,7 @@ Windows 지원은 이 저장소에 구현되어 있습니다. 현재 상태와 �
 
 ## 문서
 
-[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [Windows](docs/windows.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
+[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [실험 기록](docs/experiments.md) · [Windows](docs/windows.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
 
 ## 감사
 

@@ -2,20 +2,22 @@
 
 Summary of the optimization attempts behind the current [performance notes](speed.md). Figures are copied from the original log.
 
+Early rows used different model files, so compare within a row, not with the README.
+
 | Try | Result | Adopted |
 | --- | --- | :---: |
-| 13-type templated 32-lane cooperative 2-row GEMV | Decode 21.30 → 25.30 tok/s (+18.8%) | O |
-| Q8_1 + RDNA4 sudot4 + LDS-LUT + 8-wave/WG + fused QKVG/Attention-Gate/FFN-SwiGLU + RP2_IQ1 | Decode 44.90 tok/s; IQ1 repack 269 → 477 GB/s | O |
-| Pure F32 activations + LDS-LUT microbenchmark, without Q8_1 | Max ~38–40 tok/s (431.6 GB/s limit); did not reach 46.7 tok/s | X |
-| Multi-stream HIP Graph fork/join | 42.89 → 22.12 tok/s (-48%) | X |
-| Bundled decode micro-optimizations: 16 KB iq1s_grid LDS, RP3 repack, Zero-LDS sign, KSPLIT=2, 16-lane-per-SB, all-type 2rpw, 4rpw FFN | All slower: IQ1 269 → 210 GB/s; RP3 43.54 → 42.79; Zero-LDS+KSPLIT=2 43.58 → 41.12; 16-lane 372 vs 414 GB/s; 2rpw 44.36 → 42.01 | X |
-| int2-vectorized QKVG + single-xq-loop FFN SwiGLU + Q3_K 2rpw Up + 256t quantize_q8_1 | Decode 45.45 tok/s (+0.55 tok/s) | O |
-| 4-superblock/wave dot_sb32_q8_1 | Decode 49.02 tok/s; IQ4_XS output.weight 700.0 GB/s | O |
-| 40 KB LDS double-buffered 128×128×32 WMMA | WMMA 475 → 660 ms; pp2638 936.0 tok/s | X |
-| 115 TFLOPS 128×128×64 interleaved-prefetch WMMA + WMMA FlashAttention-2 + F16 direct-output fusions + chunk=3072 | pp643 1,228.2, pp2638 1,540.0 tok/s; decode 49.10 tok/s | O |
-| DFlash-2 + Tile16/WMMA16 verify + HIP Graph (Stages 1–3) | Code 32.29 → 121.83 → 168.87 tok/s; Stage 2 verify 43.9 ms; 3/3 256/256 exact | O |
-| 15-node tree draft instead of single-line chain | Code 104.49 tok/s (+33.9%); tree == linear 256/256 | O |
-| IU8 prefill WMMA + 128×128×128 0-spill + direct int8 output fusion | pp2638 1,539.1 → 1,743.6 → 2,194.4 tok/s (+42.6% vs FP16) | O |
-| IU8 WMMA16 verification | Verify -5.97 / -5.76 / -5.61 ms/r (ko/en/code); code 188.13 tok/s | O |
-| IL verify layout + FFN gate/up fusion + tree attention permlane | Verify 35.21 → 32.15 ms/r; code 84.96 → 91.51 tok/s | O |
-| Alternative tree-attention groupings (prefix KV sharing, H=16, 16-lane/query, exp2 branch, 2-position prefetch, KCHUNK=64) | 4.04/4.52, 3.82, 3.93, 3.76, 3.62, 6.80 ms; slower than 2.69 ms | X |
+| 13-type templated 32-lane cooperative 2-row GEMV | Decode 21.30 → 25.30 tok/s (+18.8%) | Yes |
+| Q8_1 + RDNA4 sudot4 + LDS-LUT + 8-wave/WG + fused QKVG/Attention-Gate/FFN-SwiGLU + RP2_IQ1 | Decode 44.90 tok/s; IQ1 repack 269 → 477 GB/s | Yes |
+| Pure F32 activations + LDS-LUT microbenchmark, without Q8_1 | Max ~38–40 tok/s (431.6 GB/s limit); did not reach 46.7 tok/s | No |
+| Multi-stream HIP Graph fork/join | 42.89 → 22.12 tok/s (-48%) | No |
+| Bundled decode micro-optimizations: 16 KB iq1s_grid LDS, RP3 repack, Zero-LDS sign, KSPLIT=2, 16-lane-per-SB, all-type 2rpw, 4rpw FFN | All slower: IQ1 269 → 210 GB/s; RP3 43.54 → 42.79; Zero-LDS+KSPLIT=2 43.58 → 41.12; 16-lane 372 vs 414 GB/s; 2rpw 44.36 → 42.01 | No |
+| int2-vectorized QKVG + single-xq-loop FFN SwiGLU + Q3_K 2rpw Up + 256t quantize_q8_1 | Decode 45.45 tok/s (+0.55 tok/s) | Yes |
+| 4-superblock/wave dot_sb32_q8_1 | Decode 49.02 tok/s; IQ4_XS output.weight 700.0 GB/s | Yes |
+| 40 KB LDS double-buffered 128×128×32 WMMA | WMMA 475 → 660 ms; pp2638 936.0 tok/s | No |
+| 115 TFLOPS 128×128×64 interleaved-prefetch WMMA + WMMA FlashAttention-2 + F16 direct-output fusions + chunk=3072 | pp643 1,228.2, pp2638 1,540.0 tok/s; decode 49.10 tok/s | Yes |
+| DFlash-2 + Tile16/WMMA16 verify + HIP Graph (Stages 1–3) | Code 32.29 → 121.83 → 168.87 tok/s; Stage 2 verify 43.9 ms; 3/3 256/256 exact | Yes |
+| 15-node tree draft instead of single-line chain | Code 104.49 tok/s (+33.9%); tree == linear 256/256 | Yes |
+| IU8 prefill WMMA + 128×128×128 0-spill + direct int8 output fusion | pp2638 1,539.1 → 1,743.6 → 2,194.4 tok/s (+42.6% vs FP16) | Yes |
+| IU8 WMMA16 verification | Verify -5.97 / -5.76 / -5.61 ms/r (ko/en/code); code 188.13 tok/s | Yes |
+| IL verify layout + FFN gate/up fusion + tree attention permlane | Verify 35.21 → 32.15 ms/r; code 84.96 → 91.51 tok/s | Yes |
+| Alternative tree-attention groupings (prefix KV sharing, H=16, 16-lane/query, exp2 branch, 2-position prefetch, KCHUNK=64) | 4.04/4.52, 3.82, 3.93, 3.76, 3.62, 6.80 ms; slower than 2.69 ms | No |
