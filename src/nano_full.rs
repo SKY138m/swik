@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use crate::gpu::{self, DeviceBuf, GpuStream};
+use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
@@ -28,6 +28,61 @@ use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
+
+/// Pinned embedding staging.  The host buffer stays alive until the H2D copy
+/// has completed; `Drop` synchronizes the copy event, so even an early return
+/// cannot free or overwrite the source while the GPU is reading it.
+struct PinnedStreamUpload {
+    _host: HostPinnedBuf,
+    event: GpuEvent,
+}
+
+impl Drop for PinnedStreamUpload {
+    fn drop(&mut self) {
+        let _ = self.event.synchronize();
+    }
+}
+
+fn upload_streams_pinned(
+    cpu: &NanoCpuModel,
+    tokens: &[u32],
+    n_stream: usize,
+    n_embd: usize,
+    stream: &GpuStream,
+) -> Result<(DeviceBuf<f32>, PinnedStreamUpload), String> {
+    let n_values = tokens
+        .len()
+        .checked_mul(n_stream)
+        .and_then(|v| v.checked_mul(n_embd))
+        .ok_or("stream upload size overflow")?;
+    let mut host = HostPinnedBuf::alloc(n_values * std::mem::size_of::<f32>(), false)?;
+    {
+        let values = unsafe {
+            std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut f32, n_values)
+        };
+        let mut off = 0usize;
+        for &token in tokens {
+            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            for _ in 0..n_stream {
+                values[off..off + n_embd].copy_from_slice(&emb);
+                off += n_embd;
+            }
+        }
+    }
+    let mut streams = DeviceBuf::<f32>::alloc(n_values)?;
+    let event = GpuEvent::new()?;
+    gpu::memcpy_h2d_async(
+        streams.as_mut_ptr() as *mut std::ffi::c_void,
+        host.as_ptr() as *const std::ffi::c_void,
+        n_values * std::mem::size_of::<f32>(),
+        Some(stream),
+    )?;
+    if let Err(e) = event.record(Some(stream)) {
+        let _ = stream.sync();
+        return Err(e);
+    }
+    Ok((streams, PinnedStreamUpload { _host: host, event }))
+}
 
 /// Wall-clock breakdown of one token, in seconds.
 ///
@@ -438,12 +493,8 @@ impl NanoFullModel {
         // Embedding: read one row from the mmap'd table and copy it into all
         // three hyper-connection streams.
         let t0 = Instant::now();
-        let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-        let mut host_streams = Vec::with_capacity(n_stream * n_embd);
-        for _ in 0..n_stream {
-            host_streams.extend_from_slice(&emb);
-        }
-        let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+        let (mut streams, _stream_upload) =
+            upload_streams_pinned(cpu, &[token], n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -771,15 +822,8 @@ impl NanoFullModel {
 
         // Host embedding lookup for the whole chunk, then one H2D transfer.
         let t0 = Instant::now();
-        let mut host_streams =
-            Vec::with_capacity(n_tokens * n_stream * n_embd);
-        for &token in tokens {
-            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-            for _ in 0..n_stream {
-                host_streams.extend_from_slice(&emb);
-            }
-        }
-        let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+        let (mut streams, _stream_upload) =
+            upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -1057,14 +1101,8 @@ impl NanoFullModel {
                 state,
                 ..
             } = self;
-            let mut host_streams = Vec::with_capacity(n_tokens * n_stream * n_embd);
-            for &token in tokens {
-                let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-                for _ in 0..n_stream {
-                    host_streams.extend_from_slice(&emb);
-                }
-            }
-            let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+            let (mut streams, _stream_upload) =
+                upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
             // Speculative verification computes every candidate token but may
             // commit only a prefix.  Record selections until commit_verify
             // tells us how many tokens were accepted.

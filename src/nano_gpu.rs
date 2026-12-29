@@ -64,7 +64,7 @@ pub struct NanoGpuModel {
 
 fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_matrix(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<GpuQuantMatrix, String> {

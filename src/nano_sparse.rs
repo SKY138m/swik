@@ -11,7 +11,7 @@
 //! layers while allowing short contexts to use only the first chunk per
 //! layer.  FP16 is the default format; the FP8 slot is reserved.
 
-use crate::gpu::{self, DeviceBuf, GpuStream};
+use crate::gpu::{self, DeviceBuf, GpuStream, PinnedUpload};
 use crate::gguf::GgufFile;
 use crate::glimmer_gpu::GpuQuantMatrix;
 use crate::nano::cpu::NanoCpuModel;
@@ -48,6 +48,8 @@ pub struct SparseKvLayerCache {
     k_table: DeviceBuf<u64>,
     v_table: DeviceBuf<u64>,
     idx_table: DeviceBuf<u64>,
+    /// Keeps the pinned address-table staging alive until its copy completes.
+    table_upload: Option<PinnedUpload>,
 }
 
 impl SparseKvLayerCache {
@@ -135,9 +137,10 @@ impl SparseKvLayerCache {
             k_addrs: Vec::new(),
             v_addrs: Vec::new(),
             idx_addrs: Vec::new(),
-            k_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
-            v_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
-            idx_table: DeviceBuf::from_slice(&zero_table, Some(stream))?,
+            k_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
+            v_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
+            idx_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
+            table_upload: None,
         })
     }
 
@@ -229,9 +232,34 @@ impl SparseKvLayerCache {
                 idx_host[i] = self.idx_chunks[i].device_ptr() as u64;
             }
         }
-        self.k_table.copy_from_host(&k_host, Some(stream))?;
-        self.v_table.copy_from_host(&v_host, Some(stream))?;
-        self.idx_table.copy_from_host(&idx_host, Some(stream))?;
+        // Wait for the previous refresh before overwriting the pinned staging.
+        self.table_upload = None;
+        let mut upload = PinnedUpload::new()?;
+        let k_ptr = upload.stage(&k_host)?;
+        gpu::memcpy_h2d_async(
+            self.k_table.device_ptr_mut(),
+            k_ptr,
+            k_host.len() * std::mem::size_of::<u64>(),
+            Some(stream),
+        )?;
+        upload.record(Some(stream))?;
+        let v_ptr = upload.stage(&v_host)?;
+        gpu::memcpy_h2d_async(
+            self.v_table.device_ptr_mut(),
+            v_ptr,
+            v_host.len() * std::mem::size_of::<u64>(),
+            Some(stream),
+        )?;
+        upload.record(Some(stream))?;
+        let idx_ptr = upload.stage(&idx_host)?;
+        gpu::memcpy_h2d_async(
+            self.idx_table.device_ptr_mut(),
+            idx_ptr,
+            idx_host.len() * std::mem::size_of::<u64>(),
+            Some(stream),
+        )?;
+        upload.record(Some(stream))?;
+        self.table_upload = Some(upload);
         Ok(())
     }
 
@@ -640,7 +668,7 @@ fn load_vec(
     stream: &GpuStream,
 ) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_matrix(
@@ -782,7 +810,7 @@ impl NanoSparseModel {
                 idx_proj.len(),
                 cfg.indexer_n_head * e,
             )?;
-            let idx_proj = DeviceBuf::from_slice(&idx_proj, Some(stream))?;
+            let idx_proj = gpu::upload_slice_pinned(&idx_proj, Some(stream))?;
 
             let idx_k_norm_w =
                 load_vec(gguf, &format!("blk.{il}.indexer.k_norm.weight"), stream)?;
@@ -1003,12 +1031,35 @@ impl NanoSparseModel {
         } else {
             None
         };
+        let mut selection_upload = PinnedUpload::new()?;
         let allowed_dev = match &allowed_host {
-            Some(values) => Some(DeviceBuf::from_slice(values, Some(stream))?),
+            Some(values) => {
+                let mut dst = DeviceBuf::<i32>::alloc(values.len())?;
+                let ptr = selection_upload.stage(values)?;
+                gpu::memcpy_h2d_async(
+                    dst.as_mut_ptr() as *mut std::ffi::c_void,
+                    ptr,
+                    values.len() * std::mem::size_of::<i32>(),
+                    Some(stream),
+                )?;
+                selection_upload.record(Some(stream))?;
+                Some(dst)
+            }
             None => None,
         };
         let nsel_dev = match &selected_counts_host {
-            Some(values) => Some(DeviceBuf::from_slice(values, Some(stream))?),
+            Some(values) => {
+                let mut dst = DeviceBuf::<i32>::alloc(values.len())?;
+                let ptr = selection_upload.stage(values)?;
+                gpu::memcpy_h2d_async(
+                    dst.as_mut_ptr() as *mut std::ffi::c_void,
+                    ptr,
+                    values.len() * std::mem::size_of::<i32>(),
+                    Some(stream),
+                )?;
+                selection_upload.record(Some(stream))?;
+                Some(dst)
+            }
             None => None,
         };
         let n_allowed_ref = allowed_dev.as_ref();
@@ -1227,11 +1278,25 @@ impl NanoSparseModel {
             return Err("sparse prompt cache did not advance by the requested tokens".into());
         }
 
-        let mut nsel_host = Vec::with_capacity(t);
-        for i in 0..t {
-            nsel_host.push(((first_pos + i + 1).min(top_k)) as i32);
-        }
-        let nsel_dev = DeviceBuf::from_slice(&nsel_host, Some(stream))?;
+        let allowed_all: Vec<i32> = (0..t)
+            .map(|i| (first_pos + i + 1) as i32)
+            .collect();
+        let nsel_all: Vec<i32> = (0..t)
+            .map(|i| ((first_pos + i + 1).min(top_k)) as i32)
+            .collect();
+        // The full arrays and every subchunk copy read these pinned hosts;
+        // one guard keeps them alive until the last copy completes.
+        let mut prompt_upload = PinnedUpload::new()?;
+        let allowed_ptr = prompt_upload.stage(&allowed_all)?;
+        let nsel_ptr = prompt_upload.stage(&nsel_all)?;
+        let mut nsel_dev = DeviceBuf::<i32>::alloc(t)?;
+        gpu::memcpy_h2d_async(
+            nsel_dev.as_mut_ptr() as *mut std::ffi::c_void,
+            nsel_ptr,
+            t * std::mem::size_of::<i32>(),
+            Some(stream),
+        )?;
+        prompt_upload.record(Some(stream))?;
         let mut selected = DeviceBuf::<u32>::alloc(t * top_k)?;
         let indexer_active = n_total > top_k;
         let any_dense = first_pos + 1 <= top_k;
@@ -1298,14 +1363,25 @@ impl NanoSparseModel {
                     self.indexer_scale,
                     Some(stream),
                 )?;
-                let allowed_host: Vec<i32> = (0..mb)
-                    .map(|i| (first_pos + start + i + 1) as i32)
-                    .collect();
-                let nsel_sub_host: Vec<i32> = (0..mb)
-                    .map(|i| ((first_pos + start + i + 1).min(top_k)) as i32)
-                    .collect();
-                let allowed_dev = DeviceBuf::from_slice(&allowed_host, Some(stream))?;
-                let nsel_sub_dev = DeviceBuf::from_slice(&nsel_sub_host, Some(stream))?;
+                let mut allowed_dev = DeviceBuf::<i32>::alloc(mb)?;
+                let mut nsel_sub_dev = DeviceBuf::<i32>::alloc(mb)?;
+                let byte_offset = start * std::mem::size_of::<i32>();
+                gpu::memcpy_h2d_async(
+                    allowed_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                    unsafe { (allowed_ptr as *const u8).add(byte_offset) }
+                        as *const std::ffi::c_void,
+                    mb * std::mem::size_of::<i32>(),
+                    Some(stream),
+                )?;
+                prompt_upload.record(Some(stream))?;
+                gpu::memcpy_h2d_async(
+                    nsel_sub_dev.as_mut_ptr() as *mut std::ffi::c_void,
+                    unsafe { (nsel_ptr as *const u8).add(byte_offset) }
+                        as *const std::ffi::c_void,
+                    mb * std::mem::size_of::<i32>(),
+                    Some(stream),
+                )?;
+                prompt_upload.record(Some(stream))?;
                 let mut selected_sub = DeviceBuf::<u32>::alloc(mb * top_k)?;
                 if first_pos + 1 > PREFILTER_MIN_CONTEXT {
                     let capacity = PREFILTER_MAX_CANDIDATES;

@@ -1087,3 +1087,230 @@ pool is the largest that fits with 16 GiB of RAM.
 | 1K, 2K and 4K appended after 30K: tok/s and time to first token | **Met:** append 118.6 / 247.0 / 466.6 tok/s, append TTFT 8.634 / 8.290 / 8.778 s; total prompt TTFT 37.714 / 36.610 / 36.629 s after model load. |
 | Answers after reading are the same, or differences are explained | **Partially met:** next tokens 1073 / 1073 / 7435, append next tokens 1046 / 22362 / 69242 and the 211-token generated text match the pre-change binary.  Old/new logits differ slightly at 8K and 32K (max 0.64, mean <=0.11); chunk-size logits differ more (max ~6.3) but the old binary shows the same difference.  The reason is the FP16 WMMA/grouped-expert arithmetic order.  The 256K old/new logits were not compared (only the next token); see Checks. |
 | 3,000 tok/s at 8K, 32K and 256K, or the blocker and upper bound | **Partially met:** 774.3 / 1,086.0 / 799.9 tok/s at the matched before/after settings (the best observed 32K run was 1,110.1 tok/s at 2,000 slots, before the pinned-staging event fix).  The blockers and per-stage upper bounds are above: 8K copy 2,604 tok/s, 32K GDP+attention 2,316 tok/s, 256K GDP+attention 1,585 tok/s (attention alone would still cap 256K at 2,784 tok/s). |
+
+## Memory pressure and host-copy staging
+
+### What was audited
+
+The Nano inference path was checked for host pointers passed to GPU copies
+(`DeviceBuf::from_slice`, `copy_from_host`, `copy_prefix_h2d` and
+`memcpy_h2d_async`): `mmap` tensor views, decoded `Vec`/`Box` memory, stack
+temporaries and the expert warehouse's RAM ranges.  This audit covers the
+Mistral 5 Nano non-MTP path; MTP drafting and the separate Glimmer 30B engine
+are outside this task and retain some pageable copies, listed below.  In the
+non-MTP Nano path, the audited copies now use pinned host staging; the
+warehouse records and falls back only if a pinned allocation fails.  The
+expert warehouse already used pinned RAM and a pinned staging buffer when
+`--pinned-ram` is
+selected; the startup probe on this PC selects it (`pin_ram=true` in the
+saved probe cache), and the pressure runs below pass `--pinned-ram`
+explicitly.
+
+| Copy path | Source before | After |
+| --- | --- | --- |
+| Model weight upload, quantized (`GpuQuantMatrix::upload_with_layout`) | raw `mmap` slice (`gguf.tensor_bytes`) passed to `DeviceBuf::from_slice` | 64 MiB pinned staging chunks in `gpu::upload_bytes_pinned`; each chunk is completed before the staging buffer is reused |
+| Model weight upload, f32 vectors (router gate and transposed gate, norms, GDP weights, sparse index projection, output norm) | decoded `Vec<f32>` passed to `DeviceBuf::from_slice` | `gpu::upload_slice_pinned` through pinned staging |
+| Nano embedding streams (`forward_token`, `forward_prompt_chunk`, `forward_verify`) | pageable `Vec<f32>` passed to `DeviceBuf::from_slice` | pinned `HostPinnedBuf` in `upload_streams_pinned`; a `GpuEvent` records the H2D copy and a drop guard waits for it before the pinned buffer is freed |
+| Expert RAM to VRAM (`enqueue_h2d_from_ram`) | pinned RAM with `--pinned-ram`; pageable fallback staged through the warehouse staging buffer | same; pinned RAM is the measured path.  A failed RAM pin records `pinned_fallback` and stages through a pinned staging buffer; if that allocation also fails, the warehouse records `staging_pageable` and uses a pageable staging buffer |
+| Expert table updates | initial table from pageable `Vec`; changed entries from a pinned update buffer | initial table and changed entries use `gpu::upload_slice_pinned` / the pinned update buffer.  If the pinned update allocation itself fails, the rare fallback copies individual changed entries from the pageable mirror |
+| Candidate router outputs, combine weights, per-subchunk index/weight rows, CPU expert down outputs | some per-token buffers were pageable (`combine_weights_host`, `cpu_down_host`, force-resident ids) | persistent pinned `HostPinnedBuf`s; per-subchunk rows use pinned staging and a copy event |
+| Sparse cache address tables and per-chunk sparse index arrays | pageable `Vec<u64>` / `Vec<i32>` | persistent pinned staging (`PinnedUpload`); the host arrays are retained until the last copy event completes, and the copies do not block kernel launch |
+
+The remaining pageable H2D calls in Nano are the MTP draft path (outside this
+task's scope), diagnostic binaries and tests, and the warehouse's rare
+fallbacks when a pinned allocation fails (RAM range, staging buffer or table
+update).  The Glimmer 30B engine's own token/position copies are also outside
+the Nano path.  The 8K, 32K and
+211-token checks below exercised the non-MTP Nano path; the RAM/VRAM pressure
+runs did not stall.  The `nano_mem_hog` helper and
+`benchmarks/nano_cpu/memory_pressure.py` orchestrate an external RAM or VRAM
+hog while `generate` keeps decoding.
+
+### Expert slot release
+
+Driver free VRAM was read from `mem_info_vram_total - mem_info_vram_used`
+after loading the model with `--no-warm-start`, a 1,025-token context and
+8 GiB RAM expert limit.  The slot pools are freed with their `DeviceBuf`s;
+there is no virtual-memory reservation path in this code (the warehouse uses
+one `hipMalloc` buffer per layer), so reducing the slot count releases VRAM
+immediately.  There is no runtime slot-shrink path: the slot count is fixed
+when the model is constructed, so this comparison uses separate engine
+starts at each count.  The measured driver values were:
+
+| Expert slots | Slot bytes | Driver free VRAM |
+| ---: | ---: | ---: |
+| 1,000 | 1.943 GiB | 10.771 GiB |
+| 2,000 | 3.886 GiB | 8.811 GiB |
+| 3,000 | 5.828 GiB | 6.876 GiB |
+| 4,000 | 7.772 GiB | 4.915 GiB |
+| 5,000 | 9.715 GiB | 2.977 GiB |
+
+Each additional 1,000 slots reduced free VRAM by about 1.96 GiB, matching the
+slot allocation.  This confirms that reducing expert slots increases the free
+VRAM reported by the driver, rather than leaving it reserved.
+
+### Ten-minute pressure runs
+
+Both runs used the 211-token Korean/English/code prompt from the prompt-path
+check, `generate` with `--ignore-eos`, `--pinned-ram`, the stored-count warm
+start, and a hog that started 20 s after the engine.  The RAM run used 5,500
+slots and 16 GiB RAM experts with a 10 GiB anonymous RAM hog; the VRAM run
+used 4,000 slots and 16 GiB RAM experts with a 1.5 GiB VRAM hog (the lower
+slot count left room for the prompt and KV state while the hog held its
+memory).  The after window was 60 s after the hog exited.
+The machine has 24 GiB of swap (25,165,816 KiB).  Swap was already 10.84 GiB
+in use at the start of the RAM run and 10.91 GiB at the start of the VRAM
+run; the absolute values below include that pre-existing state, so the
+pressure response is the change during each run.
+The engine wrote a progress line every 30 s via `--progress-seconds 30`, and
+`benchmarks/nano_cpu/memory_pressure.py` launched both processes, sampled
+`/proc/meminfo`, swap and the driver free VRAM, and stopped them after the
+window.
+
+#### RAM 10 GiB
+
+The RAM run used 5,500 slots, 16 GiB of RAM experts with `--pinned-ram`, and
+a 10 GiB anonymous hog held for 600 s after a 20 s delay.  The engine was
+still decoding when the harness stopped it after 662.5 s; the hog exited 0
+and the engine log had no `Error:` or panic.  The 211-token prompt read
+through the pressure and produced 18,309 tokens.  Available RAM fell from
+24.5 GiB at process start to 11.2 GiB before the hog started, and the hog
+immediately compressed it further:
+
+| Metric | Before hog | During hog | After hog (60 s) |
+| --- | ---: | ---: | ---: |
+| Available RAM | 11.2-24.5 GiB | min 0.67, mean 8.08 GiB | min 9.86, mean 12.54 GiB |
+| Swap used | 10.84 GiB | max 13.84, mean 13.67 GiB | 11.14 GiB |
+| Driver free VRAM | 1.96 GiB after load | 1.56-1.83, mean 1.71 GiB | 1.56 GiB |
+| Decode tok/s | - | mean 31.5 (30.2-33.5) | mean 30.3 (30.1-30.5) |
+
+The prompt was the only request in flight; the model loaded in 17.8 s and
+its first progress line (30 s of decode already elapsed) arrived at 92.0 s,
+so prompt reading and the boundary replan took about 44 s under the RAM hog.
+The largest gap between progress lines was 30.5 s, essentially the 30 s
+reporting interval,
+so the engine did not stall.  The 600 s hog pushed about 3.0 GiB into swap
+above the engine load baseline, and swap settled at 11.14 GiB when the hog
+exited; the warehouse evicted its RAM cache as intended and the engine kept
+decoding.
+
+#### VRAM 1.5 GiB
+
+The VRAM run used 4,000 slots (the lower slot count left room for the prompt
+and growing KV state while the external hog held 1.5 GiB), 16 GiB of RAM
+experts and the same prompt and 600 s hog duration.  The engine generated
+20,489 tokens and was still decoding when the harness stopped it after
+657.0 s; the hog exited 0 and the engine log had no `Error:` or panic.
+
+| Metric | Before hog | During hog | After hog (60 s) |
+| --- | ---: | ---: | ---: |
+| Available RAM | 12.1-24.6 GiB | min 7.33, mean 8.24 GiB | min 7.57, mean 8.44 GiB |
+| Swap used | 10.91 GiB | 10.89-10.91 GiB | 10.89 GiB |
+| Driver free VRAM | 4.79 GiB after load | min 2.77, mean 2.87 GiB | 4.44 GiB |
+| Decode tok/s | - | mean 32.6 (31.1-33.3) | mean 32.5 (32.5-32.6) |
+
+The hog's own log reported free VRAM 4.399 -> 2.898 GiB when it allocated
+1.5 GiB; the steady-state free value during the run was 2.77 GiB at its
+lowest and 2.87 GiB on average.  The model loaded in 18.5 s; the engine's
+first progress line (30 s of decode already elapsed) arrived at 56.5 s, so
+prompt reading and the boundary replan took about 8 s under the VRAM hog.
+The largest gap between progress lines was 30.5 s, again essentially the
+reporting interval.  The engine's prompt reading and decode both crossed the
+VRAM shortage without an allocation error.  The 1.5 GiB was released when
+the hog exited, and the engine's free VRAM returned to 4.44 GiB after
+the generated KV grew.
+
+### No-hog baselines and completed answers
+
+A no-hog baseline with the same 211-token prompt, `--ignore-eos`, 16 GiB of
+RAM experts and `--pinned-ram` generated 2,000 tokens at each of the two slot
+counts.  The progress lines reported 42.4 tok/s at 5,500 slots and 33.1 tok/s
+at 4,000 slots:
+
+| Baseline | Prompt reading | Prompt boundary | Decode | generated.txt |
+| --- | ---: | ---: | ---: | ---: |
+| 5,500 slots | 3.628 s | 4.370 s | 47.445 s | 7,983 bytes |
+| 4,000 slots | 3.801 s | 4.318 s | 60.342 s | 7,983 bytes |
+
+The two baselines produced identical files.  A separate 512-token run with the
+same engine settings completed while each hog was active; the hog started
+20 s after the engine, as in the 10-minute runs.  Each wrote 1,881 bytes that
+matched the first 1,881 bytes of both baselines:
+
+| Pressure run | Prompt reading | Prompt boundary | Decode | generated.txt |
+| --- | ---: | ---: | ---: | ---: |
+| RAM 10 GiB | 6.503 s | 22.979 s | 17.685 s | 1,881 bytes, prefix match |
+| VRAM 1.5 GiB | 3.633 s | 4.366 s | 16.334 s | 1,881 bytes, prefix match |
+
+The hogs were active during decode; the VRAM hog reported free VRAM
+4.484 -> 2.984 GiB.  The RAM pressure made prompt reading and the prompt
+boundary replan slower (6.5 s and 23.0 s versus 3.6 s and 4.4 s without a hog),
+but they completed and the answer matched.  The 10-minute RAM run's decode
+rate fell to 31.5 tok/s during the hog and stayed at 30.3 tok/s in the 60 s
+after-window, about 26% and 29% below the 42.4 tok/s baseline; the 10-minute
+VRAM run's 32.6 tok/s during the hog and 32.5 tok/s after were within about
+2% of the 33.1 tok/s baseline.
+The RAM after-window rate remained 29% below the baseline even though
+available RAM recovered; the cause was not isolated, and the 60 s window
+does not establish a recovery time.
+
+### Limits
+
+- The remaining pageable H2D calls are the MTP draft path, the Glimmer 30B
+  engine's own token/position copies, diagnostic binaries/tests, and the rare
+  warehouse fallbacks when a pinned allocation fails (RAM range, staging
+  buffer or table update).  They were not exercised by the pressure runs; the
+  non-MTP Nano path is pinned.
+- The pinned allocations succeeded in these runs; the rare warehouse
+  `pinned_fallback`/`staging_pageable` paths were inspected in code but not
+  forced.
+- The opt-in per-layer MoE HIP graphs allocate all scratch before capture and
+  issue no host upload, event record or `PinnedUpload` during capture; the
+  decode path creates no event when no sparse selection arrays are staged.
+  `--moe-graph` was not enabled in the pressure runs.
+- Model load measured 16.7-18.5 s in the final runs, compared with about
+  16.1 s before this change.  The pinned staging adds a one-time weight-load
+  copy; it is not a decode cost.
+- The 10 GiB RAM run pushed about 3.0 GiB of swap above the 10.84 GiB load
+  baseline and evicted the warehouse RAM cache; this is the intended pressure
+  response.  Swap settled at 11.14 GiB after the hog exited.
+- Measuring how long decode takes to recover after RAM pressure is a
+  follow-up; the 60 s after-window ended at 30.3 tok/s versus the 42.4 tok/s
+  baseline.
+- The engine does not shrink expert slots at runtime; 4,000 slots was a
+  startup setting chosen so the 1.5 GiB hog could fit while prompt and KV
+  state grew.  The test covers serving with the external 1.5 GiB allocation,
+  not automatic slot reduction.  The 5,500-slot configuration was not run
+  for 10 minutes with the 1.5 GiB hog.
+- The 10-minute runs were stopped by the harness after the after-window, so
+  their long generated continuation was not compared.  A separate 512-token
+  generation that completed under each hog is compared with a no-hog
+  baseline above.
+
+### Checks and completion criteria
+
+- `cargo test --release`: 114 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 79 passed, 0 failed.
+- Prompt-path checks after the final change: 8K (5,500 slots) measured
+  9.495 s (862.8 tok/s) and 32K (1,000 slots) measured 31.354 s
+  (1,045.1 tok/s); both selected token 1073, matching the pre-change
+  answers.  Earlier runs in this task measured 10.595 s and 30.954 s after
+  the first pinned-copy change; the final 8K run is faster after the
+  asynchronous sparse staging rework and the 32K difference is within
+  run-to-run variation.
+- The 211-token Korean/English/code prompt with 8 generated tokens produced
+  byte-identical `generated.txt` to the prompt-path run before this change
+  (prompt_time 4.495 s, decode_time 0.392 s, 7 decode steps).
+- The VRAM hog's own log during the 10-minute run reported free VRAM
+  4.399 -> 2.898 GiB for its 1.5 GiB allocation; a standalone 3 s run
+  reported 15.540 -> 14.040 GiB.
+- Both 10-minute runs ended with `errors: []`, hog return code 0, and no
+  `Error:`/panic in the engine log.  The engine was still running when the
+  harness stopped it after the 60 s after-window (return code -15).
+
+| Criterion | Result |
+| --- | --- |
+| Run both sudden-memory tests for 10 minutes without a stop or error | **Met:** the 10 GiB RAM and 1.5 GiB VRAM hogs ran for 600 s each; the engine kept serving and had no error or panic, even when available RAM reached 0.67 GiB in the RAM run. |
+| tok/s, swap use and free VRAM during and after the tests | **Met:** RAM run 31.5 tok/s during / 30.3 after, swap 13.67 GiB mean (13.84 max) during / 11.14 after, free VRAM 1.71 during / 1.56 after; VRAM run 32.6 tok/s during / 32.5 after, swap 10.90 GiB throughout, free VRAM 2.87 during / 4.44 after. |
+| Answers are the same as before | **Met:** next token 1073 at 8K/32K and the 211-token generated text are unchanged, and 512-token generations that completed under the RAM and VRAM hogs matched the no-hog baseline prefix byte-for-byte.  The 10-minute runs themselves were terminated while decoding, so their long continuations were not captured. |
+| Host pointers passed to GPU copies are pinned | **Met for the Mistral 5 Nano non-MTP path:** model weights (quantized and f32 vectors), embedding streams, expert RAM/staging/tables, router outputs, combine weights, sparse index arrays and CPU expert outputs use pinned staging or persistent pinned buffers.  Remaining pageable copies are MTP drafting (out of scope), the Glimmer 30B engine's own token/position copies (out of scope), diagnostic binaries/tests, and the rare warehouse fallbacks when a pinned allocation fails (RAM range, staging buffer or table update). |

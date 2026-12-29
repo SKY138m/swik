@@ -84,8 +84,8 @@ impl GdpLayerState {
         let state_n = h * GDP_DV * GDP_D;
         let conv_n = (kernel - 1) * channels;
         Ok(Self {
-            state: DeviceBuf::from_slice(&vec![0.0f32; state_n], Some(stream))?,
-            conv: DeviceBuf::from_slice(&vec![0.0f32; conv_n], Some(stream))?,
+            state: gpu::upload_slice_pinned(&vec![0.0f32; state_n], Some(stream))?,
+            conv: gpu::upload_slice_pinned(&vec![0.0f32; conv_n], Some(stream))?,
             version: 0,
         })
     }
@@ -105,8 +105,8 @@ impl GdpLayerState {
                 self.conv.len()
             ));
         }
-        self.state.copy_from_host(state, Some(stream))?;
-        self.conv.copy_from_host(conv, Some(stream))?;
+        gpu::copy_from_host_pinned(&mut self.state, state, Some(stream))?;
+        gpu::copy_from_host_pinned(&mut self.conv, conv, Some(stream))?;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -191,7 +191,7 @@ pub struct GdpDebugToken {
 
 fn load_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn load_matrix(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<GpuQuantMatrix, String> {

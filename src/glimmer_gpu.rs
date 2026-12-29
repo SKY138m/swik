@@ -220,7 +220,7 @@ impl GpuQuantMatrix {
         } else {
             (raw, info.dtype)
         };
-        let src_data = DeviceBuf::from_slice(raw, Some(stream))?;
+        let src_data = gpu::upload_bytes_pinned(raw, Some(stream))?;
         let (mut data, exec_type) =
             if let Some((dst_type, dst_blk_bytes)) =
                 repack_target_type(dtype, cols, use_tile16, extra_budget_bytes, rows)
@@ -505,7 +505,7 @@ fn upload_f32_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<Dev
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    DeviceBuf::from_slice(&vals, Some(stream))
+    gpu::upload_slice_pinned(&vals, Some(stream))
 }
 
 pub struct GlimmerLayerGpu {

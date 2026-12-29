@@ -425,13 +425,15 @@ pub struct NanoMoeModel {
     pub warehouse: ExpertWarehouse,
     topk_probs_dev: DeviceBuf<f32>,
     topk_ids_dev: DeviceBuf<u32>,
+    /// Pinned host mirror for the force-resident diagnostic's H2D copy.
+    topk_ids_host: HostPinnedBuf,
     /// Persistent scratch for the split router's full logits/probabilities.
     router_logits_dev: DeviceBuf<f32>,
     router_probs_dev: DeviceBuf<f32>,
-    /// Host mirror of the combine weights.  It is kept alive in the model
-    /// until the asynchronous H2D copy has been ordered by the stream (the
-    /// next MoE layer's router sync, or the timing sync/end of the run).
-    combine_weights_host: Vec<f32>,
+    /// Pinned host mirror of the combine weights.  It is kept alive in the
+    /// model until the asynchronous H2D copy has been ordered by the stream
+    /// (the next MoE layer's router sync, or the timing sync/end of the run).
+    combine_weights_host: HostPinnedBuf,
     combine_weights_dev: DeviceBuf<f32>,
     /// Optional CPU expert execution (single-token, from RAM copies).
     pub cpu_experts: Option<CpuExpertRuntime>,
@@ -457,10 +459,10 @@ pub struct NanoMoeModel {
     /// Task 17 per-layer expert-compute HIP graphs.  `None` until
     /// [`Self::init_expert_graphs`] is called, or for a layer that is not MoE.
     expert_graphs: Vec<Option<ExpertGraph>>,
-    /// Host buffer for CPU expert down outputs.  It is reused but must stay
-    /// alive until the asynchronous H2D copy has been ordered; the next MoE
-    /// layer's router sync happens before it is overwritten.
-    cpu_down_host: Vec<f32>,
+    /// Pinned host buffer for CPU expert down outputs.  It is reused but must
+    /// stay alive until the asynchronous H2D copy has been ordered; the next
+    /// MoE layer's router sync happens before it is overwritten.
+    cpu_down_host: HostPinnedBuf,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -579,14 +581,14 @@ impl NanoMoeModel {
                     gate_host.len()
                 ));
             }
-            let gate = DeviceBuf::from_slice(&gate_host, Some(stream))?;
+            let gate = gpu::upload_slice_pinned(&gate_host, Some(stream))?;
             let mut gate_t_host = vec![0.0f32; n_embd * n_expert];
             for expert in 0..n_expert {
                 for j in 0..n_embd {
                     gate_t_host[j * n_expert + expert] = gate_host[expert * n_embd + j];
                 }
             }
-            let gate_t = DeviceBuf::from_slice(&gate_t_host, Some(stream))?;
+            let gate_t = gpu::upload_slice_pinned(&gate_t_host, Some(stream))?;
             let bias_info = gguf.tensor_info(&format!("blk.{il}.exp_probs_b.bias"))?;
             if bias_info.dims != vec![n_expert] {
                 return Err(format!(
@@ -855,10 +857,16 @@ impl NanoMoeModel {
         }
         let topk_probs_dev = DeviceBuf::<f32>::alloc(used)?;
         let topk_ids_dev = DeviceBuf::<u32>::alloc(used)?;
+        let topk_ids_host =
+            HostPinnedBuf::alloc(used * std::mem::size_of::<u32>(), false)?;
         let router_logits_dev = DeviceBuf::<f32>::alloc(n_expert)?;
         let router_probs_dev = DeviceBuf::<f32>::alloc(n_expert)?;
-        let combine_weights_host = vec![0.0f32; used];
+        let mut combine_weights_host =
+            HostPinnedBuf::alloc(used * std::mem::size_of::<f32>(), false)?;
+        combine_weights_host.as_mut_slice().fill(0);
         let combine_weights_dev = DeviceBuf::<f32>::alloc(used)?;
+        let cpu_down_host =
+            HostPinnedBuf::alloc(used * d * std::mem::size_of::<f32>(), false)?;
         Ok(Self {
             cfg,
             layers,
@@ -866,6 +874,7 @@ impl NanoMoeModel {
             warehouse,
             topk_probs_dev,
             topk_ids_dev,
+            topk_ids_host,
             router_logits_dev,
             router_probs_dev,
             combine_weights_host,
@@ -884,7 +893,7 @@ impl NanoMoeModel {
             force_resident: false,
             force_resident_misses: 0,
             expert_graphs: (0..n_layer).map(|_| None).collect(),
-            cpu_down_host: Vec::new(),
+            cpu_down_host,
         })
     }
 
@@ -1183,7 +1192,7 @@ impl NanoMoeModel {
     /// expert answers.
     pub fn validate_cpu_activation(&self, stream: &GpuStream) -> Result<usize, String> {
         let inputs = crate::nano::expert::activation::activation_check_inputs();
-        let x_dev = DeviceBuf::from_slice(&inputs, Some(stream))?;
+        let x_dev = gpu::upload_slice_pinned(&inputs, Some(stream))?;
         let mut out_dev = DeviceBuf::<f32>::alloc(inputs.len())?;
         gpu::nano_relu_sqr_f32(&x_dev, &mut out_dev, inputs.len(), Some(stream))?;
         let got = out_dev.to_vec_prefix(inputs.len(), Some(stream))?;
@@ -2197,8 +2206,11 @@ impl NanoMoeModel {
                 .warehouse
                 .replace_misses_with_resident(layer as u32, &mut topk_ids)?;
             self.force_resident_misses += misses as u64;
-            self.topk_ids_dev
-                .copy_from_host(&topk_ids, Some(stream))?;
+            write_pinned_u32(&mut self.topk_ids_host, &topk_ids)?;
+            let dst = self.topk_ids_dev.device_ptr_mut();
+            let src = self.topk_ids_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = topk_ids.len() * std::mem::size_of::<u32>();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
         } else if gpu_only {
             // Copies and table updates stay on the compute stream, ahead of
             // the expert kernels.  When no staging buffer is involved there
@@ -2216,7 +2228,7 @@ impl NanoMoeModel {
         // 3. Expert and shared-expert computation.
         let t0 = Instant::now();
         let weights = combine_weights(&cfg, &raw_weights);
-        self.combine_weights_host.copy_from_slice(&weights);
+        write_pinned_f32(&mut self.combine_weights_host, &weights)?;
         let out = if self
             .expert_graphs
             .get(layer)
@@ -2228,8 +2240,10 @@ impl NanoMoeModel {
             // combine weights and the two inputs change per token, so they are
             // refreshed outside the graph; expert ids and slot addresses stay
             // in their persistent device buffers.
-            self.combine_weights_dev
-                .copy_from_host(&self.combine_weights_host, Some(stream))?;
+            let dst = self.combine_weights_dev.device_ptr_mut();
+            let src = self.combine_weights_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = self.combine_weights_host.len();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             let graph = self.expert_graphs[layer].as_mut().unwrap();
             nano_profile::span_begin("moe_graph", stream);
             gpu::memcpy_d2d(
@@ -2294,9 +2308,6 @@ impl NanoMoeModel {
                     copies.push(self.warehouse.cpu_copy_data(layer as u32, id));
                 }
                 let n = used * d;
-                if self.cpu_down_host.len() != n {
-                    self.cpu_down_host.resize(n, 0.0);
-                }
                 let errors = std::sync::Mutex::new(Vec::<String>::new());
                 let tasks: Vec<CpuExpertTask> = (0..used)
                     .map(|i| CpuExpertTask {
@@ -2310,7 +2321,7 @@ impl NanoMoeModel {
                         copy: copies[i],
                         latent: &latent_host[..d],
                         out: CpuDownPtr(unsafe {
-                            self.cpu_down_host.as_mut_ptr().add(i * d)
+                            (self.cpu_down_host.as_mut_ptr() as *mut f32).add(i * d)
                         }),
                         errors: &errors,
                         choice: i,
@@ -2324,7 +2335,10 @@ impl NanoMoeModel {
                 if !errs.is_empty() {
                     return Err(errs.join("; "));
                 }
-                down.copy_from_host(&self.cpu_down_host[..n], Some(stream))?;
+                let dst = down.device_ptr_mut();
+                let src = self.cpu_down_host.as_ptr() as *const std::ffi::c_void;
+                let bytes = n * std::mem::size_of::<f32>();
+                gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             } else {
                 let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
                 let mut q8_latent =
@@ -2385,8 +2399,10 @@ impl NanoMoeModel {
                 nano_profile::span_end(stream);
                 nano_profile::span_end(stream);
             }
-            self.combine_weights_dev
-                .copy_from_host(&self.combine_weights_host, Some(stream))?;
+            let dst = self.combine_weights_dev.device_ptr_mut();
+            let src = self.combine_weights_host.as_ptr() as *const std::ffi::c_void;
+            let bytes = self.combine_weights_host.len();
+            gpu::memcpy_h2d_async(dst, src, bytes, Some(stream))?;
             let mut routed_result = DeviceBuf::<f32>::alloc(d)?;
             let mut routed_norm_out = DeviceBuf::<f32>::alloc(d)?;
             let mut latent_up_out = DeviceBuf::<f32>::alloc(n_embd)?;
@@ -2834,6 +2850,28 @@ impl NanoMoeModel {
 
 
 
+fn write_pinned_f32(buf: &mut HostPinnedBuf, values: &[f32]) -> Result<(), String> {
+    let bytes = buf.as_mut_slice();
+    if values.len() * std::mem::size_of::<f32>() > bytes.len() {
+        return Err("pinned f32 host buffer is too small".into());
+    }
+    for (i, value) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    Ok(())
+}
+
+fn write_pinned_u32(buf: &mut HostPinnedBuf, values: &[u32]) -> Result<(), String> {
+    let bytes = buf.as_mut_slice();
+    if values.len() * std::mem::size_of::<u32>() > bytes.len() {
+        return Err("pinned u32 host buffer is too small".into());
+    }
+    for (i, value) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    Ok(())
+}
+
 fn load_f32_tensor(
     gguf: &GgufFile,
     name: &str,
@@ -2844,7 +2882,7 @@ fn load_f32_tensor(
         return Err(format!("{name}: expected F32, got {:?}", info.dtype));
     }
     let (_, values) = crate::tensor::load_tensor_f32(gguf, name)?;
-    DeviceBuf::from_slice(&values, Some(stream))
+    gpu::upload_slice_pinned(&values, Some(stream))
 }
 
 fn combine_weights(cfg: &NanoConfig, raw_weights: &[f32]) -> Vec<f32> {

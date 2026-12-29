@@ -954,7 +954,7 @@ impl ExpertWarehouse {
                 // on the compute stream here; later copy-stream updates of
                 // this buffer happen only after the host observes a router
                 // flag, which orders all preceding compute-stream work.
-                let table_dev = Some(DeviceBuf::from_slice(&table_host, Some(stream))?);
+                let table_dev = Some(gpu::upload_slice_pinned(&table_host, Some(stream))?);
                 (slots, table_dev)
             };
             let slot_locs = {
