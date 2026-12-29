@@ -79,7 +79,8 @@ fn check_expert(
             dot += row[j] * x[j];
         }
         if relu_sqr {
-            dot = if dot > 0.0 { dot * dot } else { 0.0 };
+            let y = 16.0f32 * (dot * 0.0625f32).tanh();
+            dot = if y > 0.0 { y * y } else { 0.0 };
         }
         reference[r] = dot;
     }

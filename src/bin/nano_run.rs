@@ -19,12 +19,16 @@ use swik::dflash::SuffixDrafter;
 use swik::gguf::GgufFile;
 use swik::probe::{default_cache_path, load_cache};
 use swik::gpu::GpuStream;
+use swik::nano::config::KvFormat;
 use swik::nano::cpu::{NanoCpuModel, write_swiklog1};
 use swik::nano::expert::copy::unpacked_down_bytes;
 use swik::nano::expert::CpuKernel;
 use swik::nano::layout::NanoLayout;
 use swik::nano_full::{FullTimings, NanoFullModel};
-use swik::nano_mtp::{MtpLoadOptions, NanoMtpModel};
+use swik::nano_mtp::{
+    DEFAULT_MTP_EXPERTS, MtpLoadOptions, NanoMtpModel, choose_mtp_expert_tier,
+    estimate_mtp_vram_bytes, mtp_expert_fallback_candidates,
+};
 use swik::tokenizer::Tokenizer;
 use swik::warehouse::{
     CountsConfig, ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, ReplacePolicy,
@@ -719,8 +723,8 @@ fn cmd_mtp_calibrate(args: &[String]) -> Result<(), String> {
     let prompts_path = get_opt(args, "--prompts")?.ok_or("--prompts is required")?;
     let limit = parse_usize(args, "--limit", 24)?;
     let slots = parse_usize(args, "--expert-slots", 5000)?;
-    let mtp_kv = parse_usize(args, "--mtp-kv", 512)?;
-    let mtp_prefill = parse_usize(args, "--mtp-prefill", 128)?;
+    let mtp_kv = parse_usize(args, "--mtp-kv", 4096)?;
+    let mtp_prefill = parse_usize(args, "--mtp-prefill", 2048)?;
     let out_path = get_opt(args, "--out")?;
     if mtp_kv == 0 {
         return Err("--mtp-kv must be >= 1".into());
@@ -964,7 +968,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     if mtp_suffix_only && (mtp_width == 0 || mtp_model_path.is_none()) {
         return Err("--mtp-suffix-only requires --mtp-model and --mtp-draft >= 1".into());
     }
-    let mtp_prefill = parse_usize(args, "--mtp-prefill", 128)?;
+    let mtp_prefill = parse_usize(args, "--mtp-prefill", 2048)?;
     let mtp_suffix_min = parse_usize(args, "--mtp-suffix-min", 0)?;
     if mtp_suffix_min > 3 {
         return Err("--mtp-suffix-min must be 0..3 (0 means the current draft width)".into());
@@ -973,49 +977,37 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     if !(2..=64).contains(&mtp_suffix_key) {
         return Err("--mtp-suffix-key must be 2..64".into());
     }
-    let mtp = if mtp_model_path.is_some() && mtp_width > 0 {
-        let keep_experts = parse_usize(args, "--mtp-experts", 128)?;
-        let counts_path = get_opt(args, "--mtp-counts")?.or_else(|| {
-            if Path::new(DEFAULT_MTP_COUNTS).is_file() {
-                Some(DEFAULT_MTP_COUNTS.to_string())
-            } else {
-                None
-            }
-        });
-        let mtp_kv = parse_usize(args, "--mtp-kv", 512)?;
+    let mtp_plan = if mtp_model_path.is_some() && mtp_width > 0 {
+        let keep_experts = parse_usize(args, "--mtp-experts", DEFAULT_MTP_EXPERTS)?;
+        let mtp_kv = parse_usize(args, "--mtp-kv", 4096)?;
         if mtp_kv == 0 {
             return Err("--mtp-kv must be >= 1".into());
         }
-        let expert_ids = if mtp_calibration {
-            Vec::new()
+        let explicit_ids = if mtp_calibration {
+            None
         } else if let Some(list) = get_opt(args, "--mtp-expert-ids")? {
-            list.split(',')
+            let parsed = list
+                .split(',')
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| {
                     s.trim()
                         .parse::<u32>()
                         .map_err(|_| format!("invalid MTP expert id `{s}`"))
                 })
-                .collect::<Result<Vec<_>, _>>()?
-        } else if keep_experts == 512 {
-            (0..512u32).collect()
-        } else if let Some(counts_path) = counts_path {
-            let counts = load_mtp_counts(&counts_path, 512)?;
-            mtp_top_ids(&counts, keep_experts)
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(parsed)
         } else {
-            return Err(format!(
-                "--mtp-experts {keep_experts} needs --mtp-counts PATH or --mtp-expert-ids LIST (run --mtp-calibrate first, or use 512 for all experts)"
-            ));
+            None
         };
-        Some(MtpLoadOptions {
-            expert_ids,
-            calibration: mtp_calibration,
-            kv_tokens: mtp_kv,
-            own_embedding: has_flag(args, "--mtp-own-embedding")
-                || has_flag(args, "--mtp-own-head"),
-            own_output: has_flag(args, "--mtp-own-output")
-                || has_flag(args, "--mtp-own-head"),
-        })
+        let counts_path = get_opt(args, "--mtp-counts")?;
+        Some((
+            keep_experts,
+            mtp_kv,
+            explicit_ids,
+            counts_path,
+            has_flag(args, "--mtp-own-embedding") || has_flag(args, "--mtp-own-head"),
+            has_flag(args, "--mtp-own-output") || has_flag(args, "--mtp-own-head"),
+        ))
     } else {
         None
     };
@@ -1042,10 +1034,104 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     };
     let warehouse_cfg = warehouse_config(args, &cpu, false)?;
     let stream = GpuStream::new()?;
-    let mtp = match mtp {
-        Some(options) => {
+    let mtp = match mtp_plan {
+        Some((keep_experts, mtp_kv, explicit_ids, counts_path, own_embedding, own_output)) => {
             let path = mtp_model_path.as_ref().unwrap();
-            let m = NanoMtpModel::from_path(Path::new(path), options, &stream)?;
+            let resolve_ids = |n_experts: usize, stepped_down: bool| -> Result<Vec<u32>, String> {
+                if n_experts == 512 {
+                    Ok((0..512u32).collect())
+                } else if let Some(cp) = counts_path.as_deref() {
+                    let counts = load_mtp_counts(cp, 512)?;
+                    Ok(mtp_top_ids(&counts, n_experts))
+                } else if Path::new(DEFAULT_MTP_COUNTS).exists() {
+                    let counts = load_mtp_counts(DEFAULT_MTP_COUNTS, 512)?;
+                    Ok(mtp_top_ids(&counts, n_experts))
+                } else if stepped_down {
+                    eprintln!(
+                        "[mtp] warning: {DEFAULT_MTP_COUNTS} not found for {n_experts}-expert VRAM fallback; using experts 0..{n_experts}"
+                    );
+                    Ok((0..n_experts as u32).collect())
+                } else {
+                    Err(format!(
+                        "--mtp-experts {n_experts} needs --mtp-counts PATH or --mtp-expert-ids LIST (run --mtp-calibrate first, or use 512 for all experts)"
+                    ))
+                }
+            };
+            let m = if mtp_calibration || explicit_ids.is_some() {
+                let options = MtpLoadOptions {
+                    expert_ids: explicit_ids.unwrap_or_default(),
+                    calibration: mtp_calibration,
+                    kv_tokens: mtp_kv,
+                    own_embedding,
+                    own_output,
+                };
+                NanoMtpModel::from_path(Path::new(path), options, &stream)?
+            } else {
+                let mut initial_tier = keep_experts;
+                if let (Ok(free_vram), Ok(layout)) =
+                    (swik::gpu::free_mem_bytes(0), NanoLayout::from_gguf(&cpu.gguf))
+                {
+                    let avg_expert =
+                        layout.expert_total_bytes / layout.expert_count().max(1) as u64;
+                    let kv_aligned = max_tokens.max(1).div_ceil(4096) * 4096;
+                    let kv_bytes =
+                        cpu.cfg.kv_bytes_per_token(KvFormat::F16) * kv_aligned as u64;
+                    let main_fixed =
+                        layout.other_weights_file_bytes() + cpu.cfg.gdp_state_bytes() + kv_bytes;
+                    let min_main_slots = slots.min(1000) as u64 * avg_expert;
+                    let workspace_reserve = 1u64 << 30;
+                    let mtp_budget = (free_vram as u64)
+                        .saturating_sub(main_fixed + min_main_slots + workspace_reserve);
+                    let chosen =
+                        choose_mtp_expert_tier(keep_experts, mtp_budget, mtp_kv, own_output);
+                    if chosen < keep_experts {
+                        println!(
+                            "[mtp] free VRAM {:.3} GiB (MTP budget {:.3} GiB, need {:.3} GiB for {} experts): reducing MTP experts {} -> {}",
+                            free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+                            mtp_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                            estimate_mtp_vram_bytes(keep_experts, mtp_kv, own_output) as f64
+                                / (1024.0 * 1024.0 * 1024.0),
+                            keep_experts,
+                            keep_experts,
+                            chosen
+                        );
+                        initial_tier = chosen;
+                    }
+                }
+                let tiers = mtp_expert_fallback_candidates(initial_tier);
+                let mut loaded = None;
+                let mut last_err = None;
+                for (ti, &tier) in tiers.iter().enumerate() {
+                    let stepped_down = tier < keep_experts;
+                    let expert_ids = resolve_ids(tier, stepped_down)?;
+                    let options = MtpLoadOptions {
+                        expert_ids,
+                        calibration: false,
+                        kv_tokens: mtp_kv,
+                        own_embedding,
+                        own_output,
+                    };
+                    match NanoMtpModel::from_path(Path::new(path), options, &stream) {
+                        Ok(model) => {
+                            loaded = Some(model);
+                            break;
+                        }
+                        Err(err) => {
+                            if let Some(&next_tier) = tiers.get(ti + 1) {
+                                eprintln!(
+                                    "[mtp] failed to load {tier} experts ({err}); falling back to {next_tier}"
+                                );
+                                last_err = Some(err);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                loaded.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| "failed to load MTP model".to_string())
+                })?
+            };
             println!(
                 "[mtp] loaded {} (block {}, calibration={}, resident experts {}, KV {}, own head={}, VRAM {:.3} GiB)",
                 path,
@@ -1237,7 +1323,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     let h = &prompt_hidden_rows[row * e..(row + 1) * e];
                     let token = u32::try_from(prompt_tokens[p])
                         .map_err(|_| "prompt token id overflows u32")?;
-                    let _ = mtp.forward_step(gpu, gguf, h, token, false, &stream)?;
+                    if mtp.calibration {
+                        let _ = mtp.forward_step(gpu, gguf, h, token, false, &stream)?;
+                    } else {
+                        mtp.forward_kv_only(gguf, h, token, &stream)?;
+                    }
                     mtp_prompt_entries += 1;
                 }
             }
@@ -1313,6 +1403,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 }
                 let token = u32::try_from(current)
                     .map_err(|_| "answer token id overflows u32")?;
+                let h_before = h_pending
+                    .clone()
+                    .ok_or("MTP hidden state is missing")?;
                 let t0 = Instant::now();
                 let step = model.forward_token_hidden(token, false, true, timing, &stream)?;
                 probe_time += t0.elapsed().as_secs_f64();
@@ -1325,7 +1418,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     .next_token
                     .ok_or("generation produced no next token")?
                     as usize;
-                if let Some(h) = step.hidden {
+                let next_hidden = step.hidden;
+                if !mtp_suffix_only {
+                    let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
+                    mtp.forward_kv_only(&model.cpu.gguf, &h_before, token, &stream)?;
+                }
+                if let Some(h) = next_hidden {
                     h_pending = Some(h);
                 }
             }
@@ -1450,17 +1548,19 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 }
             }
             if !suffix_used && !suffix_only {
+                let need_draft_logits = mtp_auto || mtp_debug;
                 for step_idx in 0..target_width {
                     let step = {
                         let mtp = model
                             .mtp
                             .as_mut()
                             .ok_or("MTP model is missing")?;
-                        mtp.forward_step(
+                        mtp.forward_step_with_options(
                             &model.gpu,
                             &model.cpu.gguf,
                             &h_mtp,
                             token_for_mtp,
+                            need_draft_logits,
                             true,
                             &stream,
                         )?
@@ -1543,39 +1643,18 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 if suffix_used {
                     mtp.truncate_cache(start_cache)?;
                     let h0 = h_pending.as_ref().ok_or("MTP hidden state is missing")?;
-                    let _ = mtp.forward_step(
-                        &model.gpu,
-                        &model.cpu.gguf,
-                        h0,
-                        candidates[0],
-                        false,
-                        &stream,
-                    )?;
+                    mtp.forward_kv_only(&model.cpu.gguf, h0, candidates[0], &stream)?;
                     for j in 1..accepted_total {
                         let h = &plan.hidden[(j - 1) * n_embd..j * n_embd];
                         let token = candidates[j];
-                        let _ = mtp.forward_step(
-                            &model.gpu,
-                            &model.cpu.gguf,
-                            h,
-                            token,
-                            false,
-                            &stream,
-                        )?;
+                        mtp.forward_kv_only(&model.cpu.gguf, h, token, &stream)?;
                     }
                 } else {
                     mtp.truncate_cache(start_cache + 1)?;
                     for j in 1..accepted_total {
                         let h = &plan.hidden[(j - 1) * n_embd..j * n_embd];
                         let token = candidates[j];
-                        let _ = mtp.forward_step(
-                            &model.gpu,
-                            &model.cpu.gguf,
-                            h,
-                            token,
-                            false,
-                            &stream,
-                        )?;
+                        mtp.forward_kv_only(&model.cpu.gguf, h, token, &stream)?;
                     }
                 }
             }
@@ -1707,14 +1786,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                         // Keep the draft KV aligned for a possible resume.
                         {
                             let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-                            let _ = mtp.forward_step(
-                                &model.gpu,
-                                &model.cpu.gguf,
-                                &h_before,
-                                token,
-                                false,
-                                &stream,
-                            )?;
+                            mtp.forward_kv_only(&model.cpu.gguf, &h_before, token, &stream)?;
                         }
                         current = next;
                         h_pending = next_hidden;

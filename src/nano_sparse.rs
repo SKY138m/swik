@@ -355,36 +355,56 @@ impl SparseKvLayerCache {
     /// This is used by the MTP draft cache's small rolling window.  Rows are
     /// copied through a temporary device buffer so overlapping moves are safe.
     pub fn keep_last(&mut self, keep: usize, stream: &GpuStream) -> Result<(), String> {
+        self.keep_sink_and_last(0, keep, stream)
+    }
+
+    /// Keep the first `sink` rows in place (`0..sink`) to preserve BOS/prompt
+    /// attention sinks, and shift the newest `total_keep - sink` rows into
+    /// positions `sink..total_keep`.  Rows are copied through a temporary
+    /// device buffer so overlapping moves are safe.
+    pub fn keep_sink_and_last(
+        &mut self,
+        sink: usize,
+        total_keep: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
         if self.external {
-            return Err("keep_last is not supported for shared KV chunks".into());
+            return Err("keep_sink_and_last is not supported for shared KV chunks".into());
         }
-        if keep > self.tokens {
+        if total_keep > self.tokens {
             return Err(format!(
-                "sparse cache keep_last {keep} exceeds stored {} tokens",
+                "sparse cache keep_sink_and_last {total_keep} exceeds stored {} tokens",
                 self.tokens
             ));
         }
-        if keep == self.tokens {
+        if total_keep == self.tokens {
             return Ok(());
         }
-        if keep == 0 {
+        if total_keep == 0 {
             self.tokens = 0;
             return Ok(());
         }
-        let first = self.tokens - keep;
+        let sink = sink.min(total_keep);
+        let tail = total_keep - sink;
+        if tail == 0 {
+            self.tokens = sink;
+            return Ok(());
+        }
+        let first = self.tokens - tail;
         let cs = self.chunk_size;
         for (chunks, width) in [
             (&mut self.k_chunks, self.key_length),
             (&mut self.v_chunks, self.value_length),
             (&mut self.idx_chunks, self.indexer_length),
         ] {
-            let mut tmp = DeviceBuf::<u16>::alloc(keep.checked_mul(width).ok_or("cache size overflow")?)?;
+            let mut tmp =
+                DeviceBuf::<u16>::alloc(tail.checked_mul(width).ok_or("cache size overflow")?)?;
             let mut done = 0usize;
-            while done < keep {
+            while done < tail {
                 let pos = first + done;
                 let chunk = pos / cs;
                 let off = pos - chunk * cs;
-                let take = (cs - off).min(keep - done);
+                let take = (cs - off).min(tail - done);
                 gpu::memcpy_d2d(
                     &mut tmp,
                     done * width,
@@ -396,10 +416,11 @@ impl SparseKvLayerCache {
                 done += take;
             }
             let mut done = 0usize;
-            while done < keep {
-                let chunk = done / cs;
-                let off = done - chunk * cs;
-                let take = (cs - off).min(keep - done);
+            while done < tail {
+                let dst_pos = sink + done;
+                let chunk = dst_pos / cs;
+                let off = dst_pos - chunk * cs;
+                let take = (cs - off).min(tail - done);
                 gpu::memcpy_d2d(
                     &mut chunks[chunk],
                     off * width,
@@ -411,7 +432,7 @@ impl SparseKvLayerCache {
                 done += take;
             }
         }
-        self.tokens = keep;
+        self.tokens = total_keep;
         Ok(())
     }
 

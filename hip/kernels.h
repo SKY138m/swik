@@ -1516,10 +1516,10 @@ int32_t my_hip_nano_moe_zero_f32(
 
 /// MXFP4 expert matrix-vector multiply for the MTP draft block.
 /// `x` is F32 [n_blocks*32]; each selected expert has `rows` rows of
-/// `n_blocks` 17-byte MXFP4 blocks.  When `relu_sqr` is nonzero the result is
-/// clamped at zero and squared.  The input row of expert `e` starts at
-/// `x + e * x_expert_stride` (0 means all experts share one activation row).
-/// Output is [used, rows].
+/// `n_blocks` 17-byte MXFP4 blocks.  When `relu_sqr` is nonzero, applies
+/// `relu(16 * tanh(x / 16))^2` to match NemoChonk's clamped activation.
+/// The input row of expert `e` starts at `x + e * x_expert_stride` (0 means
+/// all experts share one activation row).  Output is [used, rows].
 int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
     const float* x,
     const uint64_t* table,

@@ -7,11 +7,19 @@
 #include "kernels.h"
 
 #include <hip/hip_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 __device__ __constant__ signed char k_mtp_fp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
+
+__device__ __forceinline__ float mtp_relu_sqr(float x) {
+    // Matches NemoChonk main/shared-expert activation: relu(16 * tanh(x / 16))^2.
+    const float y = 16.0f * tanhf(x * 0.0625f);
+    const float r = y > 0.0f ? y : 0.0f;
+    return r * r;
+}
 
 __device__ __forceinline__ float mtp_e8m0_half(unsigned char e) {
     uint32_t bits;
@@ -67,7 +75,7 @@ __global__ __launch_bounds__(256) void nano_mtp_mxfp4_dot_kernel(
     }
     if (lane == 0) {
         if (relu_sqr != 0) {
-            sum = sum > 0.0f ? sum * sum : 0.0f;
+            sum = mtp_relu_sqr(sum);
         }
         out[static_cast<size_t>(expert) * static_cast<size_t>(rows) +
             static_cast<size_t>(warp)] = sum;
