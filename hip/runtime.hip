@@ -95,6 +95,22 @@ int32_t my_hip_event_synchronize(void* event) {
     return static_cast<int32_t>(hipEventSynchronize(static_cast<hipEvent_t>(event)));
 }
 
+// Returns 0 when the event is complete, 1 when it is not ready yet, and a
+// negative HIP error code otherwise.
+int32_t my_hip_event_query(void* event) {
+    if (!event) {
+        return 0;
+    }
+    const hipError_t err = hipEventQuery(static_cast<hipEvent_t>(event));
+    if (err == hipSuccess) {
+        return 0;
+    }
+    if (err == hipErrorNotReady) {
+        return 1;
+    }
+    return -static_cast<int32_t>(err);
+}
+
 int32_t my_hip_malloc(void** ptr_out, size_t bytes) {
     return static_cast<int32_t>(hipMalloc(ptr_out, bytes));
 }

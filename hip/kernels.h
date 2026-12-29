@@ -1046,6 +1046,25 @@ int32_t my_hip_nano_moe_expert_dot_f32(
     void* stream
 );
 
+/// Masked routed-expert dot products.  Only choices whose bit is set in
+/// `choice_mask` are computed; their outputs are packed in increasing choice
+/// order.  `used` is still the full top-k count used to index `ids`.
+int32_t my_hip_nano_moe_expert_dot_masked_f32(
+    const uint8_t* q8_blocks,
+    const uint64_t* table,
+    const uint32_t* ids,
+    float* out,
+    int32_t used,
+    int32_t rows,
+    int32_t n_blocks,
+    int32_t weight_type,
+    int32_t block_bytes,
+    int32_t down_offset,
+    int32_t q8_choice_stride_blocks,
+    uint64_t choice_mask,
+    void* stream
+);
+
 /// Router: F32 gate matvec, sigmoid, deterministic top-k (higher score, lower
 /// expert id).  `logits_out` and `probs_out` may be NULL when only the top-k
 /// rows are needed.
@@ -1071,6 +1090,36 @@ int32_t my_hip_nano_moe_combine_f32(
     float* out,
     int32_t used,
     int32_t d,
+    void* stream
+);
+
+/// Combine packed GPU down outputs and CPU down outputs from mapped pinned
+/// memory in the original top-k order.  `gpu_mask` selects the GPU choices
+/// (packed in increasing choice order); the other choices come from
+/// `cpu_down` at their original choice index.  When any CPU choice is used,
+/// the kernel acquires `cpu_flag` (system scope) and waits for
+/// `expected_flag`.  `status` is optional mapped host memory for a timeout
+/// error (-1).
+int32_t my_hip_nano_moe_combine_split_f32(
+    const float* gpu_down,
+    const float* cpu_down,
+    const float* weights,
+    float* out,
+    uint64_t gpu_mask,
+    int32_t used,
+    int32_t d,
+    int32_t* cpu_flag,
+    int32_t expected_flag,
+    int32_t max_spins,
+    int32_t* status,
+    void* stream
+);
+
+/// Publish a completed ring-buffer slot to the host.  The kernel issues a
+/// system-scope release store after a system fence.
+int32_t my_hip_nano_moe_flag_release(
+    int32_t* flag,
+    int32_t value,
     void* stream
 );
 

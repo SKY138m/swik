@@ -549,6 +549,10 @@ struct LayerState {
     slot_capacity: usize,
     slots: Option<DeviceBuf<u8>>,
     table_host: Vec<u64>,
+    /// Pinned source for small asynchronous table updates.  Without this the
+    /// 8-byte H2D copies would come from pageable memory and HIP may turn
+    /// them into blocking copies on the copy stream.
+    table_update: Option<HostPinnedBuf>,
     table_dev: Option<DeviceBuf<u64>>,
     owner: Vec<Option<usize>>,
 }
@@ -721,6 +725,17 @@ impl ExpertWarehouse {
                 .max()
                 .unwrap_or(0) as usize;
             let table_host = vec![0u64; max_expert + 1];
+            let table_update = if cfg.dry_run {
+                None
+            } else {
+                match HostPinnedBuf::alloc(table_host.len() * 8, false) {
+                    Ok(mut buf) => {
+                        buf.as_mut_slice().fill(0);
+                        Some(buf)
+                    }
+                    Err(_) => None,
+                }
+            };
             let (slots, table_dev) = if cfg.dry_run {
                 (None, None)
             } else {
@@ -734,6 +749,10 @@ impl ExpertWarehouse {
                 } else {
                     Some(DeviceBuf::<u8>::alloc(bytes)?)
                 };
+                // `table_dev` may come from the device cache.  It is written
+                // on the compute stream here; later copy-stream updates of
+                // this buffer happen only after the host observes a router
+                // flag, which orders all preceding compute-stream work.
                 let table_dev = Some(DeviceBuf::from_slice(&table_host, Some(stream))?);
                 (slots, table_dev)
             };
@@ -749,6 +768,7 @@ impl ExpertWarehouse {
                 slot_capacity: lc.slot_capacity,
                 slots,
                 table_host,
+                table_update,
                 table_dev,
                 owner: vec![None; lc.slot_capacity],
             });
@@ -1481,15 +1501,29 @@ impl ExpertWarehouse {
         let stream = stream.ok_or("table update requires a GPU stream")?;
         let LayerState {
             table_host,
+            table_update,
             table_dev,
             ..
         } = layer;
         let dev = table_dev.as_mut().ok_or("layer has no device table")?;
         let base = dev.device_ptr_mut() as usize;
-        for &(id, _) in changes {
-            let idx = id as usize;
-            let host = &table_host[idx] as *const u64 as *const c_void;
-            gpu::memcpy_h2d_async((base + idx * 8) as *mut c_void, host, 8, Some(stream))?;
+        if let Some(pinned) = table_update.as_mut() {
+            let bytes = pinned.as_mut_slice();
+            for &(id, _) in changes {
+                let idx = id as usize;
+                bytes[idx * 8..idx * 8 + 8].copy_from_slice(&table_host[idx].to_ne_bytes());
+            }
+            for &(id, _) in changes {
+                let idx = id as usize;
+                let host = unsafe { pinned.as_ptr().add(idx * 8) } as *const c_void;
+                gpu::memcpy_h2d_async((base + idx * 8) as *mut c_void, host, 8, Some(stream))?;
+            }
+        } else {
+            for &(id, _) in changes {
+                let idx = id as usize;
+                let host = &table_host[idx] as *const u64 as *const c_void;
+                gpu::memcpy_h2d_async((base + idx * 8) as *mut c_void, host, 8, Some(stream))?;
+            }
         }
         Ok(())
     }
@@ -1500,6 +1534,9 @@ impl ExpertWarehouse {
         let mut best: Option<(usize, bool, u64)> = None;
         for (i, st) in self.states.iter().enumerate() {
             if st.cpu_copy.is_some() {
+                if protected.contains(&i) {
+                    continue;
+                }
                 let key = st.last_use;
                 if best.map_or(true, |(_, _, k)| key < k) {
                     best = Some((i, true, key));
@@ -1763,6 +1800,190 @@ impl ExpertWarehouse {
                 stream.sync()?;
             }
             self.staging_busy = false;
+        }
+        self.stats.ensure_calls += 1;
+        Ok(())
+    }
+
+    /// Split ensure: make every selected expert resident in RAM and
+    /// only the choices marked in `gpu_mask` resident in VRAM.  The VRAM
+    /// loads, evictions and table updates are queued on `stream` (normally a
+    /// dedicated copy stream); this method never synchronizes the model's
+    /// compute stream.  All selected experts' RAM and CPU copies are protected
+    /// from eviction until the next ensure call, so CPU workers can read them
+    /// while the GPU works.
+    pub fn ensure_experts_overlap(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        gpu_mask: u64,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        if ids.is_empty() || ids.len() > 64 {
+            return Err(format!(
+                "ensure_experts_overlap requires 1..=64 selected experts, got {}",
+                ids.len()
+            ));
+        }
+        let all_bits = if ids.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << ids.len()) - 1
+        };
+        if gpu_mask & !all_bits != 0 {
+            return Err(format!(
+                "ensure_experts_overlap gpu_mask {gpu_mask:#x} exceeds {} selected experts",
+                ids.len()
+            ));
+        }
+        if !self.cfg.dry_run && stream.is_none() {
+            return Err("ensure_experts_overlap requires a GPU stream".into());
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        let layer_pos = self
+            .layer_pos
+            .get(&layer)
+            .copied()
+            .ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
+        let mut selected = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for &id in ids {
+            let idx = *self
+                .lookup
+                .get(&(layer, id))
+                .ok_or_else(|| format!("layer {layer} has no expert {id}"))?;
+            if !seen.insert(idx) {
+                return Err(format!("layer {layer} selection repeats expert {id}"));
+            }
+            selected.push(idx);
+        }
+        let gpu_count = gpu_mask.count_ones() as usize;
+        if gpu_count > self.layers[layer_pos].slot_capacity {
+            return Err(format!(
+                "layer {layer}: GPU selection {} experts but only {} VRAM slots",
+                gpu_count, self.layers[layer_pos].slot_capacity
+            ));
+        }
+        for &idx in &selected {
+            let st = &mut self.states[idx];
+            if st.vram_slot.is_none() {
+                st.miss_count += 1;
+            }
+            st.use_count += 1;
+            st.last_use = clock;
+        }
+        let selected_set: HashSet<usize> = selected.iter().copied().collect();
+        let mut protected_ram: HashSet<usize> = selected_set.clone();
+        let stream_ref = stream;
+
+        // Make the RAM source available for every selected expert first.
+        // CPU choices never need a VRAM slot, but PCIe and GPU choices will
+        // later copy from these RAM ranges.
+        for &idx in &selected {
+            if self.states[idx].ram.is_some() {
+                continue;
+            }
+            let need = self.specs[idx].ram_bytes();
+            if self.cfg.dry_run {
+                self.states[idx].ram = self.allocate_ram(need, &protected_ram, stream_ref)?;
+                if self.states[idx].ram.is_some() {
+                    self.stats.ssd_reads += 2;
+                    self.stats.ssd_bytes += self.specs[idx].total_bytes() as u64;
+                }
+                continue;
+            }
+            let Some(range) = self.allocate_ram(need, &protected_ram, stream_ref)? else {
+                return Err(format!(
+                    "layer {layer} expert {}: no RAM room for selected expert",
+                    self.specs[idx].expert
+                ));
+            };
+            self.read_expert_into_ram(idx, range, stream_ref)?;
+            self.states[idx].ram = Some(range);
+            protected_ram.insert(idx);
+        }
+
+        // Load only the GPU/PCIe subset into VRAM.  All selected experts in
+        // VRAM stay protected from LRU eviction for the whole layer.
+        let mut vram_protected: HashSet<usize> = HashSet::new();
+        for (choice, &idx) in selected.iter().enumerate() {
+            if (gpu_mask >> choice) & 1u64 != 0 && self.states[idx].vram_slot.is_some() {
+                vram_protected.insert(idx);
+            }
+        }
+        let mut table_changes: Vec<(u32, u64)> = Vec::new();
+        for (choice, &idx) in selected.iter().enumerate() {
+            if (gpu_mask >> choice) & 1u64 == 0 {
+                continue;
+            }
+            if self.states[idx].vram_slot.is_some() {
+                self.stats.vram_hits += 1;
+                vram_protected.insert(idx);
+                continue;
+            }
+            let (slot, victim_opt) = {
+                let l = &self.layers[layer_pos];
+                if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
+                    (slot, None)
+                } else {
+                    let mut best: Option<(usize, u64)> = None;
+                    for (slot, owner) in l.owner.iter().enumerate() {
+                        let Some(v) = *owner else { continue };
+                        if vram_protected.contains(&v) {
+                            continue;
+                        }
+                        let last = self.states[v].last_use;
+                        if best.map_or(true, |(bs, bl)| {
+                            last < bl || (last == bl && slot < bs)
+                        }) {
+                            best = Some((slot, last));
+                        }
+                    }
+                    let slot = best.map(|(s, _)| s).ok_or_else(|| {
+                        format!(
+                            "layer {layer}: no evictable VRAM slot (capacity {})",
+                            self.layers[layer_pos].slot_capacity
+                        )
+                    })?;
+                    (slot, l.owner[slot])
+                }
+            };
+            if let Some(victim) = victim_opt {
+                let victim_id = self.specs[victim].expert;
+                table_changes.push((victim_id, 0));
+                if self.states[victim].ram.is_none() {
+                    let need = self.specs[victim].ram_bytes();
+                    if let Some(range) = self.allocate_ram(need, &protected_ram, stream_ref)? {
+                        if self.cfg.dry_run {
+                            self.stats.d2h_bytes += self.specs[victim].total_bytes() as u64;
+                        } else {
+                            self.enqueue_d2h_expert(victim, layer_pos, slot, range, stream_ref)?;
+                        }
+                        self.states[victim].ram = Some(range);
+                        protected_ram.insert(victim);
+                    }
+                }
+                self.states[victim].vram_slot = None;
+                self.layers[layer_pos].owner[slot] = None;
+            }
+            if self.cfg.dry_run {
+                self.stats.h2d_bytes += self.specs[idx].total_bytes() as u64;
+            } else {
+                self.enqueue_h2d_from_ram(idx, layer_pos, slot, stream_ref)?;
+            }
+            let slot_addr = self.layers[layer_pos].slot_addr(slot);
+            self.layers[layer_pos].owner[slot] = Some(idx);
+            self.states[idx].vram_slot = Some(slot as u32);
+            table_changes.push((self.specs[idx].expert, slot_addr));
+            // Queue this expert's changes now so table updates follow the
+            // matching H2D on the copy stream.
+            let changes = std::mem::take(&mut table_changes);
+            self.queue_table_changes(layer_pos, &changes, stream_ref)?;
+            self.stats.vram_loads += 1;
+        }
+        if self.cfg.cpu_copies {
+            self.try_allocate_cpu_copies(8)?;
         }
         self.stats.ensure_calls += 1;
         Ok(())

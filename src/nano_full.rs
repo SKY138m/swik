@@ -23,7 +23,7 @@ use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
-use crate::nano_moe::{MoeTimings, NanoMoeModel};
+use crate::nano_moe::{MoeTimings, NanoMoeModel, OverlapTimings};
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
 
@@ -49,6 +49,9 @@ pub struct FullTimings {
     pub output_s: f64,
     pub other_s: f64,
     pub total_s: f64,
+    /// CPU/GPU overlap timeline (not part of `accounted()`, which
+    /// keeps the original phase buckets disjoint).
+    pub overlap: OverlapTimings,
 }
 
 impl FullTimings {
@@ -226,6 +229,10 @@ impl NanoFullModel {
         }
         let token_start = Instant::now();
         let mut timings = FullTimings::default();
+        let overlap = moe.overlap_enabled();
+        if overlap {
+            moe.begin_overlap_token(timing);
+        }
 
         // Embedding: read one row from the mmap'd table and copy it into all
         // three hyper-connection streams.
@@ -246,8 +253,17 @@ impl NanoFullModel {
             let shortcut = if cfg.is_moe(il) {
                 let t0 = Instant::now();
                 let shortcut = gpu.read_moe_shortcut(il, &streams, 1, false, stream)?;
-                if timing {
+                if overlap {
+                    moe.launch_overlap_router(
+                        il,
+                        &shortcut,
+                        stream,
+                    )?;
+                }
+                if timing && !overlap {
                     stream.sync()?;
+                    timings.router_s += t0.elapsed().as_secs_f64();
+                } else if timing && overlap {
                     timings.router_s += t0.elapsed().as_secs_f64();
                 }
                 Some(shortcut)
@@ -255,6 +271,9 @@ impl NanoFullModel {
                 None
             };
 
+            if overlap && cfg.is_moe(il) {
+                moe.overlap_attention_start(stream)?;
+            }
             let attn_start = Instant::now();
             let attn_x = gpu.read_attn(il, &streams, 1, false, stream)?;
             let update = if cfg.is_gdp(il) {
@@ -272,7 +291,7 @@ impl NanoFullModel {
                 sparse.forward(il, &attn_x, 1, cache, stream)?
             };
             streams = gpu.write_attn(il, &streams, &update, 1, stream)?;
-            if timing {
+            if timing && !overlap {
                 stream.sync()?;
                 let dt = attn_start.elapsed().as_secs_f64();
                 if cfg.is_gdp(il) {
@@ -289,29 +308,48 @@ impl NanoFullModel {
                         .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
                     let t0 = Instant::now();
                     let ffn_x = gpu.read_ffn(il, &streams, 1, false, stream)?;
-                    if timing {
+                    if overlap {
+                        moe.overlap_attention_end(stream)?;
+                    }
+                    if timing && !overlap {
                         stream.sync()?;
                         timings.experts_s += t0.elapsed().as_secs_f64();
                     }
                     let mut moe_timings = MoeTimings::default();
-                    let ffn_update = moe.moe_layer(
-                        gpu,
-                        il,
-                        &ffn_x,
-                        shortcut_ref,
-                        stream,
-                        if timing {
-                            Some(&mut moe_timings)
-                        } else {
-                            None
-                        },
-                    )?;
+                    let ffn_update = if overlap {
+                        let router = moe.wait_overlap_router()?;
+                        moe.moe_layer_overlap(
+                            gpu,
+                            il,
+                            &ffn_x,
+                            router,
+                            stream,
+                            if timing {
+                                Some(&mut moe_timings)
+                            } else {
+                                None
+                            },
+                        )?
+                    } else {
+                        moe.moe_layer(
+                            gpu,
+                            il,
+                            &ffn_x,
+                            shortcut_ref,
+                            stream,
+                            if timing {
+                                Some(&mut moe_timings)
+                            } else {
+                                None
+                            },
+                        )?
+                    };
                     if timing {
                         timings.add_moe(moe_timings);
                     }
                     let t0 = Instant::now();
                     streams = gpu.write_ffn(il, &streams, &ffn_update, 1, stream)?;
-                    if timing {
+                    if timing && !overlap {
                         stream.sync()?;
                         timings.experts_s += t0.elapsed().as_secs_f64();
                     }
@@ -348,6 +386,17 @@ impl NanoFullModel {
             }
         }
         state.pos += 1;
+
+        if overlap {
+            // One synchronization per token, at the token boundary, keeps the
+            // overlap ring and per-layer events alive across tokens without
+            // ever synchronizing the compute stream inside a block.
+            stream.sync()?;
+            moe.check_overlap_status()?;
+            if timing {
+                timings.overlap = moe.finish_overlap_token()?;
+            }
+        }
 
         // The warehouse checks available memory and, on Linux, PSI here.
         // All copies from this token have completed because every

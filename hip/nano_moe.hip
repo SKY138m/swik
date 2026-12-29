@@ -383,16 +383,26 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     int32_t weight_type,
     int32_t block_bytes,
     int32_t down_offset,
-    int32_t q8_choice_stride_blocks
+    int32_t q8_choice_stride_blocks,
+    uint64_t choice_mask
 ) {
     const int32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t choice = blockIdx.y;
     if (choice >= used || row >= rows) {
         return;
     }
+    // Masked experts are packed in increasing original-choice order.  A
+    // single-bit test also keeps the full-choice path behaving as before.
+    if (((choice_mask >> choice) & 1ull) == 0ull) {
+        return;
+    }
+    const uint64_t lower_bits = (choice == 0)
+        ? 0ull
+        : ((1ull << choice) - 1ull);
+    const int32_t packed_choice = __popcll(choice_mask & lower_bits);
     const uint64_t base = table[ids[choice]];
     if (base == 0) {
-        out[static_cast<size_t>(choice) * rows + row] = 0.0f;
+        out[static_cast<size_t>(packed_choice) * rows + row] = 0.0f;
         return;
     }
     const uint8_t* matrix =
@@ -400,9 +410,9 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     const size_t row_bytes = static_cast<size_t>(n_blocks) * block_bytes;
     const uint8_t* row_ptr = matrix + static_cast<size_t>(row) * row_bytes;
     // A zero stride means every expert choice shares the same Q8_K row; the
-    // down product passes n_blocks so each choice has its own activation row.
+    // down product passes n_blocks so each packed choice has its own row.
     const uint8_t* q8_choice =
-        q8_blocks + static_cast<size_t>(choice) *
+        q8_blocks + static_cast<size_t>(packed_choice) *
             static_cast<size_t>(q8_choice_stride_blocks) * kQ8KBlockBytes;
 
     float acc = 0.0f;
@@ -420,7 +430,16 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_kernel(
     } else if (weight_type == kIQ3XXS) {
         acc = __fmul_rn(acc, 0.25f);
     }
-    out[static_cast<size_t>(choice) * rows + row] = acc;
+    out[static_cast<size_t>(packed_choice) * rows + row] = acc;
+}
+
+__global__ void nano_moe_flag_release_kernel(int32_t* flag, int32_t value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(
+            flag, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM
+        );
+    }
 }
 
 __global__ void __launch_bounds__(512) nano_moe_router_kernel(
@@ -515,6 +534,59 @@ __global__ void __launch_bounds__(256) nano_moe_combine_kernel(
     out[i] = acc;
 }
 
+__global__ void __launch_bounds__(256) nano_moe_combine_split_kernel(
+    const float* __restrict__ gpu_down,
+    const float* __restrict__ cpu_down,
+    const float* __restrict__ weights,
+    float* __restrict__ out,
+    uint64_t gpu_mask,
+    int32_t used,
+    int32_t d,
+    int32_t* cpu_flag,
+    int32_t expected_flag,
+    int32_t max_spins,
+    int32_t* status
+) {
+    const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) {
+        return;
+    }
+    const uint64_t all_bits = (used >= 64)
+        ? ~0ull
+        : ((1ull << used) - 1ull);
+    const uint64_t cpu_mask = all_bits & ~gpu_mask;
+    if (cpu_mask != 0ull) {
+        int32_t spins = 0;
+        while (__hip_atomic_load(
+                   cpu_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM
+               ) != expected_flag) {
+            if (++spins > max_spins) {
+                if (i == 0 && status != nullptr) {
+                    __threadfence_system();
+                    __hip_atomic_store(
+                        status, -1, __ATOMIC_RELEASE,
+                        __HIP_MEMORY_SCOPE_SYSTEM
+                    );
+                }
+                return;
+            }
+        }
+    }
+    float acc = 0.0f;
+    int32_t packed = 0;
+    for (int32_t choice = 0; choice < used; ++choice) {
+        float v;
+        if ((gpu_mask >> choice) & 1ull) {
+            v = gpu_down[static_cast<size_t>(packed) * d + i];
+            ++packed;
+        } else {
+            v = cpu_down[static_cast<size_t>(choice) * d + i];
+        }
+        acc = __fadd_rn(acc, __fmul_rn(v, weights[choice]));
+    }
+    out[i] = acc;
+}
+
 } // namespace
 
 extern "C" {
@@ -563,13 +635,57 @@ int32_t my_hip_nano_moe_expert_dot_f32(
         weight_type != kIQ2S && weight_type != kIQ1M) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
+    if (used > 64) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const uint64_t choice_mask =
+        (used == 64) ? ~0ull : ((1ull << used) - 1ull);
     const dim3 block(256);
     const dim3 grid((rows + 255) / 256, used);
     hipLaunchKernelGGL(
         nano_moe_expert_dot_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q8_blocks, table, ids, out, used, rows, n_blocks,
-        weight_type, block_bytes, down_offset, q8_choice_stride_blocks
+        weight_type, block_bytes, down_offset, q8_choice_stride_blocks,
+        choice_mask
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_expert_dot_masked_f32(
+    const uint8_t* q8_blocks,
+    const uint64_t* table,
+    const uint32_t* ids,
+    float* out,
+    int32_t used,
+    int32_t rows,
+    int32_t n_blocks,
+    int32_t weight_type,
+    int32_t block_bytes,
+    int32_t down_offset,
+    int32_t q8_choice_stride_blocks,
+    uint64_t choice_mask,
+    void* stream
+) {
+    if (q8_blocks == nullptr || table == nullptr || ids == nullptr ||
+        out == nullptr || used <= 0 || used > 64 || rows <= 0 ||
+        n_blocks <= 0 || block_bytes <= 0 || down_offset < 0 ||
+        q8_choice_stride_blocks < 0 || choice_mask == 0ull) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (weight_type != kIQ2XXS && weight_type != kIQ2XS &&
+        weight_type != kIQ3XXS && weight_type != kIQ3S &&
+        weight_type != kIQ2S && weight_type != kIQ1M) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid((rows + 255) / 256, used);
+    hipLaunchKernelGGL(
+        nano_moe_expert_dot_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q8_blocks, table, ids, out, used, rows, n_blocks,
+        weight_type, block_bytes, down_offset, q8_choice_stride_blocks,
+        choice_mask
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -630,6 +746,62 @@ int32_t my_hip_nano_moe_combine_f32(
         nano_moe_combine_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         down, weights, out, used, d
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_combine_split_f32(
+    const float* gpu_down,
+    const float* cpu_down,
+    const float* weights,
+    float* out,
+    uint64_t gpu_mask,
+    int32_t used,
+    int32_t d,
+    int32_t* cpu_flag,
+    int32_t expected_flag,
+    int32_t max_spins,
+    int32_t* status,
+    void* stream
+) {
+    if (cpu_down == nullptr || weights == nullptr || out == nullptr ||
+        used <= 0 || used > 64 || d <= 0 || max_spins < 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const uint64_t all_bits =
+        (used == 64) ? ~0ull : ((1ull << used) - 1ull);
+    if ((gpu_mask & ~all_bits) != 0ull) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if ((all_bits & ~gpu_mask) != 0ull && cpu_flag == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (gpu_mask != 0ull && gpu_down == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid((d + 255) / 256);
+    hipLaunchKernelGGL(
+        nano_moe_combine_split_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        gpu_down, cpu_down, weights, out, gpu_mask, used, d,
+        cpu_flag, expected_flag, max_spins, status
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_moe_flag_release(
+    int32_t* flag,
+    int32_t value,
+    void* stream
+) {
+    if (flag == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_moe_flag_release_kernel,
+        dim3(1), dim3(1), 0, static_cast<hipStream_t>(stream),
+        flag, value
     );
     return static_cast<int32_t>(hipGetLastError());
 }

@@ -31,7 +31,7 @@ use swik::warehouse::{
 const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
 
 fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME]\n  --cpu-experts computes the selected routed experts on the CPU from their RAM-resident matrices (unpacked down copies are used when the warehouse allocated them); --cpu-threads/--cpu-kernel override the stored PC probe choice\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--timing] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--warmup] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --timeline prints one overlap timeline line per eval token; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -137,19 +137,27 @@ fn warehouse_config(
     })
 }
 
-/// Configure CPU expert execution.  The thread count and kernel default to the
-/// stored first-run PC measurement; `--cpu-threads` and `--cpu-kernel`
-/// override them.  CPU expert compute needs the selected experts resident in
-/// RAM; when the warehouse allocated an unpacked down copy for an expert, the
-/// copy path is used.  Overlap and SSD streaming are not implemented yet.
+/// Configure overlapped CPU/GPU expert execution.  The thread count and kernel
+/// default to the stored first-run PC measurement; `--cpu-threads`,
+/// `--cpu-kernel` and `--pcie-share` override them.  The stored PCIe share is
+/// the initial value of the adaptive controller unless `--pcie-share` freezes
+/// it.
 fn configure_cpu_experts_from_args(
     args: &[String],
     model: &mut NanoFullModel,
     stream: &GpuStream,
 ) -> Result<(), String> {
+    let pcie_arg = get_opt(args, "--pcie-share")?;
+    let pcie_initial_arg = get_opt(args, "--pcie-initial")?;
     if !has_flag(args, "--cpu-experts") {
-        if get_opt(args, "--cpu-threads")?.is_some() || get_opt(args, "--cpu-kernel")?.is_some() {
-            return Err("--cpu-threads/--cpu-kernel require --cpu-experts".into());
+        if get_opt(args, "--cpu-threads")?.is_some()
+            || get_opt(args, "--cpu-kernel")?.is_some()
+            || pcie_arg.is_some()
+            || pcie_initial_arg.is_some()
+        {
+            return Err(
+                "--cpu-threads/--cpu-kernel/--pcie-share/--pcie-initial require --cpu-experts".into(),
+            );
         }
         return Ok(());
     }
@@ -185,9 +193,37 @@ fn configure_cpu_experts_from_args(
     if threads == 0 {
         return Err("--cpu-threads must be at least 1".into());
     }
+    if pcie_arg.is_some() && pcie_initial_arg.is_some() {
+        return Err("give only one of --pcie-share and --pcie-initial".into());
+    }
+    let (pcie_share, pcie_fixed) = match pcie_arg {
+        Some(v) => {
+            let pct = v
+                .parse::<f64>()
+                .map_err(|_| format!("invalid --pcie-share: {v}"))?;
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                return Err("--pcie-share must be between 0 and 100".into());
+            }
+            (pct.round() as u32, true)
+        }
+        None => match pcie_initial_arg {
+            Some(v) => {
+                let pct = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --pcie-initial: {v}"))?;
+                if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                    return Err("--pcie-initial must be between 0 and 100".into());
+                }
+                (pct.round() as u32, false)
+            }
+            None => (startup.map(|s| s.pcie_share_pct).unwrap_or(15), false),
+        },
+    };
     let checked = model.moe.validate_cpu_activation(stream)?;
     eprintln!("[cpu] activation parity check: {checked} fixed inputs match GPU");
-    model.moe.configure_cpu_experts(kernel, threads)?;
+    model
+        .moe
+        .configure_cpu_experts(kernel, threads, pcie_share, pcie_fixed)?;
     if let Some(rt) = model.moe.cpu_experts.as_ref() {
         eprintln!(
             "[cpu] expert compute: kernel={} threads={} pinned={} l3_groups={} worker_cpus={:?}",
@@ -198,6 +234,11 @@ fn configure_cpu_experts_from_args(
             rt.pool.worker_cpus()
         );
     }
+    eprintln!(
+        "[overlap] pcie share: initial={}% mode={}",
+        pcie_share,
+        if pcie_fixed { "fixed" } else { "adaptive" }
+    );
     Ok(())
 }
 
@@ -280,6 +321,7 @@ impl TimingAccum {
         self.sum.output_s += t.output_s;
         self.sum.other_s += t.other_s;
         self.sum.total_s += t.total_s;
+        self.sum.overlap.add(&t.overlap);
         self.steps += 1;
     }
 
@@ -288,6 +330,8 @@ impl TimingAccum {
             return FullTimings::default();
         }
         let inv = 1.0 / self.steps as f64;
+        let mut overlap = self.sum.overlap;
+        overlap.scale(inv);
         FullTimings {
             gdp_s: self.sum.gdp_s * inv,
             attention_s: self.sum.attention_s * inv,
@@ -297,11 +341,13 @@ impl TimingAccum {
             output_s: self.sum.output_s * inv,
             other_s: self.sum.other_s * inv,
             total_s: self.sum.total_s * inv,
+            overlap,
         }
     }
 }
 
 fn timings_json(t: &FullTimings) -> serde_json::Value {
+    let o = &t.overlap;
     serde_json::json!({
         "total_ms": t.total_s * 1e3,
         "router_ms": t.router_s * 1e3,
@@ -311,6 +357,26 @@ fn timings_json(t: &FullTimings) -> serde_json::Value {
         "attention_ms": t.attention_s * 1e3,
         "output_ms": t.output_s * 1e3,
         "other_ms": t.other_s * 1e3,
+        "overlap_layers": o.layers,
+        "overlap_vram_hits": o.vram_hits,
+        "overlap_misses": o.misses,
+        "overlap_gpu_experts": o.gpu_experts,
+        "overlap_pcie_experts": o.pcie_experts,
+        "overlap_cpu_experts": o.cpu_experts,
+        "overlap_probes": o.probes,
+        "overlap_cpu_late_layers": o.cpu_late_layers,
+        "overlap_gpu_late_layers": o.gpu_late_layers,
+        "overlap_contended_layers": o.contended_layers,
+        "overlap_cpu_work_ms": o.cpu_work_s * 1e3,
+        "overlap_host_wait_ms": o.host_wait_s * 1e3,
+        "overlap_gpu_idle_wait_ms": o.gpu_idle_wait_s * 1e3,
+        "overlap_gpu_work_ms": o.gpu_work_s * 1e3,
+        "overlap_gpu_router_ms": o.gpu_router_s * 1e3,
+        "overlap_gpu_attention_ms": o.gpu_attn_s * 1e3,
+        "overlap_gpu_experts_ms": o.gpu_experts_s * 1e3,
+        "overlap_gpu_combine_ms": o.gpu_combine_s * 1e3,
+        "overlap_overlap_ms": o.overlap_s * 1e3,
+        "overlap_ratio": o.overlap_ratio(),
     })
 }
 
@@ -327,6 +393,55 @@ fn print_timing(label: &str, avg: &FullTimings) {
         avg.output_s * ms,
         avg.other_s * ms
     );
+    let o = &avg.overlap;
+    if o.layers > 0 {
+        println!(
+            "[overlap] {label}: layers {} | hits {} misses {} | gpu {} pcie {} cpu {} probes {} | cpu_late {} gpu_late {}",
+            o.layers,
+            o.vram_hits,
+            o.misses,
+            o.gpu_experts,
+            o.pcie_experts,
+            o.cpu_experts,
+            o.probes,
+            o.cpu_late_layers,
+            o.gpu_late_layers
+        );
+        println!(
+            "[overlap] {label}: cpu_work {:.3} ms | gpu_work {:.3} ms | host_wait {:.3} ms | gpu_idle {:.3} ms | overlap {:.3} ms ({:.1}%) | outside_gpu {:.3} ms",
+            o.cpu_work_s * ms,
+            o.gpu_work_s * ms,
+            o.host_wait_s * ms,
+            o.gpu_idle_wait_s * ms,
+            o.overlap_s * ms,
+            o.overlap_ratio() * 100.0,
+            (avg.total_s - o.gpu_work_s).max(0.0) * ms
+        );
+        println!(
+            "[overlap] {label}: gpu router {:.3} ms | attention {:.3} ms | experts {:.3} ms | combine {:.3} ms",
+            o.gpu_router_s * ms,
+            o.gpu_attn_s * ms,
+            o.gpu_experts_s * ms,
+            o.gpu_combine_s * ms
+        );
+    }
+}
+
+fn print_overlap_summary(model: &NanoFullModel) {
+    if let Some((share, fixed, stats)) = model.moe.overlap_pcie_summary() {
+        println!(
+            "[overlap] final share {:.1}% mode={} | layers={} misses={} pcie={} cpu={} probes={} increases={} decreases={}",
+            share,
+            if fixed { "fixed" } else { "adaptive" },
+            stats.layers,
+            stats.misses,
+            stats.pcie_experts,
+            stats.cpu_experts,
+            stats.probes,
+            stats.increases,
+            stats.decreases
+        );
+    }
 }
 
 fn cmd_tokenize(args: &[String]) -> Result<(), String> {
@@ -450,6 +565,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     } else {
         decode_avg = FullTimings::default();
     }
+    print_overlap_summary(&model);
     println!(
         "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s decode_time={:.3}s decode_steps={}",
         prompt_tokens.len(),
@@ -732,7 +848,9 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
     let tokens_path = get_opt(args, "--tokens")?.ok_or("--tokens is required")?;
     let logits_out = get_opt(args, "--logits-out")?.ok_or("--logits-out is required")?;
     let slots = parse_usize(args, "--expert-slots", 1000)?;
-    let timing = has_flag(args, "--timing");
+    let timeline = has_flag(args, "--timeline");
+    let timing = has_flag(args, "--timing") || timeline;
+    let warmup = has_flag(args, "--warmup");
     let show_warehouse = has_flag(args, "--warehouse-status");
     let ctx_opt = get_opt(args, "--ctx")?
         .map(|v| v.parse::<usize>().map_err(|_| format!("invalid --ctx: {v}")))
@@ -787,8 +905,20 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
     );
     let mut rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(all_tokens.len());
     let mut acc = TimingAccum::new();
+    if warmup {
+        model.moe.set_overlap_paused(true);
+        model.reset_state(&stream)?;
+        for &token in &all_tokens {
+            let _ = model.forward_token(token, false, false, false, &stream)?;
+            let _ = model.moe.sample_cpu_contention();
+        }
+        stream.sync()?;
+        model.reset_state(&stream)?;
+        model.moe.set_overlap_paused(false);
+        println!("[warmup] one GPU-only pass over {} tokens completed; state reset", all_tokens.len());
+    }
     let t_run = Instant::now();
-    for &token in &all_tokens {
+    for (token_index, &token) in all_tokens.iter().enumerate() {
         let step = model.forward_token(token, true, false, timing, &stream)?;
         let logits = step.logits.ok_or("eval step produced no logits")?;
         if logits.len() != n_vocab {
@@ -804,12 +934,42 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
         if timing {
             acc.add(&step.timings);
         }
+        if timeline {
+            let o = &step.timings.overlap;
+            let share = model
+                .moe
+                .overlap_pcie_summary()
+                .map(|(share, _, _)| share)
+                .unwrap_or(0.0);
+            println!(
+                "[timeline] token {} total {:.2} ms | share {:.1}% | gpu_work {:.2} | outside_gpu {:.2} | cpu_work {:.2} | host_wait {:.2} | gpu_idle {:.2} | overlap {:.2} ({:.1}%) | hits {} misses {} pcie {} cpu {} | cpu_late {} gpu_late {} probes {} contended {}",
+                token_index,
+                step.timings.total_s * 1e3,
+                share,
+                o.gpu_work_s * 1e3,
+                (step.timings.total_s - o.gpu_work_s).max(0.0) * 1e3,
+                o.cpu_work_s * 1e3,
+                o.host_wait_s * 1e3,
+                o.gpu_idle_wait_s * 1e3,
+                o.overlap_s * 1e3,
+                o.overlap_ratio() * 100.0,
+                o.vram_hits,
+                o.misses,
+                o.pcie_experts,
+                o.cpu_experts,
+                o.cpu_late_layers,
+                o.gpu_late_layers,
+                o.probes,
+                o.contended_layers
+            );
+        }
     }
     let run_secs = t_run.elapsed().as_secs_f64();
     write_swiklog1(Path::new(&logits_out), &all_tokens, n_vocab, &rows)?;
     if timing {
         print_timing("eval", &acc.average());
     }
+    print_overlap_summary(&model);
     println!(
         "[eval] wrote {} rows x {} vocab to {} in {:.3}s ({} tokens)",
         rows.len(),
