@@ -890,6 +890,19 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_mtp_mxfp4_expert_dot_f32(
+        x: *const f32,
+        table: *const u64,
+        ids: *const u32,
+        out: *mut f32,
+        used: i32,
+        rows: i32,
+        n_blocks: i32,
+        relu_sqr: i32,
+        x_expert_stride: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_combine_f32(
         down: *const f32,
         weights: *const f32,

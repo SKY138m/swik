@@ -204,6 +204,81 @@ impl SparseKvLayerCache {
         Ok(())
     }
 
+    /// Keep only the first `tokens` rows.  Storage is not cleared; the next
+    /// append overwrites the rejected suffix.  This is the MTP/verify rollback
+    /// primitive: KV appends have no side effects outside the cache length.
+    pub fn truncate(&mut self, tokens: usize) -> Result<(), String> {
+        if tokens > self.tokens {
+            return Err(format!(
+                "sparse cache truncate to {tokens} exceeds stored {} tokens",
+                self.tokens
+            ));
+        }
+        self.tokens = tokens;
+        Ok(())
+    }
+
+    /// Keep only the newest `keep` rows, shifted to positions `0..keep`.
+    /// This is used by the MTP draft cache's small rolling window.  Rows are
+    /// copied through a temporary device buffer so overlapping moves are safe.
+    pub fn keep_last(&mut self, keep: usize, stream: &GpuStream) -> Result<(), String> {
+        if keep > self.tokens {
+            return Err(format!(
+                "sparse cache keep_last {keep} exceeds stored {} tokens",
+                self.tokens
+            ));
+        }
+        if keep == self.tokens {
+            return Ok(());
+        }
+        if keep == 0 {
+            self.tokens = 0;
+            return Ok(());
+        }
+        let first = self.tokens - keep;
+        let cs = self.chunk_size;
+        for (chunks, width) in [
+            (&mut self.k_chunks, self.key_length),
+            (&mut self.v_chunks, self.value_length),
+            (&mut self.idx_chunks, self.indexer_length),
+        ] {
+            let mut tmp = DeviceBuf::<u16>::alloc(keep.checked_mul(width).ok_or("cache size overflow")?)?;
+            let mut done = 0usize;
+            while done < keep {
+                let pos = first + done;
+                let chunk = pos / cs;
+                let off = pos - chunk * cs;
+                let take = (cs - off).min(keep - done);
+                gpu::memcpy_d2d(
+                    &mut tmp,
+                    done * width,
+                    &chunks[chunk],
+                    off * width,
+                    take * width,
+                    Some(stream),
+                )?;
+                done += take;
+            }
+            let mut done = 0usize;
+            while done < keep {
+                let chunk = done / cs;
+                let off = done - chunk * cs;
+                let take = (cs - off).min(keep - done);
+                gpu::memcpy_d2d(
+                    &mut chunks[chunk],
+                    off * width,
+                    &tmp,
+                    done * width,
+                    take * width,
+                    Some(stream),
+                )?;
+                done += take;
+            }
+        }
+        self.tokens = keep;
+        Ok(())
+    }
+
     /// Read one token's raw FP16 Q-word for a cache kind.  This copies the
     /// whole chunk and is intended for checks, not the hot path.
     fn read_token_raw(
@@ -320,6 +395,15 @@ impl SparseKvCache {
             .next()
             .map(|l| l.tokens())
             .unwrap_or(0)
+    }
+
+    /// Truncate every sparse layer to `tokens` rows.  Used to roll back a
+    /// tentative verification batch to its accepted prefix.
+    pub fn truncate(&mut self, tokens: usize) -> Result<(), String> {
+        for layer in self.layers.iter_mut().flatten() {
+            layer.truncate(tokens)?;
+        }
+        Ok(())
     }
 }
 

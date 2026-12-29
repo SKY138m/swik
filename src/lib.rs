@@ -22,6 +22,8 @@ pub mod nano_gdp;
 #[cfg(feature = "hip")]
 pub mod nano_moe;
 #[cfg(feature = "hip")]
+pub mod nano_mtp;
+#[cfg(feature = "hip")]
 pub mod nano_sparse;
 pub mod platform;
 #[cfg(feature = "hip")]

@@ -701,6 +701,16 @@ pub struct WarehouseStats {
     pub pressure_runs: u64,
 }
 
+/// Snapshot of per-expert usage counters for verification checks.
+#[derive(Clone, Debug)]
+pub struct UsageSnapshot {
+    pub token_clock: u64,
+    /// Layer-selection clock; this also advances for rejected candidates.
+    pub state_clock: u64,
+    /// (use_count, fast, slow) per expert in `specs` order.
+    pub entries: Vec<(u64, f64, f64)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayerStatus {
     pub layer: u32,
@@ -769,6 +779,19 @@ pub struct ExpertWarehouse {
     /// True when the latest successful load came from the user's saved counts
     /// file rather than the fallback default counts file.
     loaded_from_saved: bool,
+    /// When set, expert selections are recorded here instead of being counted
+    /// immediately.  Speculative verification uses this to count only the
+    /// accepted prefix and ignore rejected draft tokens.
+    deferred_observe: Option<Vec<DeferredObservation>>,
+    /// Candidate token index for the next deferred observation.  Verification
+    /// loops layers outside and tokens inside, so the caller tags each row.
+    deferred_token: usize,
+}
+
+struct DeferredObservation {
+    token: usize,
+    selected: Vec<usize>,
+    resident: Vec<bool>,
 }
 
 impl ExpertWarehouse {
@@ -970,6 +993,8 @@ impl ExpertWarehouse {
             prior_fast: vec![0.0; n_experts],
             prior_slow: vec![0.0; n_experts],
             loaded_from_saved: false,
+            deferred_observe: None,
+            deferred_token: 0,
         })
     }
 
@@ -1063,6 +1088,87 @@ impl ExpertWarehouse {
                 st.fast += 1.0;
                 st.slow += 1.0;
             }
+        }
+    }
+
+    /// Start recording selections instead of counting them immediately.
+    /// `ensure_experts` still loads residents and updates hit statistics,
+    /// but the use counts and miss flags wait until the accepted prefix is
+    /// known.  Rejected draft tokens therefore do not affect placement.
+    pub fn begin_deferred_observe(&mut self) {
+        self.deferred_observe = Some(Vec::new());
+    }
+
+    /// Tag the candidate token index used by subsequent deferred selections.
+    pub fn set_deferred_token(&mut self, token: usize) {
+        self.deferred_token = token;
+    }
+
+    /// Count the recorded layer selections of the accepted candidate tokens
+    /// and advance the per-token decay clock once per accepted token.  The
+    /// verification loop calls layers outside and tokens inside, so entries
+    /// are regrouped by token before applying.  Returns the number of tokens
+    /// applied, or an error if an accepted token is missing a layer entry.
+    pub fn apply_deferred_observe_tokens(
+        &mut self,
+        accepted: usize,
+        n_moe: usize,
+    ) -> Result<usize, String> {
+        let Some(buf) = self.deferred_observe.take() else {
+            return Ok(0);
+        };
+        let mut per_token: Vec<Vec<DeferredObservation>> =
+            (0..accepted).map(|_| Vec::new()).collect();
+        for rec in buf {
+            if rec.token < accepted {
+                per_token[rec.token].push(rec);
+            }
+        }
+        for (token, entries) in per_token.iter().enumerate() {
+            if entries.len() != n_moe {
+                return Err(format!(
+                    "verify observation for accepted token {token} has {} layer entries, expected {n_moe}",
+                    entries.len()
+                ));
+            }
+        }
+        for entries in per_token {
+            self.begin_token();
+            for rec in entries {
+                self.clock = self.clock.wrapping_add(1);
+                let clock = self.clock;
+                for (idx, resident) in rec.selected.into_iter().zip(rec.resident) {
+                    let st = &mut self.states[idx];
+                    if !resident {
+                        st.miss_count += 1;
+                    }
+                    st.use_count += 1;
+                    st.last_use = clock;
+                    st.fast += 1.0;
+                    st.slow += 1.0;
+                }
+            }
+            self.end_token();
+        }
+        Ok(accepted)
+    }
+
+    /// Drop any remaining deferred selections (the rejected draft suffix).
+    pub fn discard_deferred_observe(&mut self) {
+        self.deferred_observe = None;
+    }
+
+    /// Read-only usage counters for tests that compare verify commits with
+    /// ordinary token decode.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        UsageSnapshot {
+            token_clock: self.token_clock,
+            state_clock: self.clock,
+            entries: self
+                .states
+                .iter()
+                .map(|st| (st.use_count, st.fast, st.slow))
+                .collect(),
         }
     }
 
@@ -2414,7 +2520,22 @@ impl ExpertWarehouse {
             ));
         }
         if observe {
-            self.note_selected(&selected);
+            if self.deferred_observe.is_some() {
+                let resident: Vec<bool> = selected
+                    .iter()
+                    .map(|&idx| self.states[idx].vram_slot.is_some())
+                    .collect();
+                let token = self.deferred_token;
+                if let Some(buf) = self.deferred_observe.as_mut() {
+                    buf.push(DeferredObservation {
+                        token,
+                        selected: selected.clone(),
+                        resident,
+                    });
+                }
+            } else {
+                self.note_selected(&selected);
+            }
         }
         let selected_set: HashSet<usize> = selected.iter().copied().collect();
         let mut protected_ram: HashSet<usize> = selected_set.clone();
@@ -2844,6 +2965,31 @@ mod tests {
             assert_eq!(wh.states[idx].last_use, before + 2);
             assert_eq!(wh.states[idx].fast, 1.0);
             assert_eq!(wh.states[idx].slow, 1.0);
+        }
+    }
+
+    #[test]
+    fn deferred_observation_keeps_only_accepted_tokens_in_token_order() {
+        for accepted in 1..=2usize {
+            let mut wh = small_model(0);
+            wh.begin_deferred_observe();
+            // Same layer-major, token-minor order as forward_verify.
+            for layer in 0..2u32 {
+                for token in 0..2usize {
+                    wh.set_deferred_token(token);
+                    wh.ensure_experts(layer, &[token as u32], None).unwrap();
+                }
+            }
+            wh.apply_deferred_observe_tokens(accepted, 2).unwrap();
+            assert_eq!(wh.token_clock, accepted as u64);
+            for layer in 0..2u32 {
+                for token in 0..2usize {
+                    let idx = *wh.lookup.get(&(layer, token as u32)).unwrap();
+                    let expected = if token < accepted { 1 } else { 0 };
+                    assert_eq!(wh.states[idx].use_count, expected);
+                    assert_eq!(wh.states[idx].fast, expected as f64);
+                }
+            }
         }
     }
 

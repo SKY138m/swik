@@ -21,9 +21,10 @@ use std::time::Instant;
 use crate::gpu::{self, DeviceBuf, GpuStream};
 use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
-use crate::nano_gdp::{GdpLayerState, NanoGdpModel};
+use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
 use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
+use crate::nano_mtp::NanoMtpModel;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
 
@@ -78,7 +79,21 @@ pub struct FullStep {
     pub next_token: Option<u32>,
     /// Vocab logits when the caller asked for them.
     pub logits: Option<Vec<f32>>,
+    /// Final normalized hidden state of the last processed token when the
+    /// caller asked for next-token/logit output.  MTP consumes this row.
+    pub hidden: Option<Vec<f32>>,
     pub timings: FullTimings,
+}
+
+/// Tentative result of a verification batch.  The real GDP state and
+/// model position have not advanced yet; call [`NanoFullModel::commit_verify`]
+/// with the accepted prefix, or drop it and roll the sparse caches back.
+pub struct FullVerifyPlan {
+    pub tokens: usize,
+    pub hidden: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub start_pos: usize,
+    plans: Vec<Option<GdpVerifyPlan>>,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -125,6 +140,8 @@ pub struct NanoFullModel {
     pub gdp: NanoGdpModel,
     pub sparse: NanoSparseModel,
     pub moe: NanoMoeModel,
+    /// Optional MTP draft block.
+    pub mtp: Option<NanoMtpModel>,
     pub state: NanoFullState,
     max_tokens: usize,
     next_idx_dev: DeviceBuf<i32>,
@@ -145,6 +162,20 @@ impl NanoFullModel {
         warehouse_config: WarehouseConfig,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::from_cpu_with_mtp(cpu, total_slots, max_tokens, warehouse_config, None, stream)
+    }
+
+    /// Build the full model with an already-loaded MTP draft block.  The MTP
+    /// block is allocated before the main expert slot pools, so its VRAM is
+    /// reflected in the slot cap.
+    pub fn from_cpu_with_mtp(
+        cpu: NanoCpuModel,
+        total_slots: usize,
+        max_tokens: usize,
+        warehouse_config: WarehouseConfig,
+        mtp: Option<NanoMtpModel>,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
         let gpu = NanoGpuModel::from_cpu(&cpu, stream)?;
         let gdp = NanoGdpModel::from_cpu(&cpu, stream)?;
@@ -161,6 +192,7 @@ impl NanoFullModel {
             gdp,
             sparse,
             moe,
+            mtp,
             state,
             max_tokens,
             next_idx_dev,
@@ -186,6 +218,32 @@ impl NanoFullModel {
         token: u32,
         want_logits: bool,
         want_next: bool,
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullStep, String> {
+        self.forward_token_impl(token, want_logits, want_next, false, timing, stream)
+    }
+
+    /// Like [`Self::forward_token`], but also returns the final normalized
+    /// hidden state even when no logits or next-token argmax are requested.
+    pub fn forward_token_hidden(
+        &mut self,
+        token: u32,
+        want_logits: bool,
+        want_next: bool,
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullStep, String> {
+        self.forward_token_impl(token, want_logits, want_next, true, timing, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_token_impl(
+        &mut self,
+        token: u32,
+        want_logits: bool,
+        want_next: bool,
+        want_hidden: bool,
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
@@ -369,17 +427,23 @@ impl NanoFullModel {
 
         let mut next_token = None;
         let mut logits = None;
-        if want_next || want_logits {
+        let mut hidden = None;
+        if want_next || want_logits || want_hidden {
             let t0 = Instant::now();
             let result_norm = gpu.read_head(&streams, 1, false, stream)?;
-            let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
-            if want_next {
-                gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
-                let ids = next_idx_dev.to_vec(Some(stream))?;
-                next_token = Some(ids[0] as u32);
+            if want_hidden {
+                hidden = Some(result_norm.to_vec(Some(stream))?);
             }
-            if want_logits {
-                logits = Some(logits_dev.to_vec(Some(stream))?);
+            if want_next || want_logits {
+                let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
+                if want_next {
+                    gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
+                    let ids = next_idx_dev.to_vec(Some(stream))?;
+                    next_token = Some(ids[0] as u32);
+                }
+                if want_logits {
+                    logits = Some(logits_dev.to_vec(Some(stream))?);
+                }
             }
             if timing {
                 stream.sync()?;
@@ -421,6 +485,7 @@ impl NanoFullModel {
         Ok(FullStep {
             next_token,
             logits,
+            hidden,
             timings,
         })
     }
@@ -439,6 +504,50 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
+        let (step, _) = self.forward_prompt_chunk_impl(
+            tokens,
+            want_logits,
+            want_next,
+            timing,
+            0,
+            stream,
+        )?;
+        Ok(step)
+    }
+
+    /// Batched prompt chunk plus the final normalized hidden rows for the last
+    /// `hidden_tail` tokens (chronological order).  Used to fill
+    /// the MTP attention cache from a recent prompt window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prompt_chunk_with_hidden_tail(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        want_next: bool,
+        timing: bool,
+        hidden_tail: usize,
+        stream: &GpuStream,
+    ) -> Result<(FullStep, Vec<f32>), String> {
+        self.forward_prompt_chunk_impl(
+            tokens,
+            want_logits,
+            want_next,
+            timing,
+            hidden_tail,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prompt_chunk_impl(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        want_next: bool,
+        timing: bool,
+        hidden_tail: usize,
+        stream: &GpuStream,
+    ) -> Result<(FullStep, Vec<f32>), String> {
         let n_tokens = tokens.len();
         if n_tokens == 0 {
             return Err("forward_prompt_chunk: empty token chunk".into());
@@ -605,6 +714,27 @@ impl NanoFullModel {
 
         let mut next_token = None;
         let mut logits = None;
+        let mut hidden = None;
+        let mut hidden_tail_vec = Vec::new();
+        if hidden_tail > 0 {
+            let t0 = Instant::now();
+            let tail_n = hidden_tail.min(n_tokens);
+            let one = n_stream * n_embd;
+            let mut tail_streams = DeviceBuf::<f32>::alloc(tail_n * one)?;
+            gpu::memcpy_d2d(
+                &mut tail_streams,
+                0,
+                &streams,
+                (n_tokens - tail_n) * one,
+                tail_n * one,
+                Some(stream),
+            )?;
+            let tail_norm = gpu.read_head(&tail_streams, tail_n, false, stream)?;
+            hidden_tail_vec = tail_norm.to_vec(Some(stream))?;
+            if timing {
+                timings.other_s += t0.elapsed().as_secs_f64();
+            }
+        }
         if want_next || want_logits {
             let t0 = Instant::now();
             let one = n_stream * n_embd;
@@ -618,6 +748,7 @@ impl NanoFullModel {
                 Some(stream),
             )?;
             let result_norm = gpu.read_head(&last_streams, 1, false, stream)?;
+            hidden = Some(result_norm.to_vec(Some(stream))?);
             let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
             if want_next {
                 gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
@@ -649,10 +780,254 @@ impl NanoFullModel {
         } else {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
-        Ok(FullStep {
-            next_token,
-            logits,
-            timings,
-        })
+        Ok((
+            FullStep {
+                next_token,
+                logits,
+                hidden,
+                timings,
+            },
+            hidden_tail_vec,
+        ))
+    }
+
+    /// Speculative verification: run `tokens` (1..=8) through the
+    /// whole target model and return each row's final hidden state and logits
+    /// without advancing the real recurrent/KV state.  Sparse KV rows are
+    /// appended tentatively and truncated by [`Self::commit_verify`].  GDP
+    /// uses the exact verification plan (real state/conv untouched).
+    ///
+    /// Attention, GDP and dense FFN run batched; routed experts use the exact
+    /// per-token MoE path.  The check tool verifies that logits and hidden rows
+    /// are bitwise equal to sequential token decode.
+    pub fn forward_verify(
+        &mut self,
+        tokens: &[u32],
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        let n_tokens = tokens.len();
+        if n_tokens == 0 || n_tokens > 8 {
+            return Err(format!(
+                "forward_verify expects 1..=8 tokens, got {n_tokens}"
+            ));
+        }
+        let cfg = self.cfg.clone();
+        let n_embd = cfg.n_embd;
+        let n_stream = cfg.hyper_connections;
+        let start_pos = self.state.pos;
+        let start_tokens = self.state.kv.tokens();
+        if start_tokens != start_pos {
+            return Err(format!(
+                "sparse cache has {start_tokens} tokens but model position is {start_pos}"
+            ));
+        }
+        if start_pos.saturating_add(n_tokens) > self.max_tokens {
+            return Err(format!(
+                "verify positions {}+{} exceed allocated max_tokens {}",
+                start_pos, n_tokens, self.max_tokens
+            ));
+        }
+        if start_pos.saturating_add(n_tokens) > cfg.context_length {
+            return Err(format!(
+                "verify positions {}+{} exceed model context {}",
+                start_pos, n_tokens, cfg.context_length
+            ));
+        }
+
+        let result = (|| -> Result<FullVerifyPlan, String> {
+            let NanoFullModel {
+                cpu,
+                gpu,
+                gdp,
+                sparse,
+                moe,
+                state,
+                ..
+            } = self;
+            let mut host_streams = Vec::with_capacity(n_tokens * n_stream * n_embd);
+            for &token in tokens {
+                let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+                for _ in 0..n_stream {
+                    host_streams.extend_from_slice(&emb);
+                }
+            }
+            let mut streams = DeviceBuf::from_slice(&host_streams, Some(stream))?;
+            // Speculative verification computes every candidate token but may
+            // commit only a prefix.  Record selections until commit_verify
+            // tells us how many tokens were accepted.
+            moe.warehouse.begin_deferred_observe();
+            let mut plans: Vec<Option<GdpVerifyPlan>> = (0..cfg.n_layer).map(|_| None).collect();
+
+            for il in 0..cfg.n_layer {
+                let shortcut = if cfg.is_moe(il) {
+                    Some(gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?)
+                } else {
+                    None
+                };
+                let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
+                if cfg.is_gdp(il) {
+                    let gdp_state = state
+                        .gdp
+                        .get_mut(il)
+                        .and_then(|st| st.as_mut())
+                        .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
+                    let plan = gdp.prepare_verify(il, &attn_x, n_tokens, gdp_state, stream)?;
+                    streams = gpu.write_attn(il, &streams, &plan.updates, n_tokens, stream)?;
+                    plans[il] = Some(plan);
+                } else {
+                    let cache = state
+                        .kv
+                        .layer_mut(il)
+                        .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
+                    let update = sparse.forward(il, &attn_x, n_tokens, cache, stream)?;
+                    streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
+                }
+
+                if cfg.has_ffn(il) {
+                    if cfg.is_moe(il) {
+                        let shortcut_ref = shortcut
+                            .as_ref()
+                            .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+                        let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                        // Verification must keep the exact per-token MoE
+                        // arithmetic: the grouped WMMA MoE path is not
+                        // bitwise equal to token decode and was observed to
+                        // flip a near-tie greedy token after repeated
+                        // one-token prefix commits.  Attention/GDP stay
+                        // batched because those paths are exact.
+                        let mut ffn_update = DeviceBuf::<f32>::alloc(n_tokens * n_embd)?;
+                        let mut row_x = DeviceBuf::<f32>::alloc(n_embd)?;
+                        let mut row_shortcut = DeviceBuf::<f32>::alloc(n_embd)?;
+                        for token in 0..n_tokens {
+                            gpu::memcpy_d2d(
+                                &mut row_x,
+                                0,
+                                &ffn_x,
+                                token * n_embd,
+                                n_embd,
+                                Some(stream),
+                            )?;
+                            gpu::memcpy_d2d(
+                                &mut row_shortcut,
+                                0,
+                                shortcut_ref,
+                                token * n_embd,
+                                n_embd,
+                                Some(stream),
+                            )?;
+                            moe.warehouse.set_deferred_token(token);
+                            let update = moe.moe_layer(
+                                gpu,
+                                il,
+                                &row_x,
+                                &row_shortcut,
+                                stream,
+                                None,
+                            )?;
+                            gpu::memcpy_d2d(
+                                &mut ffn_update,
+                                token * n_embd,
+                                &update,
+                                0,
+                                n_embd,
+                                Some(stream),
+                            )?;
+                        }
+                        streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    } else {
+                        let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
+                        let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
+                        streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                    }
+                }
+            }
+
+            let result_norm = gpu.read_head(&streams, n_tokens, false, stream)?;
+            let logits_dev = gpu.output_logits(&result_norm, n_tokens, stream)?;
+            let hidden = result_norm.to_vec(Some(stream))?;
+            let logits = logits_dev.to_vec(Some(stream))?;
+            Ok(FullVerifyPlan {
+                tokens: n_tokens,
+                hidden,
+                logits,
+                start_pos,
+                plans,
+            })
+        })();
+
+        if result.is_err() {
+            // GDP plans left the real state untouched.  Sparse layers may have
+            // appended different amounts before the error; put them all back.
+            let _ = self.moe.warehouse.discard_deferred_observe();
+            let _ = self.state.kv.truncate(start_tokens);
+        }
+        result
+    }
+
+    /// Commit the first `accepted` tokens of a tentative verification batch.
+    /// Rejected sparse KV rows and MTP KV rows are truncated by the caller's
+    /// MTP model; this method restores the target sparse caches, commits GDP
+    /// state prefixes, advances the position, and observes counts for
+    /// the accepted tokens.
+    pub fn commit_verify(
+        &mut self,
+        plan: &mut FullVerifyPlan,
+        accepted: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if accepted > plan.tokens {
+            return Err(format!(
+                "commit_verify accepted {accepted} exceeds verified {}",
+                plan.tokens
+            ));
+        }
+        if self.state.pos != plan.start_pos {
+            return Err(format!(
+                "commit_verify start position changed: plan {}, model {}",
+                plan.start_pos, self.state.pos
+            ));
+        }
+        let expected_tokens = plan.start_pos + plan.tokens;
+        if self.state.kv.tokens() != expected_tokens {
+            return Err(format!(
+                "commit_verify sparse cache has {} tokens, expected {}",
+                self.state.kv.tokens(),
+                expected_tokens
+            ));
+        }
+        let cfg = self.cfg.clone();
+        let accepted_pos = plan.start_pos + accepted;
+        {
+            let NanoFullModel {
+                gdp,
+                state,
+                ..
+            } = self;
+            for il in 0..cfg.n_layer {
+                if let Some(layer_plan) = plan.plans[il].as_mut() {
+                    let gdp_state = state
+                        .gdp
+                        .get_mut(il)
+                        .and_then(|st| st.as_mut())
+                        .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
+                    gdp.commit_verify_prefix(il, layer_plan, accepted, gdp_state, stream)?;
+                }
+            }
+            state.kv.truncate(accepted_pos)?;
+            state.pos = accepted_pos;
+        }
+        // Count only the accepted tokens, with the same per-token decay the
+        // ordinary decode path applies.  Rejected candidates are discarded.
+        let n_moe = (0..cfg.n_layer).filter(|&il| cfg.is_moe(il)).count();
+        let applied = self
+            .moe
+            .warehouse
+            .apply_deferred_observe_tokens(accepted, n_moe)?;
+        if applied != accepted {
+            return Err(format!(
+                "verify observation mismatch: applied {applied} tokens, expected {accepted}"
+            ));
+        }
+        Ok(())
     }
 }

@@ -87,6 +87,16 @@ pub struct NanoConfig {
 
 impl NanoConfig {
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, String> {
+        Self::from_gguf_impl(gguf, false)
+    }
+
+    /// Read a GGUFs metadata even when it contains MTP draft layers.  The MTP
+    /// draft block lives in block `n_layer - 1` of its own file.
+    pub fn from_gguf_allow_mtp(gguf: &GgufFile) -> Result<Self, String> {
+        Self::from_gguf_impl(gguf, true)
+    }
+
+    fn from_gguf_impl(gguf: &GgufFile, allow_mtp: bool) -> Result<Self, String> {
         let arch = gguf
             .metadata
             .get("general.architecture")
@@ -98,15 +108,17 @@ impl NanoConfig {
             ));
         }
 
-        if let Some(mtp) = gguf
+        if !allow_mtp {
+            if let Some(mtp) = gguf
             .metadata
             .get("nemochonk.nextn_predict_layers")
             .and_then(|v| v.as_usize())
-        {
-            if mtp > 0 {
-                return Err(format!(
-                    "this file contains {mtp} MTP draft layer(s); pass the main model GGUF to `swik budget`"
-                ));
+            {
+                if mtp > 0 {
+                    return Err(format!(
+                        "this file contains {mtp} MTP draft layer(s); pass the main model GGUF to `swik budget`"
+                    ));
+                }
             }
         }
 

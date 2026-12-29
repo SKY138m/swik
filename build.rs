@@ -21,6 +21,7 @@ fn build_hip() {
         "hip/nano_gdp.hip",
         "hip/nano_sparse.hip",
         "hip/nano_moe.hip",
+        "hip/nano_mtp.hip",
         "hip/quant_wmma16.hip",
         "hip/rms_norm.hip",
         "hip/rope.hip",

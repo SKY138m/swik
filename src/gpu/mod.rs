@@ -3340,6 +3340,55 @@ pub fn nano_moe_zero_f32(
     )
 }
 
+/// MXFP4 expert matrix-vector multiply for the MTP draft block.  `table`
+/// holds one device pointer per resident expert; `ids` selects `used` rows.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_mtp_mxfp4_expert_dot_f32(
+    x: &DeviceBuf<f32>,
+    table: &DeviceBuf<u64>,
+    ids: &DeviceBuf<u32>,
+    out: &mut DeviceBuf<f32>,
+    used: usize,
+    rows: usize,
+    n_blocks: usize,
+    relu_sqr: bool,
+    x_expert_stride: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if used == 0
+        || rows == 0
+        || n_blocks == 0
+        || x.len()
+            < n_blocks
+                .saturating_mul(32)
+                .saturating_add(used.saturating_sub(1).saturating_mul(x_expert_stride))
+        || table.len() < used
+        || ids.len() < used
+        || out.len() < used * rows
+    {
+        return Err(format!(
+            "nano_mtp_mxfp4_expert_dot_f32 size mismatch (used={used}, rows={rows}, blocks={n_blocks})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_mtp_mxfp4_expert_dot_f32(
+                x.as_ptr(),
+                table.as_ptr(),
+                ids.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                relu_sqr as i32,
+                i32::try_from(x_expert_stride).map_err(|_| "x_expert_stride overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_mtp_mxfp4_expert_dot_f32",
+    )
+}
+
 /// Dequantize a raw row-major quantized matrix from a device pointer into
 /// per-256-block int8 + float32 scales.  Used for expert WMMA.
 #[allow(clippy::too_many_arguments)]

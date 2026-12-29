@@ -69,6 +69,11 @@ path = "src/bin/nano_moe_check.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_mtp_check"
+path = "src/bin/nano_mtp_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_warehouse_check"
 path = "src/bin/nano_warehouse_check.rs"
 required-features = ["hip"]
