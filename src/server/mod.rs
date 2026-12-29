@@ -5,4 +5,5 @@
 //! from the OpenAI wire format so other API frontends (such as Anthropic
 //! Messages) can be added as thin adapters.
 
+pub mod parser;
 pub mod template;
