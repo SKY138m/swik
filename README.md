@@ -3,6 +3,8 @@
 <h3 align="center">A 30B model on one Radeon. Fast.</h3>
 <p align="center">An LLM engine for RDNA 4, in Rust and HIP C++.</p>
 
+**In progress:** running Mistral 5 Nano (95B) on a 16 GB card. See the [latest commits on nightly](https://github.com/SKY138m/swik/commits/nightly).
+
 <p align="center">
   <a href="#speed">Speed</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
   <a href="#hardware">Hardware</a> · <a href="#options">Options</a> · <a href="#docs">Docs</a>
