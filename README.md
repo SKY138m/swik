@@ -1,4 +1,4 @@
-개발 중인 브랜치이고 안정 버전은 main입니다.
+This is the development branch. For the stable version, use main.
 
 <h1 align="center">swik</h1>
 
