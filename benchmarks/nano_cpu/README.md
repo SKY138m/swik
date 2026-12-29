@@ -603,3 +603,199 @@ events, nested/top-only spans, host notes).
 | One-token time table before and after; sum explains at least 95% of total | **Met:** before/after raw profile tables sum to 28.120/19.097 ms/token (100% of profile wall); unprofiled walls are 24.447/15.969 ms and the 100%-hit post-change wall is 13.078 ms. |
 | Answers are the same | **Met:** 408,576 expert outputs bitwise equal; router protocol passes; 64-token and 1,000-token Korean/English/code generations token-for-token equal to the old binary. |
 | If short of 100 tok/s, report the blocker and upper bound | **Met:** current 100%-hit schedule measures 76.5 tok/s at 13.08 ms/token and is not a hard hardware bound; main items and the long-run RAM/SSD churn are quantified above. |
+
+## Sharing spare KV chunks with experts
+
+### Result
+
+`--share-kv` reserves the maximum-context sparse KV cache as 40 MiB chunks
+and lends every unused chunk to expert storage.  With 5,000 requested expert
+slots and a 262,144-token context, 64 chunks (2.500 GiB) are reserved and all
+64 are lent at the start: 3,719 base slots plus 1,281 borrowed slots.  During a
+260,115-token conversation the chunks were converted one by one to KV and the
+expert count fell from 5,000 at zero context to 4,984 after the first chunk
+and 3,719 at the end.  The largest switch pause in that run was 5.174 ms
+(median 3.573 ms), while one decode step at the same context took 100.1 ms.
+The prompt ran at 565.1 tok/s overall and 15 single-token decode steps after
+it measured 10.0 tok/s.  Enabling `--share-kv` therefore reduces the base
+expert slots when the KV reserve grows (3,719 base for 5,000 requested slots
+at 262K), while the unused KV chunks are lent to experts at short context.
+
+The feature is opt-in.  Without `--share-kv` the engine keeps the lazy KV
+allocation and per-layer expert slot pools.  The shared path cannot be
+combined with `--cpu-experts` or `--mtp-model`.
+
+### How the shared arena works
+
+- At model build the warehouse allocates `ceil(max_tokens / 4,096)` chunks.
+  For the Nano layout each 40 MiB chunk holds one 4,096-token slab for each
+  of the eight sparse layers: K 2 MiB, V 2 MiB and indexer K 1 MiB, or 5 MiB
+  per layer.  The same 40 MiB chunks can instead hold expert up/down pairs.
+- `--expert-slots N` remains the desired **zero-context** expert count.  Up to
+  the number of chunks that fit under N while leaving `n_expert_used` base
+  slots per MoE layer are lent to the layers round-robin; the remaining base
+  slots are split evenly.  With N=5,000 and a 262,144-token context the
+  startup log reports 64 reserved chunks, 3,719 base slots, 64 lent chunks
+  and 5,000 total slots.  The VRAM check subtracts all reserved KV chunks
+  before sizing the base slots and only reduces base slots when VRAM is
+  short, so the reserved KV space always remains available for the maximum
+  context.
+- A chunk is `Free`, owned by one expert layer, or owned by the KV cache.
+  An expert-owned chunk keeps its slot range when it becomes KV and gets the
+  same range back when the conversation ends.  Each layer has a simple slot
+  address table; no HIP virtual memory or address stitching is used.
+- When a new 4,096-token KV chunk is needed, `acquire_kv_chunk` uses a free
+  chunk first.  Otherwise it picks the expert-owned chunk with the lowest sum
+  of the warehouse's per-expert policy scores (the decayed use score divided
+  by expert bytes, the same score used for normal VRAM replacement), with
+  occupancy and chunk index as tie breakers.  Empty chunks have score zero.
+- Before eviction the compute stream is drained.  Every resident expert in
+  the chosen chunk is copied to RAM if RAM can make room; otherwise that
+  expert is discarded.  Its address-table entry is cleared, the slots are
+  removed from the layer, and the stream is drained again before the KV
+  kernels may overwrite the chunk.  The switch pause includes the drain, the
+  RAM D2H copies and the table update.
+- At the start of a new conversation, `reset_state` returns every KV chunk to
+  its expert layer (or to the free list if it was never lent), then fills
+  only the newly free slots with the highest-score non-resident experts of
+  each layer in score order.  It does not evict already resident experts.
+- The sparse caches have an external mode that installs the three per-layer
+  addresses of a shared chunk into their existing address tables.  The
+  attention and indexer kernels are unchanged.  MTP draft caches and the
+  normal `--share-kv`-off path keep their allocated chunk storage.
+
+### Measurement method
+
+All runs used the NemoChonk Nano model on the RX 9070 with default expert
+counts as warm-start priors, a fresh counts file, no MTP, no CPU experts and
+no expert graphs.  A `--share-kv` switch pause is measured around
+`acquire_kv_chunk` plus table installation; it includes the stream drain and
+RAM D2H copies but not the next token's kernels.  The interval tok/s in the
+log is the number of tokens between chunk switches divided by the elapsed
+time; during prompt batches it is prompt-processing throughput, and during
+single-token replay it is decode throughput.
+
+### Four-thousand-token boundary, single-token replay
+
+A 4,352-token synthetic replay at 5,000 slots with a 16,384-token context
+reserve installed its first chunk at position 1 and its second at position
+4,097.  Expert slots fell 5,000 -> 4,983 -> 4,959, the cumulative VRAM hit
+rate at the second switch was 93.26%, and the two switch pauses were 0.242 ms
+and 3.006 ms.  The replay took 96.163 s (22.09 ms/token, 45.3 tok/s).
+
+### Sixteen-thousand-token prefill, sharing on and off
+
+The same 16,384-token synthetic prompt was prefilled in 4,096-token batches
+with and without sharing:
+
+| Measurement | `--share-kv` | Off |
+| --- | ---: | ---: |
+| Prompt time | 30.294 s | 30.095 s |
+| Prompt throughput | 540.8 tok/s | 544.4 tok/s |
+| Next token | 1034 | 1034 |
+
+The shared run installed chunks at contexts 4,096, 8,192, 12,288 and 16,384.
+Its expert count fell 4,983 -> 4,959 -> 4,932 -> 4,909, the cumulative prompt
+hit rate was 23.4-25.2% after the first switch, the interval prompt throughput
+was 437.8 / 571.7 / 597.7 tok/s, and the pauses were 0.238 / 3.061 / 3.313 /
+3.266 ms.
+
+### 5,115-token prompt and 32 generated tokens, sharing on and off
+
+An English prompt of 5,115 tokens was prefilled in 1,024-token batches and
+decoded for 32 greedy tokens.  The share and off runs produced identical
+5,147-token sequences and identical generated text.
+
+| Measurement | `--share-kv` | Off |
+| --- | ---: | ---: |
+| Prompt time | 13.318 s | 13.341 s |
+| Prompt-boundary replan | 5.238 s | 5.246 s |
+| 31 decode steps | 2.191 s | 2.150 s |
+| Decode per step | 70.68 ms | 69.35 ms |
+| Decode throughput | 14.15 tok/s | 14.42 tok/s |
+
+The shared run installed chunk 0 at the first 1,024-token batch boundary
+(0.211 ms pause, 5,000 -> 4,983 slots) and chunk 1 at the final part of the
+prompt (context 5,115, 3.483 ms pause, 4,960 slots).  The cumulative hit rate
+at that switch was 49.55% and the interval prompt throughput was 370.11 tok/s.
+
+### 4K to 262K in one conversation
+
+A 260,115-token prompt with a 262,144-token context reserve ran as one
+conversation at 5,000 slots, followed by 16 greedy tokens.  All 64 KV chunks
+were installed during the prompt.  The full log gave:
+
+| Context | Expert slots after both chunks | Cumulative hit rate | Interval prompt tok/s | Switch pauses |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 4,928 | 25.85% | 519.75 | 3.966 / 3.552 ms |
+| 32,768 | 4,859 | 23.39% | 633.62 | 4.327 / 0.405 ms |
+| 65,536 | 4,714 | 23.13% | 603.71 | 3.761 / 3.960 ms |
+| 131,072 | 4,418 | 20.74% | 546.88 | 3.652 / 3.330 ms |
+| 196,608 | 4,088 | 21.21% | 553.92 | 3.689 / 3.456 ms |
+| 253,952 | 3,766 | 22.21% | 545.42 | 3.703 / 3.603 ms |
+| 260,115 | 3,719 | 22.44% | 409.16 | 3.812 / 3.578 ms |
+
+The first two chunks were installed at the 8,192-token batch boundary
+(5,000 -> 4,984 -> 4,968 slots, pauses 0.272 and 0.263 ms); there are no
+lookups before the first prompt batch, so the 8,192 row has a 0% hit rate and
+is omitted from the table.  Across all 64 switches the pause was 0.263 ms
+minimum, 3.573 ms median and 5.174 ms maximum.  The final context's 409.16
+tok/s is the partial last 6,163-token batch; the other intervals range from
+519.75 to 633.62 tok/s.  Over the whole prompt the rate was 565.1 tok/s
+(460.292 s), the prompt-boundary replan took 4.905 s, and the 15 decode steps
+took 1.502 s (100.13 ms/token, 9.99 tok/s).
+
+A second run at the same 5,000 slots and 262,144-token reserve prefilled
+65,295 tokens (eight 8,192-token batches, 16 chunks installed) in 107.325 s
+(608.4 tok/s), then spent 5.676 s at the prompt boundary and 1.301 s on 15
+decode steps (86.73 ms/token, 11.53 tok/s).  Its prompt-phase cumulative hit
+rate at the final switch was 23.13% and its expert slots ended at 4,714.
+
+### Checks
+
+- `cargo test --release`: 109 passed, 0 failed, 2 ignored.
+- `cargo test --release --no-default-features --lib`: 74 passed, 0 failed.
+- `nano_sparse_check cache`: `PASS`; the external shared-chunk cache matches
+  the allocated cache for tokens on both sides of a 4,096-token boundary.
+- `nano_moe_check experts`: PASS, 408,576 f32 outputs bitwise equal to CPU.
+- `nano_moe_check router`: PASS.
+- `eval-tokens --warmup` at a 262,144-token context reserve returned its one
+  KV chunk at reset with expert slots restored from 4,984 to 5,000, then
+  reacquired chunk 0.  Answers with and without sharing matched in the
+  5,115-token generation and the 16,384-token prefill.
+
+### Limits
+
+- The 262K growth run used prompt batches and measured decode only at the
+  end.  A full 262K-token decode sweep was not run; it would take more than
+  an hour at the measured long-context step time.  The 5,115-token and
+  65,295-token prompt runs supply the 5K and 64K decode comparisons under the
+  same prompt and boundary-replan conditions.
+- The long-context prompts were synthetic repetitions.  Prompt batches touch
+  most experts in each layer.  The prompt-phase cumulative hit rate (about
+  20-26%) and the single-token replay's 93.26% at the 4,352-token boundary are
+  separate measurement paths, not one curve.  The decode hit rate for the
+  final tokens was not isolated at intermediate contexts or at 260K, because
+  the long generation logged cumulative prompt statistics and did not bracket
+  the decode phase with warehouse snapshots.
+- `--share-kv` is opt-in, assigns lent chunks round-robin, and cannot be
+  combined with `--cpu-experts` or MTP.  Chunks are fixed at 40 MiB; the
+  leftover bytes after the last expert slot in a chunk are not used.
+- Most measured switches came from prompt batches.  The pause includes the
+  stream drain, RAM D2H copies and table updates, but not the later RAM or
+  SSD read if an evicted expert is selected again.  The reset path was
+  checked with a one-chunk return (16 slots restored to expert storage);
+  returning all 64 chunks would fill up to 1,281 slots synchronously, and
+  that long-reset time was not measured.
+- The 4,352-token replay's 45.3 tok/s and the 5,115-token prompt's 14.2 tok/s
+  decode are different measurement paths: the replay uses a warmed single
+  token stream, while the prompt run starts decode after a prompt-boundary
+  replan.  Share and off were compared under the same conditions.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| One conversation grows from 4K to 262K with expert count, hit rate and tok/s changing smoothly | **Partially met:** one 260,115-token conversation installed all 64 chunks and expert slots fell 5,000 -> 4,984 -> 3,719 in 16-27 slot steps per chunk, which is smooth.  Hit rate and tok/s during growth are prompt-batch values: prompt-phase hit rate 20.7-25.9% and interval prompt throughput 519.75-633.62 tok/s (final partial batch 409.16).  Decode was measured at three contexts: 14.15 tok/s after the 5,115-token prompt, 11.53 tok/s after the 65,295-token prompt, and 9.99 tok/s after the 260,115-token prompt.  Intermediate decode hit rates and a full 262K decode sweep were not measured. |
+| A chunk switch pauses for less than one token time | **Met:** maximum observed switch pause 5.174 ms; one token took 22.09 ms in the 4,352-token replay, 70.68 ms in the 5,115-token prompt run, 86.73 ms at 64K, and 100.13 ms at 260K.  Most switches occurred in prompt batches; the pause excludes the later RAM/SSD reload if an evicted expert is selected again. |
+| Answers are the same as with the feature off | **Met for the compared scope:** the 5,115-token prompt + 32 generated tokens are token-for-token and text-identical; the 16,384-token prefill chose the same next token (1034).  The 260K generation was not compared with the off path, which would need to allocate all 2.5 GiB of lazy KV chunks on top of its 5,000-slot pool. |

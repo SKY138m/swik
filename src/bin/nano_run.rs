@@ -36,7 +36,7 @@ const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
 const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
 
 fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--timing] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md Task 17)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 512), --mtp-prefill N fills recent prompt pairs into it (default 128), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--share-kv] [--timing] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens; --timing alone prints the token-average phase and overlap summary\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 512), --mtp-prefill N fills recent prompt pairs into it (default 128), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -56,6 +56,17 @@ fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
 
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+fn want_share_kv(args: &[String]) -> Result<bool, String> {
+    let share = has_flag(args, "--share-kv");
+    if share && has_flag(args, "--cpu-experts") {
+        return Err("--share-kv cannot be combined with --cpu-experts".into());
+    }
+    if share && get_opt(args, "--mtp-model")?.is_some() {
+        return Err("--share-kv cannot be combined with --mtp-model".into());
+    }
+    Ok(share)
 }
 
 fn parse_usize(args: &[String], name: &str, default: usize) -> Result<usize, String> {
@@ -165,6 +176,7 @@ fn warehouse_config(
         replace,
         freeze_placement: has_flag(args, "--freeze-placement"),
         counts,
+        kv_share: None,
     })
 }
 
@@ -1045,12 +1057,14 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
-    let mut model = NanoFullModel::from_cpu_with_mtp(
+    let share_kv = want_share_kv(args)?;
+    let mut model = NanoFullModel::from_cpu_with_mtp_shared(
         cpu,
         slots,
         max_tokens,
         warehouse_cfg,
         mtp,
+        share_kv,
         &stream,
     )?;
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
@@ -2281,7 +2295,16 @@ fn cmd_eval_tokens(args: &[String]) -> Result<(), String> {
     let n_vocab = cpu.cfg.n_vocab;
     let warehouse_cfg = warehouse_config(args, &cpu, false)?;
     let stream = GpuStream::new()?;
-    let mut model = NanoFullModel::from_cpu(cpu, slots, max_tokens, warehouse_cfg, &stream)?;
+    let share_kv = want_share_kv(args)?;
+    let mut model = NanoFullModel::from_cpu_with_mtp_shared(
+        cpu,
+        slots,
+        max_tokens,
+        warehouse_cfg,
+        None,
+        share_kv,
+        &stream,
+    )?;
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
     if moe_graph {
         model.enable_expert_graphs(&stream)?;
@@ -2511,7 +2534,16 @@ fn cmd_prefill(args: &[String]) -> Result<(), String> {
     let n_vocab = cpu.cfg.n_vocab;
     let warehouse_cfg = warehouse_config(args, &cpu, false)?;
     let stream = GpuStream::new()?;
-    let mut model = NanoFullModel::from_cpu(cpu, slots, max_tokens, warehouse_cfg, &stream)?;
+    let share_kv = want_share_kv(args)?;
+    let mut model = NanoFullModel::from_cpu_with_mtp_shared(
+        cpu,
+        slots,
+        max_tokens,
+        warehouse_cfg,
+        None,
+        share_kv,
+        &stream,
+    )?;
     let slot_bytes = model.moe.slot_bytes_total();
     let free_bytes = swik::gpu::free_mem_bytes(0).unwrap_or(0);
     println!(

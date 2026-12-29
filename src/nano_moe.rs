@@ -41,7 +41,8 @@ use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, quant_matmul_q8_1_consistent};
 use crate::nano_profile;
 use crate::warehouse::{
-    ExpertPart, ExpertSpec, ExpertWarehouse, LayerConfig, WarehouseConfig, WarehouseStats,
+    ExpertPart, ExpertSpec, ExpertWarehouse, KvChunkShareConfig, LayerConfig, WarehouseConfig,
+    WarehouseStats,
 };
 
 /// Free VRAM left untouched when the warehouse caps the requested slot count.
@@ -496,6 +497,29 @@ impl NanoMoeModel {
         warehouse_config: WarehouseConfig,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::from_cpu_with_kv_share(
+            cpu,
+            total_slots,
+            warehouse_config,
+            0,
+            0,
+            stream,
+        )
+    }
+
+    /// Build the expert model with an optional shared KV/expert arena.  When
+    /// `max_kv_chunks` is nonzero, that many `kv_chunk_bytes` chunks are
+    /// reserved for KV, and up to `lend_chunks` of them are initially lent to
+    /// expert layers.  `total_slots` is the requested expert count at zero
+    /// context; base slots plus borrowed chunk slots use it.
+    pub fn from_cpu_with_kv_share(
+        cpu: &NanoCpuModel,
+        total_slots: usize,
+        warehouse_config: WarehouseConfig,
+        max_kv_chunks: usize,
+        kv_chunk_bytes: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
         let gguf = &cpu.gguf;
         let n_layer = cfg.n_layer;
@@ -515,8 +539,8 @@ impl NanoMoeModel {
                 "expert slot total {total_slots} is below {n_moe} layers x {used} used experts"
             ));
         }
-        let base_slots = total_slots / n_moe;
-        let extra_slots = total_slots % n_moe;
+        let initial_base_slots = total_slots / n_moe;
+        let initial_extra_slots = total_slots % n_moe;
 
         let mut layers = Vec::with_capacity(n_layer);
         let mut specs = Vec::with_capacity(n_moe * n_expert);
@@ -528,7 +552,8 @@ impl NanoMoeModel {
                 layers.push(None);
                 continue;
             }
-            let capacity = base_slots + usize::from(layer_index < extra_slots);
+            let capacity =
+                initial_base_slots + usize::from(layer_index < initial_extra_slots);
             layer_index += 1;
             if capacity < used {
                 return Err(format!(
@@ -672,19 +697,63 @@ impl NanoMoeModel {
             }));
         }
 
+        // With the shared KV/expert arena, reserve one chunk per 4,096-token
+        // KV slab and lend as many of those chunks to expert layers as the
+        // requested zero-context slot count allows.  When `max_kv_chunks` is
+        // zero this is the original base-only allocation.
+        let min_base_slots = n_moe * used;
+        let (base_total, lend_chunks, borrowed_slots, kv_bytes) = if max_kv_chunks > 0 {
+            if kv_chunk_bytes == 0 {
+                return Err("shared KV chunks require a positive chunk size".into());
+            }
+            let mut borrowed = 0usize;
+            let mut lent = 0usize;
+            for chunk in 0..max_kv_chunks {
+                let slots = kv_chunk_bytes / slot_strides[chunk % n_moe];
+                if slots == 0 {
+                    return Err(format!(
+                        "shared KV chunk of {kv_chunk_bytes} bytes cannot hold a slot of {} bytes",
+                        slot_strides[chunk % n_moe]
+                    ));
+                }
+                if total_slots < borrowed + slots + min_base_slots {
+                    break;
+                }
+                borrowed += slots;
+                lent += 1;
+            }
+            if total_slots < borrowed + min_base_slots {
+                return Err(format!(
+                    "expert slot total {total_slots} cannot cover {borrowed} borrowed chunk slots plus {min_base_slots} minimum base slots"
+                ));
+            }
+            let kv_bytes = max_kv_chunks
+                .checked_mul(kv_chunk_bytes)
+                .ok_or("shared KV chunk bytes overflow")?;
+            (total_slots - borrowed, lent, borrowed, kv_bytes)
+        } else {
+            (total_slots, 0, 0, 0)
+        };
+        let base_slots = base_total / n_moe;
+        let extra_slots = base_total % n_moe;
+        for (i, config) in layer_configs.iter_mut().enumerate() {
+            config.slot_capacity = base_slots + usize::from(i < extra_slots);
+        }
+
         // Keep at least 1 GiB of VRAM for the per-token buffers and the
         // driver.  If another program (or a larger KV cache) has already
         // consumed VRAM, reduce the requested expert slots instead of letting
         // a later allocation fail.  The slot pools are allocated below, so
         // this check sees the real free VRAM.
-        let requested_slots: usize = layer_configs.iter().map(|l| l.slot_capacity).sum();
+        let requested_slots: usize = base_total + borrowed_slots;
         if let Ok(free) = gpu::free_mem_bytes(0) {
             let usable = free.saturating_sub(VRAM_WORKSPACE_RESERVE_BYTES as usize);
             let mut total_bytes: u64 = layer_configs
                 .iter()
                 .zip(&slot_strides)
                 .map(|(l, &s)| l.slot_capacity as u64 * s as u64)
-                .sum();
+                .sum::<u64>()
+                + kv_bytes as u64;
             if total_bytes > usable as u64 {
                 let mut caps: Vec<usize> =
                     layer_configs.iter().map(|l| l.slot_capacity).collect();
@@ -697,7 +766,7 @@ impl NanoMoeModel {
                     }
                     let Some(i) = best else {
                         return Err(format!(
-                            "not enough free VRAM ({free} bytes, reserve {VRAM_WORKSPACE_RESERVE_BYTES}) for minimum {n_moe} layers x {used} used experts"
+                            "not enough free VRAM ({free} bytes, reserve {VRAM_WORKSPACE_RESERVE_BYTES}) for {max_kv_chunks} KV chunks ({kv_bytes} bytes) plus minimum {n_moe} layers x {used} used experts"
                         ));
                     };
                     caps[i] -= 1;
@@ -706,17 +775,28 @@ impl NanoMoeModel {
                 for (config, &cap) in layer_configs.iter_mut().zip(&caps) {
                     config.slot_capacity = cap;
                 }
-                let actual: usize = caps.iter().sum();
+                let actual: usize = caps.iter().sum::<usize>() + borrowed_slots;
                 eprintln!(
-                    "[warehouse] free VRAM {:.3} GiB, reserve {:.3} GiB: expert slots reduced from {} to {}",
+                    "[warehouse] free VRAM {:.3} GiB, reserve {:.3} GiB, KV chunks {} ({:.3} GiB): expert slots reduced from {} to {}",
                     free as f64 / (1u64 << 30) as f64,
                     VRAM_WORKSPACE_RESERVE_BYTES as f64 / (1u64 << 30) as f64,
+                    max_kv_chunks,
+                    kv_bytes as f64 / (1u64 << 30) as f64,
                     requested_slots,
                     actual
                 );
             }
         }
-        let actual_slots: usize = layer_configs.iter().map(|l| l.slot_capacity).sum();
+        let mut warehouse_config = warehouse_config;
+        if max_kv_chunks > 0 {
+            warehouse_config.kv_share = Some(KvChunkShareConfig {
+                max_chunks: max_kv_chunks,
+                chunk_bytes: kv_chunk_bytes,
+                lend_chunks,
+            });
+        } else {
+            warehouse_config.kv_share = None;
+        }
         let preload = warehouse_config.preload_all_ram;
         let mut warehouse = ExpertWarehouse::new(
             Some(cpu.path.as_path()),
@@ -725,6 +805,18 @@ impl NanoMoeModel {
             warehouse_config,
             Some(stream),
         )?;
+        let actual_slots = warehouse.slot_total();
+        if max_kv_chunks > 0 {
+            eprintln!(
+                "[kv-share] reserved {} KV chunks ({:.3} GiB), base slots {}, lent {} chunks ({} slots), total {} slots",
+                max_kv_chunks,
+                (max_kv_chunks * kv_chunk_bytes) as f64 / (1u64 << 30) as f64,
+                actual_slots.saturating_sub(borrowed_slots),
+                lend_chunks,
+                borrowed_slots,
+                actual_slots
+            );
+        }
         if let Some(cc) = warehouse.config().counts.clone() {
             let loaded = warehouse.warm_start(Some(stream))?;
             if loaded > 0 {

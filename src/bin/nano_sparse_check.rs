@@ -2009,7 +2009,49 @@ fn run_cache() -> Result<(), String> {
             ));
         }
     }
-    println!("cache 4090+20 vs one-shot 4110, 2 chunks, FP16 exact");
+
+    // Shared chunks: the same rows through externally installed storage.
+    let mut external =
+        SparseKvLayerCache::new_external(256, 256, 128, 8192, KvFormat::F16, &stream)?;
+    let k_ext0 = DeviceBuf::<u16>::alloc(4096 * 256)?;
+    let v_ext0 = DeviceBuf::<u16>::alloc(4096 * 256)?;
+    let i_ext0 = DeviceBuf::<u16>::alloc(4096 * 128)?;
+    external.install_chunk(
+        0,
+        k_ext0.device_ptr() as u64,
+        v_ext0.device_ptr() as u64,
+        i_ext0.device_ptr() as u64,
+        &stream,
+    )?;
+    external.append_device(&k0_dev, &v0_dev, &idx0_dev, &stream)?;
+    if external.tokens() != first || external.chunk_count() != 1 {
+        return Err("external cache state after first batch is wrong".into());
+    }
+    let k_ext1 = DeviceBuf::<u16>::alloc(4096 * 256)?;
+    let v_ext1 = DeviceBuf::<u16>::alloc(4096 * 256)?;
+    let i_ext1 = DeviceBuf::<u16>::alloc(4096 * 128)?;
+    external.install_chunk(
+        1,
+        k_ext1.device_ptr() as u64,
+        v_ext1.device_ptr() as u64,
+        i_ext1.device_ptr() as u64,
+        &stream,
+    )?;
+    external.append_device(&k1_dev, &v1_dev, &idx1_dev, &stream)?;
+    if external.tokens() != first + second || external.chunk_count() != 2 {
+        return Err("external cache state after second batch is wrong".into());
+    }
+    for &token in &[0usize, 2047, 4089, 4090, 4109] {
+        if external.read_k_raw(token, &stream)? != one_shot.read_k_raw(token, &stream)?
+            || external.read_v_raw(token, &stream)? != one_shot.read_v_raw(token, &stream)?
+            || external.read_idx_raw(token, &stream)? != one_shot.read_idx_raw(token, &stream)?
+        {
+            return Err(format!(
+                "external shared cache differs from allocated cache at token {token}"
+            ));
+        }
+    }
+    println!("cache 4090+20 vs one-shot 4110, 2 chunks, FP16 exact; external shared chunks match");
     Ok(())
 }
 

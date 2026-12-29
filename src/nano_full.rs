@@ -110,6 +110,23 @@ impl NanoFullState {
         max_tokens: usize,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::new_with_mode(cfg, max_tokens, false, stream)
+    }
+
+    pub fn new_external(
+        cfg: &NanoConfig,
+        max_tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(cfg, max_tokens, true, stream)
+    }
+
+    fn new_with_mode(
+        cfg: &NanoConfig,
+        max_tokens: usize,
+        external_kv: bool,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         if max_tokens == 0 {
             return Err("max_tokens must be positive".into());
         }
@@ -127,7 +144,11 @@ impl NanoFullState {
                 gdp.push(None);
             }
         }
-        let kv = SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?;
+        let kv = if external_kv {
+            SparseKvCache::new_external(cfg, max_tokens, KvFormat::F16, stream)?
+        } else {
+            SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?
+        };
         Ok(Self { gdp, kv, pos: 0 })
     }
 }
@@ -146,6 +167,10 @@ pub struct NanoFullModel {
     pub state: NanoFullState,
     max_tokens: usize,
     next_idx_dev: DeviceBuf<i32>,
+    /// True when KV chunks are borrowed from the shared expert arena.
+    kv_shared: bool,
+    /// Last KV-chunk switch time and context end, for interval tok/s logging.
+    kv_share_mark: Option<(Instant, usize)>,
 }
 
 impl NanoFullModel {
@@ -177,14 +202,53 @@ impl NanoFullModel {
         mtp: Option<NanoMtpModel>,
         stream: &GpuStream,
     ) -> Result<Self, String> {
+        Self::from_cpu_with_mtp_shared(
+            cpu,
+            total_slots,
+            max_tokens,
+            warehouse_config,
+            mtp,
+            false,
+            stream,
+        )
+    }
+
+    /// Build the full model, optionally sharing the VRAM reserved for the
+    /// maximum-context KV cache with expert storage.
+    pub fn from_cpu_with_mtp_shared(
+        cpu: NanoCpuModel,
+        total_slots: usize,
+        max_tokens: usize,
+        warehouse_config: WarehouseConfig,
+        mtp: Option<NanoMtpModel>,
+        share_kv: bool,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
         let gpu = NanoGpuModel::from_cpu(&cpu, stream)?;
         let gdp = NanoGdpModel::from_cpu(&cpu, stream)?;
         let sparse = NanoSparseModel::from_cpu(&cpu, stream)?;
+        let kv_chunk_bytes = SparseKvCache::shared_chunk_bytes(&cfg);
         // Allocate KV and GDP state before the expert slots so the slot cap
         // sees the VRAM that the state has already taken.
-        let state = NanoFullState::new(&cfg, max_tokens, stream)?;
-        let moe = NanoMoeModel::from_cpu(&cpu, total_slots, warehouse_config, stream)?;
+        let state = if share_kv {
+            NanoFullState::new_external(&cfg, max_tokens, stream)?
+        } else {
+            NanoFullState::new(&cfg, max_tokens, stream)?
+        };
+        let max_kv_chunks = if share_kv {
+            max_tokens.div_ceil(crate::nano_sparse::SPARSE_KV_CHUNK)
+        } else {
+            0
+        };
+        let moe = NanoMoeModel::from_cpu_with_kv_share(
+            &cpu,
+            total_slots,
+            warehouse_config,
+            max_kv_chunks,
+            kv_chunk_bytes,
+            stream,
+        )?;
         let next_idx_dev = DeviceBuf::<i32>::alloc(1)?;
         Ok(Self {
             cfg,
@@ -197,12 +261,27 @@ impl NanoFullModel {
             state,
             max_tokens,
             next_idx_dev,
+            kv_shared: share_kv,
+            kv_share_mark: None,
         })
     }
 
     /// Reset the GDP and KV state for a new sequence without reloading weights.
     pub fn reset_state(&mut self, stream: &GpuStream) -> Result<(), String> {
-        self.state = NanoFullState::new(&self.cfg, self.max_tokens, stream)?;
+        if self.kv_shared {
+            let released = self.moe.warehouse.release_kv_chunks(Some(stream))?;
+            self.moe.slot_total = self.moe.warehouse.slot_total();
+            if released > 0 {
+                eprintln!(
+                    "[kv-share] new conversation: returned {released} KV chunks to expert storage, experts {}",
+                    self.moe.slot_total
+                );
+            }
+            self.kv_share_mark = None;
+            self.state = NanoFullState::new_external(&self.cfg, self.max_tokens, stream)?;
+        } else {
+            self.state = NanoFullState::new(&self.cfg, self.max_tokens, stream)?;
+        }
         Ok(())
     }
 
@@ -212,6 +291,58 @@ impl NanoFullModel {
     pub fn enable_expert_graphs(&mut self, stream: &GpuStream) -> Result<(), String> {
         let NanoFullModel { moe, gpu, .. } = self;
         moe.init_expert_graphs(gpu, stream)
+    }
+
+    /// Make sure every sparse KV chunk touched by positions up to
+    /// `end_tokens` is backed by the shared KV/expert arena.  A new chunk
+    /// evicts the lowest-score expert chunk (or uses a free chunk) before the
+    /// next token's kernels run.
+    fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
+        if !self.kv_shared {
+            return Ok(());
+        }
+        let need_chunks = end_tokens.div_ceil(crate::nano_sparse::SPARSE_KV_CHUNK);
+        let installed = self.state.kv.installed_chunks();
+        for chunk in installed..need_chunks {
+            let t0 = Instant::now();
+            let acquired = self.moe.warehouse.acquire_kv_chunk(chunk, Some(stream))?;
+            self.state.kv.install_shared_chunk(chunk, acquired.base, stream)?;
+            let pause_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.moe.slot_total = self.moe.warehouse.slot_total();
+            let stats = self.moe.warehouse.stats();
+            let lookups = stats.vram_hits + stats.vram_loads;
+            let hit_pct = if lookups == 0 {
+                0.0
+            } else {
+                100.0 * stats.vram_hits as f64 / lookups as f64
+            };
+            let interval = match self.kv_share_mark {
+                Some((last_time, last_ctx))
+                    if end_tokens > last_ctx
+                        && t0.duration_since(last_time).as_secs_f64() > 0.0 =>
+                {
+                    let secs = t0.duration_since(last_time).as_secs_f64();
+                    format!(
+                        ", interval {:.2} tok/s",
+                        (end_tokens - last_ctx) as f64 / secs
+                    )
+                }
+                _ => String::new(),
+            };
+            eprintln!(
+                "[kv-share] context {}: chunk {} installed, experts {}, hit rate {:.2}%{}, evicted {} experts ({:.3} GiB), pause {:.3} ms",
+                end_tokens,
+                chunk,
+                self.moe.slot_total,
+                hit_pct,
+                interval,
+                acquired.evicted_experts,
+                acquired.evicted_bytes as f64 / (1u64 << 30) as f64,
+                pause_ms
+            );
+            self.kv_share_mark = Some((Instant::now(), end_tokens));
+        }
+        Ok(())
     }
 
     /// Run one token through the whole trunk.
@@ -279,6 +410,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.ensure_kv_shared(self.state.pos + 1, stream)?;
 
         let NanoFullModel {
             cpu,
@@ -618,6 +750,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.ensure_kv_shared(self.state.pos + n_tokens, stream)?;
 
         let NanoFullModel {
             cpu,
@@ -875,6 +1008,7 @@ impl NanoFullModel {
                 start_pos, n_tokens, cfg.context_length
             ));
         }
+        self.ensure_kv_shared(start_pos + n_tokens, stream)?;
 
         let result = (|| -> Result<FullVerifyPlan, String> {
             let NanoFullModel {

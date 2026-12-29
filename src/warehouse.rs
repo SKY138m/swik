@@ -205,6 +205,24 @@ pub struct CountsConfig {
 /// Warehouse tuning.  `ram_limit_bytes` is a hard limit on allocated RAM
 /// (experts, CPU copies and alignment padding).
 #[derive(Clone, Debug)]
+pub struct KvChunkShareConfig {
+    /// Number of 4,096-token KV chunks reserved for the maximum context.
+    pub max_chunks: usize,
+    /// Bytes in one chunk (one 4,096-token KV slab per sparse layer).
+    pub chunk_bytes: usize,
+    /// Chunks initially lent to expert layers at zero context.  The rest stay
+    /// free for KV until a conversation needs them.
+    pub lend_chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KvChunkAcquire {
+    pub base: u64,
+    pub evicted_experts: usize,
+    pub evicted_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct WarehouseConfig {
     pub ram_limit_bytes: u64,
     pub pinned_ram: bool,
@@ -227,6 +245,9 @@ pub struct WarehouseConfig {
     pub freeze_placement: bool,
     /// Optional expert-use counts file for startup placement and saving.
     pub counts: Option<CountsConfig>,
+    /// Optional shared KV/expert chunk arena.  `None` keeps the original
+    /// per-layer expert pools and lazily allocated KV chunks.
+    pub kv_share: Option<KvChunkShareConfig>,
 }
 
 impl WarehouseConfig {
@@ -244,6 +265,7 @@ impl WarehouseConfig {
             replace: ReplacePolicy::Score,
             freeze_placement: false,
             counts: None,
+            kv_share: None,
         }
     }
 
@@ -261,6 +283,7 @@ impl WarehouseConfig {
             replace: ReplacePolicy::Score,
             freeze_placement: false,
             counts: None,
+            kv_share: None,
         }
     }
 }
@@ -666,15 +689,36 @@ struct LayerState {
     table_update: Option<HostPinnedBuf>,
     table_dev: Option<DeviceBuf<u64>>,
     owner: Vec<Option<usize>>,
+    /// Device address of each allocated slot.  Base slots point into `slots`;
+    /// borrowed slots point into a shared KV/expert chunk.  `None` marks a
+    /// slot whose borrowed chunk was returned to the KV arena.
+    slot_locs: Vec<Option<u64>>,
 }
 
 impl LayerState {
     fn slot_addr(&self, slot: usize) -> u64 {
-        match &self.slots {
-            Some(buf) => buf.device_ptr() as u64 + (slot * self.geometry.slot_stride) as u64,
-            None => 1 + slot as u64,
-        }
+        self.slot_locs
+            .get(slot)
+            .and_then(|loc| *loc)
+            .unwrap_or(1 + slot as u64)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChunkRange {
+    layer_pos: usize,
+    slot_start: usize,
+    slots: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ChunkOwner {
+    Free,
+    Experts(ChunkRange),
+    Kv {
+        token_chunk: usize,
+        origin: Option<ChunkRange>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -786,6 +830,9 @@ pub struct ExpertWarehouse {
     /// Candidate token index for the next deferred observation.  Verification
     /// loops layers outside and tokens inside, so the caller tags each row.
     deferred_token: usize,
+    /// Shared KV/expert arena chunks.  Empty when `cfg.kv_share` is `None`.
+    kv_chunks: Vec<DeviceBuf<u8>>,
+    chunk_owner: Vec<ChunkOwner>,
 }
 
 struct DeferredObservation {
@@ -904,6 +951,12 @@ impl ExpertWarehouse {
                 let table_dev = Some(DeviceBuf::from_slice(&table_host, Some(stream))?);
                 (slots, table_dev)
             };
+            let slot_locs = {
+                let base = slots.as_ref().map(|b| b.device_ptr() as u64);
+                (0..lc.slot_capacity)
+                    .map(|i| base.map(|b| b + (i * slot_stride) as u64))
+                    .collect()
+            };
             layers.push(LayerState {
                 layer: lc.layer,
                 geometry: LayerGeometry {
@@ -919,6 +972,7 @@ impl ExpertWarehouse {
                 table_update,
                 table_dev,
                 owner: vec![None; lc.slot_capacity],
+                slot_locs,
             });
         }
 
@@ -972,7 +1026,30 @@ impl ExpertWarehouse {
         stats.pinned_fallback = cfg.pinned_ram && !ram.pinned_active && !cfg.dry_run;
         let model_fingerprint = model_fingerprint(model_path, &specs);
         let n_experts = specs.len();
-        Ok(Self {
+        let mut kv_chunks = Vec::new();
+        let mut chunk_owner = Vec::new();
+        if let Some(share) = cfg.kv_share.as_ref() {
+            if cfg.dry_run {
+                return Err("shared KV chunks require the live GPU path".into());
+            }
+            if share.chunk_bytes == 0 || share.chunk_bytes % 16 != 0 {
+                return Err(format!(
+                    "shared KV chunk size {} is not aligned",
+                    share.chunk_bytes
+                ));
+            }
+            if share.lend_chunks > share.max_chunks {
+                return Err(format!(
+                    "shared KV chunk lend count {} exceeds {} chunks",
+                    share.lend_chunks, share.max_chunks
+                ));
+            }
+            for _ in 0..share.max_chunks {
+                kv_chunks.push(DeviceBuf::<u8>::alloc(share.chunk_bytes)?);
+            }
+            chunk_owner = vec![ChunkOwner::Free; share.max_chunks];
+        }
+        let mut wh = Self {
             specs,
             lookup,
             layers,
@@ -995,7 +1072,16 @@ impl ExpertWarehouse {
             loaded_from_saved: false,
             deferred_observe: None,
             deferred_token: 0,
-        })
+            kv_chunks,
+            chunk_owner,
+        };
+        if let Some(share) = wh.cfg.kv_share.clone() {
+            let n_layers = wh.layers.len();
+            for chunk in 0..share.lend_chunks {
+                wh.attach_chunk(chunk, chunk % n_layers)?;
+            }
+        }
+        Ok(wh)
     }
 
     pub fn config(&self) -> &WarehouseConfig {
@@ -2533,6 +2619,303 @@ impl ExpertWarehouse {
         best.map(|(slot, _, _)| slot)
     }
 
+    fn find_free_slot(&self, layer_pos: usize) -> Option<usize> {
+        let l = &self.layers[layer_pos];
+        l.owner
+            .iter()
+            .enumerate()
+            .find_map(|(slot, owner)| {
+                (owner.is_none()
+                    && (self.cfg.dry_run
+                        || l.slot_locs.get(slot).and_then(|loc| *loc).is_some()))
+                .then_some(slot)
+            })
+    }
+
+    /// Number of active expert slots across all layers (base plus borrowed
+    /// KV/expert chunks).
+    pub fn slot_total(&self) -> usize {
+        self.layers.iter().map(|l| l.slot_capacity).sum()
+    }
+
+    fn attach_chunk(&mut self, chunk: usize, layer_pos: usize) -> Result<(), String> {
+        let share = self
+            .cfg
+            .kv_share
+            .clone()
+            .ok_or("shared KV chunks are not enabled")?;
+        if chunk >= self.kv_chunks.len() || chunk >= self.chunk_owner.len() {
+            return Err(format!("shared KV chunk {chunk} is out of range"));
+        }
+        if !matches!(self.chunk_owner[chunk], ChunkOwner::Free) {
+            return Err(format!("shared chunk {chunk} is not free"));
+        }
+        let stride = self.layers[layer_pos].geometry.slot_stride;
+        let slots = share.chunk_bytes / stride;
+        if slots == 0 {
+            return Err(format!(
+                "shared chunk {} bytes cannot hold one expert slot of {} bytes",
+                share.chunk_bytes, stride
+            ));
+        }
+        let base = self.kv_chunks[chunk].device_ptr() as u64;
+        let range = {
+            let l = &mut self.layers[layer_pos];
+            let start = l.owner.len();
+            l.owner.resize(start + slots, None);
+            l.slot_locs.resize(start + slots, None);
+            for j in 0..slots {
+                l.slot_locs[start + j] = Some(base + (j * stride) as u64);
+            }
+            l.slot_capacity += slots;
+            ChunkRange {
+                layer_pos,
+                slot_start: start,
+                slots,
+            }
+        };
+        self.chunk_owner[chunk] = ChunkOwner::Experts(range);
+        Ok(())
+    }
+
+    fn restore_chunk(&mut self, chunk: usize, range: ChunkRange) -> Result<(), String> {
+        let chunk_bytes = self
+            .cfg
+            .kv_share
+            .as_ref()
+            .map(|s| s.chunk_bytes)
+            .ok_or("shared KV chunks are not enabled")?;
+        let base = self.kv_chunks[chunk].device_ptr() as u64;
+        let stride = self.layers[range.layer_pos].geometry.slot_stride;
+        if range.slots * stride > chunk_bytes {
+            return Err("shared chunk slot range exceeds chunk size".into());
+        }
+        let end = range.slot_start + range.slots;
+        let l = &mut self.layers[range.layer_pos];
+        if end > l.owner.len() || end > l.slot_locs.len() {
+            return Err("shared chunk slot range is out of bounds".into());
+        }
+        for j in 0..range.slots {
+            let slot = range.slot_start + j;
+            if l.owner[slot].is_some() || l.slot_locs[slot].is_some() {
+                return Err(format!(
+                    "shared chunk slot {slot} is still in use while restoring"
+                ));
+            }
+            l.slot_locs[slot] = Some(base + (j * stride) as u64);
+        }
+        l.slot_capacity += range.slots;
+        self.chunk_owner[chunk] = ChunkOwner::Experts(range);
+        Ok(())
+    }
+
+    /// Take a shared chunk for the KV cache's token chunk `token_chunk`.
+    /// Free chunks are used first.  Otherwise the expert-owned chunk with the
+    /// lowest sum of expert policy scores is evicted; its experts are copied
+    /// to RAM when room exists and discarded otherwise.  The returned chunk is
+    /// safe for the KV kernels to overwrite when this returns.
+    ///
+    /// An error during eviction (for example a failed D2H copy or table
+    /// update) can leave the arena partially updated; callers treat it as a
+    /// fatal run error and do not continue the token.
+    pub fn acquire_kv_chunk(
+        &mut self,
+        token_chunk: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<KvChunkAcquire, String> {
+        self.cfg
+            .kv_share
+            .as_ref()
+            .ok_or("shared KV chunks are not enabled")?;
+        for (i, owner) in self.chunk_owner.iter().enumerate() {
+            if let ChunkOwner::Kv {
+                token_chunk: existing,
+                ..
+            } = owner
+            {
+                if *existing == token_chunk {
+                    return Ok(KvChunkAcquire {
+                        base: self.kv_chunks[i].device_ptr() as u64,
+                        evicted_experts: 0,
+                        evicted_bytes: 0,
+                    });
+                }
+            }
+        }
+        let chosen = if let Some(chunk) = self
+            .chunk_owner
+            .iter()
+            .position(|o| matches!(o, ChunkOwner::Free))
+        {
+            chunk
+        } else {
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (chunk, owner) in self.chunk_owner.iter().enumerate() {
+                let ChunkOwner::Experts(range) = owner else {
+                    continue;
+                };
+                let l = &self.layers[range.layer_pos];
+                let mut score = 0.0f64;
+                let mut occupied = 0usize;
+                for slot in range.slot_start..range.slot_start + range.slots {
+                    if let Some(idx) = l.owner.get(slot).and_then(|o| *o) {
+                        score += self.policy_key(idx);
+                        occupied += 1;
+                    }
+                }
+                let key = (score, occupied, chunk);
+                if best.map_or(true, |(bscore, bocc, bchunk)| {
+                    score < bscore
+                        || (score == bscore
+                            && (occupied < bocc || (occupied == bocc && chunk < bchunk)))
+                }) {
+                    best = Some(key);
+                }
+            }
+            best.map(|(_, _, chunk)| chunk)
+                .ok_or("no free or expert-owned shared chunk is available for KV")?
+        };
+        let base = self.kv_chunks[chosen].device_ptr() as u64;
+        let original = self.chunk_owner[chosen];
+        let mut evicted_experts = 0usize;
+        let mut evicted_bytes = 0u64;
+        let origin = match original {
+            ChunkOwner::Free => None,
+            ChunkOwner::Experts(range) => Some(range),
+            ChunkOwner::Kv { .. } => unreachable!("existing KV chunks were checked above"),
+        };
+        if let Some(range) = origin {
+            let stream_ref = stream.ok_or("evicting a shared chunk requires a GPU stream")?;
+            // Drain the compute stream before the RAM D2H copies, table
+            // updates and the KV overwrite share the chunk.
+            stream_ref.sync()?;
+            let layer_pos = range.layer_pos;
+            let mut protected_ram: HashSet<usize> = HashSet::new();
+            for slot in range.slot_start..range.slot_start + range.slots {
+                if let Some(idx) = self.layers[layer_pos].owner.get(slot).and_then(|o| *o) {
+                    protected_ram.insert(idx);
+                }
+            }
+            let mut table_changes: Vec<(u32, u64)> = Vec::with_capacity(range.slots);
+            for j in 0..range.slots {
+                let slot = range.slot_start + j;
+                if let Some(idx) = self.layers[layer_pos].owner[slot] {
+                    let id = self.specs[idx].expert;
+                    table_changes.push((id, 0));
+                    evicted_experts += 1;
+                    evicted_bytes += self.specs[idx].total_bytes() as u64;
+                    if self.states[idx].ram.is_none() {
+                        let need = self.specs[idx].ram_bytes();
+                        if let Some(ram_range) =
+                            self.allocate_ram(need, &protected_ram, Some(stream_ref))?
+                        {
+                            self.enqueue_d2h_expert(
+                                idx,
+                                layer_pos,
+                                slot,
+                                ram_range,
+                                Some(stream_ref),
+                            )?;
+                            self.states[idx].ram = Some(ram_range);
+                            protected_ram.insert(idx);
+                        }
+                    }
+                    self.states[idx].vram_slot = None;
+                }
+                self.layers[layer_pos].owner[slot] = None;
+                self.layers[layer_pos].slot_locs[slot] = None;
+            }
+            self.layers[layer_pos].slot_capacity -= range.slots;
+            self.queue_table_changes(layer_pos, &table_changes, Some(stream_ref))?;
+            stream_ref.sync()?;
+        }
+        self.chunk_owner[chosen] = ChunkOwner::Kv {
+            token_chunk,
+            origin,
+        };
+        Ok(KvChunkAcquire {
+            base,
+            evicted_experts,
+            evicted_bytes,
+        })
+    }
+
+    /// Return every KV-owned shared chunk to its expert layer (or to the
+    /// free list when it was never lent).  This is the new-conversation
+    /// reset: after restoring the slots, top-score experts are filled back
+    /// into VRAM.
+    pub fn release_kv_chunks(&mut self, stream: Option<&GpuStream>) -> Result<usize, String> {
+        if self.cfg.kv_share.is_none() {
+            return Ok(0);
+        }
+        if !self
+            .chunk_owner
+            .iter()
+            .any(|o| matches!(o, ChunkOwner::Kv { .. }))
+        {
+            return Ok(0);
+        }
+        if let Some(s) = stream {
+            s.sync()?;
+        }
+        let mut released = 0usize;
+        let mut restored = false;
+        for chunk in 0..self.chunk_owner.len() {
+            let origin = match self.chunk_owner[chunk] {
+                ChunkOwner::Kv { origin, .. } => origin,
+                _ => continue,
+            };
+            if let Some(range) = origin {
+                self.restore_chunk(chunk, range)?;
+                restored = true;
+            } else {
+                self.chunk_owner[chunk] = ChunkOwner::Free;
+            }
+            released += 1;
+        }
+        if restored {
+            self.fill_vram_from_scores(stream)?;
+        }
+        Ok(released)
+    }
+
+    /// Fill only the currently free VRAM slots, highest-score experts first.
+    /// Unlike `vram_plan`, this does not evict experts that are already
+    /// resident; it is used when KV chunks are returned to expert storage at
+    /// the start of a new conversation.
+    fn fill_vram_from_scores(&mut self, stream: Option<&GpuStream>) -> Result<usize, String> {
+        let mut filled = 0usize;
+        for pos in 0..self.layers.len() {
+            let layer = self.layers[pos].layer;
+            let free = {
+                let l = &self.layers[pos];
+                l.owner
+                    .iter()
+                    .zip(&l.slot_locs)
+                    .filter(|(owner, loc)| owner.is_none() && loc.is_some())
+                    .count()
+            };
+            if free == 0 {
+                continue;
+            }
+            let order = self.layer_expert_order(layer);
+            let mut ids = Vec::with_capacity(free);
+            for idx in order {
+                if self.states[idx].vram_slot.is_none() {
+                    ids.push(self.specs[idx].expert);
+                    if ids.len() == free {
+                        break;
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                self.ensure_experts_impl(layer, &ids, stream, false, false, true)?;
+                filled += ids.len();
+            }
+        }
+        Ok(filled)
+    }
+
     /// Make the selected experts resident in VRAM.  The stream must be the
     /// same stream used by the model's kernels.  The method synchronizes at
     /// the end so copy sources can be safely reused by the next layer.
@@ -2669,26 +3052,23 @@ impl ExpertWarehouse {
             // a layer table below, so the stream must be drained before the
             // host reuses the staging buffer or publishes the new addresses.
             queued_gpu_work = true;
-            let (slot, victim_opt) = {
-                let l = &self.layers[layer_pos];
-                if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
-                    (slot, None)
-                } else {
-                    let slot = self.choose_vram_victim(layer_pos, &selected_set).ok_or_else(|| {
-                        if self.cfg.freeze_placement {
-                            format!(
-                                "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
-                                self.layers[layer_pos].slot_capacity
-                            )
-                        } else {
-                            format!(
-                                "layer {layer}: no evictable VRAM slot (capacity {})",
-                                self.layers[layer_pos].slot_capacity
-                            )
-                        }
-                    })?;
-                    (slot, l.owner[slot])
-                }
+            let (slot, victim_opt) = if let Some(slot) = self.find_free_slot(layer_pos) {
+                (slot, None)
+            } else {
+                let slot = self.choose_vram_victim(layer_pos, &selected_set).ok_or_else(|| {
+                    if self.cfg.freeze_placement {
+                        format!(
+                            "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
+                            self.layers[layer_pos].slot_capacity
+                        )
+                    } else {
+                        format!(
+                            "layer {layer}: no evictable VRAM slot (capacity {})",
+                            self.layers[layer_pos].slot_capacity
+                        )
+                    }
+                })?;
+                (slot, self.layers[layer_pos].owner[slot])
             };
             let mut table_changes: Vec<(u32, u64)> = Vec::new();
             if let Some(victim) = victim_opt {
@@ -2890,26 +3270,23 @@ impl ExpertWarehouse {
                 self.stats.vram_hits += 1;
                 continue;
             }
-            let (slot, victim_opt) = {
-                let l = &self.layers[layer_pos];
-                if let Some(slot) = l.owner.iter().position(|o| o.is_none()) {
-                    (slot, None)
-                } else {
-                    let slot = self.choose_vram_victim(layer_pos, &vram_protected).ok_or_else(|| {
-                        if self.cfg.freeze_placement {
-                            format!(
-                                "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
-                                self.layers[layer_pos].slot_capacity
+            let (slot, victim_opt) = if let Some(slot) = self.find_free_slot(layer_pos) {
+                (slot, None)
+            } else {
+                let slot = self.choose_vram_victim(layer_pos, &vram_protected).ok_or_else(|| {
+                    if self.cfg.freeze_placement {
+                        format!(
+                            "layer {layer}: placement is frozen and all {} VRAM slots are occupied",
+                            self.layers[layer_pos].slot_capacity
                             )
                         } else {
                             format!(
-                                "layer {layer}: no evictable VRAM slot (capacity {})",
-                                self.layers[layer_pos].slot_capacity
-                            )
-                        }
-                    })?;
-                    (slot, l.owner[slot])
-                }
+                            "layer {layer}: no evictable VRAM slot (capacity {})",
+                            self.layers[layer_pos].slot_capacity
+                        )
+                    }
+                })?;
+                (slot, self.layers[layer_pos].owner[slot])
             };
             if let Some(victim) = victim_opt {
                 let victim_id = self.specs[victim].expert;
