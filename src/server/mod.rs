@@ -7,5 +7,7 @@
 
 pub mod engine;
 pub mod fake;
+pub mod http;
+pub mod openai;
 pub mod parser;
 pub mod template;
