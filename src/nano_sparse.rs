@@ -19,6 +19,7 @@ use crate::nano::config::{KvFormat, NanoConfig};
 use crate::nano::sparse::{
     PREFILTER_MAX_CANDIDATES, PREFILTER_MIN_CONTEXT, PREFILTER_STRIDE,
 };
+use crate::nano_profile;
 use half::f16;
 
 pub const SPARSE_KV_CHUNK: usize = 4096;
@@ -947,6 +948,7 @@ impl NanoSparseModel {
             ));
         }
 
+        nano_profile::span_begin("sparse_proj", stream);
         let q = self.quant_matmul(x, &l.q, t, n_head * kd, e, stream)?;
         let k = self.quant_matmul(x, &l.k, t, kd, e, stream)?;
         let v = self.quant_matmul(x, &l.v, t, vd, e, stream)?;
@@ -963,7 +965,10 @@ impl NanoSparseModel {
             cfg.layer_norm_eps,
             Some(stream),
         )?;
+        nano_profile::span_end(stream);
+        nano_profile::span_begin("sparse_cache", stream);
         cache.append_device(&k, &v, &idx_k, stream)?;
+        nano_profile::span_end(stream);
         if cache.tokens() != n_total {
             return Err("sparse cache did not advance by the requested tokens".into());
         }
@@ -977,6 +982,7 @@ impl NanoSparseModel {
         let mut idx_w = None;
         let mut scores = None;
         if compute_indexer {
+            nano_profile::span_begin("sparse_indexer", stream);
             let mut q_norm = DeviceBuf::<f32>::alloc(t * e)?;
             gpu::nano_sparse_layernorm_f32(
                 x,
@@ -1015,6 +1021,7 @@ impl NanoSparseModel {
             idx_q = Some(iq);
             idx_w = Some(iw);
             scores = Some(s);
+            nano_profile::span_end(stream);
         }
 
         let allowed_host: Option<Vec<i32>> = if t > 1 {
@@ -1072,6 +1079,7 @@ impl NanoSparseModel {
         };
 
         let mut _candidate_keys_keep: Option<DeviceBuf<u64>> = None;
+        nano_profile::span_begin("sparse_select", stream);
         if indexer_active {
             let scores_ref = scores.as_ref().ok_or("sparse top-k scores are missing")?;
             if first_pos + 1 > PREFILTER_MIN_CONTEXT {
@@ -1116,8 +1124,10 @@ impl NanoSparseModel {
                 Some(stream),
             )?;
         }
+        nano_profile::span_end(stream);
 
         let mut attn_out = DeviceBuf::<f32>::alloc(t * n_head * vd)?;
+        nano_profile::span_begin("sparse_attn_core", stream);
         gpu::nano_sparse_attention_f32(
             &q,
             &selected,
@@ -1133,6 +1143,8 @@ impl NanoSparseModel {
             self.attention_scale,
             Some(stream),
         )?;
+        nano_profile::span_end(stream);
+        nano_profile::span_begin("sparse_out", stream);
         let update = self.quant_matmul(
             &attn_out,
             &l.output,
@@ -1141,6 +1153,7 @@ impl NanoSparseModel {
             n_head * vd,
             stream,
         )?;
+        nano_profile::span_end(stream);
         let n_selected = match &selected_counts_host {
             Some(values) => values.clone(),
             None => vec![fixed_n_selected as i32],

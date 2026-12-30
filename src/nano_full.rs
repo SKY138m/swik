@@ -656,9 +656,13 @@ impl NanoFullModel {
             }
             if want_next || want_logits {
                 nano_profile::span_begin("head_logits", stream);
+                nano_profile::span_begin("output_logits", stream);
                 let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
+                nano_profile::span_end(stream);
                 if want_next {
+                    nano_profile::span_begin("argmax", stream);
                     gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
+                    nano_profile::span_end(stream);
                 }
                 nano_profile::span_end(stream);
                 if want_next {

@@ -1727,3 +1727,212 @@ can react to early noise.
 - The full suite includes 21 PCIe controller tests, 5 of them for the
   per-missed-count screening, 3% switch, outlier clamp, exploration and
   contention exclusion rules.
+
+## Single-token sparse attention and output head bounds
+
+### Result
+
+The single-token decode path was profiled before changing any kernel.  At
+5,723 actual expert slots the sparse-attention core took 0.189 ms/token and the
+output projection took 0.645 ms/token.  Against the 16.566 ms unprofiled replay
+token, those are 1.1% and 3.9%.  The sparse kernel is below the 2% threshold
+and was left unchanged.  The output head was evaluated with a two-stage read
+and was not adopted: with a 2-bit-value copy and the specified eight-bin upper
+bounds, no word could be proven unpickable.  In 512 measured hidden states all
+262,144 words survived the implementable certificate.  Even an oracle that
+already knew the exact maximum would still have to recompute 94.6-99.9% of the
+vocabulary, so it would not avoid the exact output read.  The 100,000-token
+check was not run, the sample is below the 1,000-5,000 hidden states targeted
+for this measurement, and no GPU copy or two-stage kernel was implemented.
+
+The percentages below use the 16.566 ms unprofiled token as the denominator;
+against the 13.854 ms GPU-group total the sparse core and output shares would
+be 1.4% and 4.7%.
+
+### Single-token profile
+
+The profile was measured with `--gpu-profile` on the 256-token English replay
+at 5,767 requested slots (5,723 actual).  The profiler starts after 8 tokens.
+`--gpu-profile` reports event groups, not per-kernel hardware times:
+`rocprofv3` is not installed on this PC.  The table below is the top-only view;
+the nested spans described below were added for this measurement.
+
+| Group | ms/token |
+| --- | ---: |
+| `gdp_attention` | 3.844 |
+| `moe_expert_up` | 1.806 |
+| `moe_expert_down` | 1.369 |
+| `sparse_attention` (all 8 layers) | 1.136 |
+| `moe_shared_expert` | 1.117 |
+| `head_logits` | 0.645 |
+| `dense_ffn` | 0.597 |
+| remaining groups | 3.340 |
+| **GPU groups total** | **13.854** |
+
+The profile wall was 19.673 ms/token with 5.819 ms of host gap, which is why
+the profile wall is not used as a speed number.  The unprofiled 256-token
+replay at 5,767 requested slots was 4.241/4.226/4.267 s in three runs
+(16.566 ms/token median, 60.36 tok/s); those runs had 5,767/5,735/5,727 actual
+slots.  The profile runs are slightly lower in slots and are not part of the
+throughput value.  After adding the nested spans (off by default), the same
+three-run check was 4.244/4.203/5.700 s (median 4.244 s, 60.32 tok/s); the last
+run was an outlier on the shared PC, and no speed change is claimed or needed
+because no decode kernel was changed.
+
+Nested `--gpu-profile` spans split the two candidate groups.  They add event
+pairs and raise the profile wall to 24.863 ms, so the nested numbers are only
+for attribution inside the groups, not for overall timing.
+
+| Nested span | ms/token | Note |
+| --- | ---: | --- |
+| `sparse_proj` | 0.652 | q, k, v and indexer-k projections; indexer-k norm |
+| `sparse_out` | 0.276 | sparse output projection |
+| `sparse_cache` | 0.070 | KV cache append |
+| `sparse_select` | 0.063 | top-k, prefilter and dense-index fill |
+| `sparse_attn_core` | 0.189 | `nano_sparse_attention_f32` only |
+| `sparse_indexer` | - | not active at 256 tokens |
+| `output_logits` | 0.645 | IQ4_XS output projection |
+| `argmax` | - | too small to appear in the printed group list |
+
+The suggested sparse score/V split applies to `sparse_attn_core`, whose
+0.189 ms/token is 1.1% of the token; even removing it entirely would be under
+the 2% threshold.  The whole `sparse_attention` group is 1.136 ms (6.9% of the
+token), but its projections, output, cache and selection are already separate
+matrix kernels or outside the suggested split; only the core is the split
+target.  The output projection is the only candidate above 2%.
+
+### Two-stage output head measurement
+
+`output.weight` is IQ4_XS with shape 3072 x 262144 and occupies 427,819,008
+bytes (408 MiB).  A two-bit-value copy was made in the existing Q2_0 layout
+(2-bit values with one f16 scale per 64 weights, 18 bytes per 64 weights):
+226,492,416 bytes (216 MiB).  Eight f32 bin norms per word add 8,388,608 bytes
+(8 MiB).  The copy plus bounds is 234,881,024 bytes (224 MiB, 54.9% of the
+output weights), or 112.6 expert slots at the measured 2,086,228 bytes/slot
+(11.205 GiB / 5,767 slots).
+
+The copy residual was measured over the full 262,144-word matrix.  Weight RMS
+is 0.016408 (first 4,096 rows); the Q2_0 residual RMS over the full matrix is
+0.006637 (0.404x the weight RMS).  The per-word residual L2 norm is 0.1918
+minimum, 0.3644 mean and 0.6634 maximum.  This is close to the best a
+four-level scalar quantizer can do on Gaussian weights: Lloyd-Max on N(0,1)
+has RMSE 0.3430 sigma, so an ideal 2-bit copy would still leave a
+0.343-sigma residual.  The copy format is therefore not the limiting part of
+the negative result.
+
+For each word `j` and bin `b` of 384 columns, let `r[j,b]` be the difference
+between the original and copy weights and `x[b]` the input values in that bin.
+The certificate used is
+
+`B[j] = sum_b ||r[j,b]||_2 * ||x[b]||_2`
+
+with the input values being the Q8_1-dequantized activations that the output
+kernel actually uses.  The bin norms were left unrounded (the most favourable
+case).  Rounding each bin norm up to an integer as the text literally says
+would make `B` about 287-503 on the first four English tokens, versus 19-31
+minimum and 37-59 mean here, and would not prune anything either.
+
+The measurement used 512 hidden states from actual `eval-tokens` runs: the
+256-token English replay, the first 128 tokens of a Korean question/answer
+sequence, and the first 128 tokens of a code sequence, with the exact logits
+from the same runs.  That is 134,217,728 word scores.  There were zero bound
+violations, with maximum absolute error 7.8569 and maximum `|error| / B`
+0.1828.  The approximate logits were computed offline with the copy weights
+and the same Q8_1 input; the exact side was the model's IQ4_XS output run.
+
+The implementable certificate compares each word with the approximate
+top word's lower bound, `approx_top - B_top`.  The minimum of
+`upper[j] - (approx_top - B_top)` was +16.466 over the three languages
+(+17.996 English, +39.641 Korean, +16.466 code) and the mean was +43.710 to
++57.794.  No word was pruned on any of the 512 states.
+
+If the exact maximum were already known, the oracle count of words with
+`approx[j] + B[j] >= max` is:
+
+| Case | Greedy survivors | Min-p survivors |
+| --- | ---: | ---: |
+| English, 256 tokens | 251,548.94 (95.96%) | 258,823.97 (98.74%) |
+| Korean, 128 tokens | 261,912.27 (99.91%) | 262,135.27 (99.997%) |
+| Code, 128 tokens | 247,886.20 (94.56%) | 257,693.54 (98.31%) |
+
+Min-p uses the model's default `temperature = 1.0`, `min_p = 0.005`,
+`top_p = 1.0`, `top_k = 0`, so its logit threshold is `max - 5.298`.  Even this
+oracle, which needs the exact maximum to begin with, leaves 94.6-99.9% of the
+vocabulary for exact recomputation; obtaining the maximum requires scoring
+those words anyway.
+
+The bound is large compared with the logits.  Per-token minimum `B` ranged
+from 16.08 to 31.44 across the sample; the per-word mean was typically 40-60
+and the largest bounds were about 107.  The top-1/top-2 gap averaged 3.0-4.4
+with a maximum of 19.37, and the approximate logit range averaged 27.3-33.5.
+The actual error never approached `B`: the maximum ratio was 0.1828.  The
+eight-bin Cauchy bound is about five times the largest error seen and roughly
+`||r|| * ||x||`; splitting the residual into more bins does not reduce its
+expected sum for a spread-out input.  This is why no word can be discarded.
+
+The 100,000-token check was not run.  The sample is 512 hidden states and
+134,217,728 word scores.  With zero words pruned, two-stage selection would
+recompute every word and return the full computation's result by construction,
+but that is a vacuous identity, not a 100,000-token measurement.  No GPU copy
+or two-stage kernel was implemented, so copy-construction cost and real kernel
+times after adoption are not measured; the kernel times above are unchanged.
+
+### Cost and hit rate
+
+The copy and bounds are 224 MiB.  At the measured 5,000-slot and 5,767-slot
+requests the model had 2.326 GiB and 0.961 GiB free VRAM, so the copy could fit
+without reducing the requested slot count in those configurations.  If the
+cache is filled to the VRAM limit, 224 MiB equals 112.6 slots.  Dropping 113
+slots (5,000 to 4,887) on the same 256-token replay changed VRAM hits from
+64,764/71,680 (90.35%) to 64,435/71,680 (89.89%), a loss of 0.46 percentage
+points.  This is the expected displacement cost, not a measurement of an
+implemented copy.
+
+The copy is 54.9% of the output weights, so even perfect pruning could remove
+at most 45.1% of the output read.  Applied to the 0.645 ms output projection
+that is 0.291 ms/token, or 1.8% of the 16.566 ms token, before subtracting the
+exact recomputation of survivors and the bounds kernel.  With no word pruned,
+the output path would read the copy and then the original for every word
+(632 MiB instead of 408 MiB, 1.55x) and runs two kernels, so it would be slower.
+The experiment was therefore not adopted and no output kernel was changed.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Kernel times before and after, and overall tok/s | **Not met as a speedup:** no decode kernel was changed.  The sparse core was 0.189 ms and skipped as below 2%; the output projection was 0.645 ms and evaluated but rejected.  The 256-token unprofiled median was 4.241 s (60.36 tok/s) before and 4.244 s (60.32 tok/s) after adding the profiling spans; no gain is claimed. |
+| Output head selected words match full computation on 100,000 tokens, with 0 bound violations | **Not met (100,000-token check not run):** 512 hidden states and 134,217,728 word scores had 0 bound violations, with maximum `|error| / B` 0.1828.  The implementable bound pruned no word, so a two-stage path would recompute all words and match by construction, but no two-stage kernel was implemented and this is not a 100,000-token measurement. |
+| Answers are bitwise the same | **Met for the compared scope:** only profiling spans changed; a 16-token eval with and without `--gpu-profile` produced identical SWIKLOG1 SHA-256.  No answer path or decode kernel changed, and the rejected two-stage path was not implemented. |
+
+### Limits
+
+- Only 512 hidden states were measured; the 100,000-token criterion was not
+  executed.  The states are one English sequence (256 tokens), one Korean
+  sequence (128) and one code sequence (128), not 512 independent samples.
+- The approximate scores were produced offline in f32 from Q2_0 copy weights
+  and Q8_1-dequantized input, not by a new GPU kernel.  Kernel rounding was not
+  part of the bound measurement; the observed error margin was over 5x, but a
+  production certificate would need an explicit f32 rounding term.
+- The bound uses exact L2 bin norms, not the literal integer ceiling; the
+  integer-ceiling variant is larger and cannot prune more.
+- The copy was not built on the GPU, and its startup construction cost and
+  memory allocation order were not measured.
+- The hit-rate number is a slot-displacement estimate.  It assumes the copy is
+  charged against expert slots, while the measured requests actually had enough
+  free VRAM to hold it without displacement.
+- The profile groups are event spans, not per-kernel DRAM counters.  Nested
+  spans raise the profiled wall and are used only for within-group attribution.
+- The sparse indexer was inactive at 256 tokens; the nested indexer span will
+  only appear at contexts above its top-k threshold.
+
+### Checks
+
+- `cargo test --release`: **150 passed, 0 failed, 2 ignored**.
+- `cargo test --release --no-default-features --lib`: **113 passed**.
+- `cargo build --release --bins`: succeeds.
+- The new profiling spans only execute when `--gpu-profile` is enabled; the
+  ordinary decode path is unchanged.  A pair of 16-token eval runs with and
+  without `--gpu-profile` produced identical logits; this bitwise answer
+  comparison covers 16 tokens, not the full replay sequences.
+- The output-head bound measurement had 0 violations in 134,217,728 word
+  scores; the largest `|exact - approx| / bound` ratio was 0.1828.
