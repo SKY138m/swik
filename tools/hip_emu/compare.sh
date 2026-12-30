@@ -19,6 +19,9 @@ tree() { # name revision
     fi
     rm -rf "$work/$1" && mv "$work/$1.new" "$work/$1"
     cp "$here/drive.rs" "$work/$1/src/bin/hip_emu_drive.rs"
+    # Revisions before the FP8 KV cache have no format to set.
+    grep -q "pub kv_format" "$work/$1/src/nano/config.rs" ||
+        sed -i '/cpu.cfg.kv_format/d' "$work/$1/src/bin/hip_emu_drive.rs"
 }
 build() {
     (cd "$work/$1" && HIPCC="$here/hipcc" HIP_ARCHS=gfx1201 CARGO_TARGET_DIR="$work/target_$1" \

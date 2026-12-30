@@ -33,7 +33,7 @@ Options:
   --ram-experts <GiB>         Override the RAM expert cap (default: min(
                               half RAM, available-4GiB, expert total))
   --ctx <n|32k|262k|1m>       Context length in tokens (default: 32768)
-  --kv <f16|fp8>              KV storage format (default: f16)
+  --kv <f16|fp8>              KV storage format (default: fp8, qwen4exp f16)
   --expert-map <path>         Write all (layer, expert) file offsets as TSV
   --json                      Print the complete plan as JSON
   --device <id>               HIP GPU device for the actual VRAM query (default: 0)
@@ -181,7 +181,11 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     };
     let vram_reserve_mib = vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
     let context_tokens = context_tokens.unwrap_or(DEFAULT_CONTEXT_TOKENS);
-    let kv_format = kv_format.unwrap_or(KvFormat::F16);
+    let kv_format = kv_format.unwrap_or(if architecture == "qwen4exp" {
+        KvFormat::F16
+    } else {
+        KvFormat::default()
+    });
     let ram_override = ram_experts_gib.map(gib_to_bytes);
 
     if architecture == "qwen4exp" {

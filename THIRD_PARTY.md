@@ -190,6 +190,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## 9. vLLM (FP8 KV cache format)
+
+- **Repository**: https://github.com/vllm-project/vllm (Apache-2.0)
+- **What was used**: the number format of its `fp8_ds_mla` cache for Mistral 5
+  (`vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py` and `indexer.py`,
+  read 2026-12-30): K, V and indexer keys as E4M3 with one power-of-two scale per
+  128 values, the smallest that keeps them within 448 → `hip/nano_sparse.hip` and
+  `src/nano/fp8.rs`. The byte layout and the code are swik's own.
+
 ## License scope
 
 The MIT license in [LICENSE](LICENSE) covers the swik source code and

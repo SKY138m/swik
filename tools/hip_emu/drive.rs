@@ -14,6 +14,11 @@ unsafe extern "C" {
     fn emu_counts(out: *mut i64);
 }
 
+/// `HIP_EMU_KV`, f16 unless set: revisions without FP8 know nothing else.
+fn kv_format() -> Result<KvFormat, String> {
+    KvFormat::parse(&std::env::var("HIP_EMU_KV").unwrap_or("f16".into()))
+}
+
 fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed;
     (0..n)
@@ -34,7 +39,7 @@ fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
     let (e, il) = (m.cfg.n_embd, 0);
     let mut out = Vec::new();
     let filled = |tokens: usize| -> Result<SparseKvCache, String> {
-        let mut kv = SparseKvCache::new(&m.cfg, 8192, KvFormat::F16, stream)?;
+        let mut kv = SparseKvCache::new(&m.cfg, 8192, kv_format()?, stream)?;
         let cache = kv.layer_mut(il).ok_or("layer 0 is not sparse")?;
         let rows = |width: usize, seed: u64| {
             DeviceBuf::from_slice(&noise(tokens * width, seed), Some(stream))
@@ -76,7 +81,8 @@ fn main() -> Result<(), String> {
         return Err("usage: hip_emu_drive MODEL OUT decode|ram|prompt|graph|overlap|sparse|verify".into());
     };
     let stream = GpuStream::new()?;
-    let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
+    let mut cpu = NanoCpuModel::open(std::path::Path::new(model))?;
+    cpu.cfg.kv_format = kv_format()?;
     let mut warehouse = WarehouseConfig::vram_only();
     if mode == "overlap" {
         warehouse.ram_limit_bytes = 2 << 30;

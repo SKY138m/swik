@@ -2,8 +2,9 @@
 //
 // The eight sparse-attention layers use one KV head with 256-wide K and V,
 // and a four-head lightning indexer with 128-wide keys.  KV rows are kept in
-// FP16 chunks of 4096 tokens.  A kernel receives a table of chunk addresses,
-// so the Rust host can append chunks lazily without copying existing rows.
+// chunks of 4096 tokens, as FP16 or as FP8 (see KvRows).  A kernel receives a
+// table of chunk addresses, so the Rust host can append chunks lazily without
+// copying existing rows.
 //
 // The decode kernels are laid out around memory latency.  A wave requests
 // many rows before it uses the first one, reads 16 bytes per lane, takes row
@@ -38,9 +39,11 @@ constexpr int32_t kIndexerHeads = 4;
 constexpr int32_t kTopK = 2048;
 constexpr int32_t kMaxQueries = 16;
 
+typedef uint32_t nsp_u2 __attribute__((ext_vector_type(2)));
 typedef uint32_t nsp_u4 __attribute__((ext_vector_type(4)));
 typedef float nsp_f2 __attribute__((ext_vector_type(2)));
 typedef float nsp_f4 __attribute__((ext_vector_type(4)));
+typedef int16_t nsp_s2 __attribute__((ext_vector_type(2)));
 typedef _Float16 nsp_h2 __attribute__((ext_vector_type(2)));
 typedef _Float16 nsp_h8 __attribute__((ext_vector_type(8)));
 
@@ -59,6 +62,56 @@ __device__ __forceinline__ uint64_t nsp_addr(const T* p) {
     return reinterpret_cast<uint64_t>(p);
 }
 
+// ---------------------------------------------------------------------------
+// Cache rows.  FP16 rows are plain halves.  In FP8, 128 neighboring values
+// share a power-of-two scale and are stored as E4M3 bytes (largest value 448).
+// A chunk then holds the rows of all its tokens, followed by one byte per
+// group: the f32 exponent field of 256 * scale.
+//
+// The bits of an E4M3 number, moved to the top of an FP16 mantissa and exponent,
+// read as a number that is 256 times too small, so one multiplication by
+// 256 * scale decodes a value.  That is exact, and the sums keep the order of the
+// FP16 code: an FP8 cache gives the bits of an FP16 cache that holds the rounded
+// values, as long as FP16 can hold them.
+// ---------------------------------------------------------------------------
+constexpr int32_t kGroup = 128;
+
+template <bool kFp8, int32_t kDim>
+struct KvRows {
+    static constexpr int32_t kBytes = kFp8 ? kDim : kDim * 2;
+    static constexpr int32_t kGroups = kDim / kGroup;
+
+    // Address of the first exponent byte of row `off` (FP8 only).
+    static __device__ __forceinline__ uint64_t exponents(
+        uint64_t chunk, uint32_t off, int32_t chunk_shift
+    ) {
+        return chunk + (static_cast<uint64_t>(kBytes) << chunk_shift) + off * kGroups;
+    }
+};
+
+// 256 * scale.  Exponent 255 marks a group with a NaN or an infinity: it gives
+// infinity here, so no value of the group decodes to a finite number.
+__device__ __forceinline__ float nsp_fp8_scale(uint32_t exponent) {
+    return __uint_as_float(exponent << 23);
+}
+
+// The E4M3 bytes at bits 8 and 24 as two halves, not yet scaled.  The other
+// bits of `v` do not matter.  The shift copies the sign into the top exponent
+// bit, which the mask clears.
+__device__ __forceinline__ nsp_h2 nsp_fp8_widen(uint32_t v) {
+    const nsp_s2 x = __builtin_bit_cast(nsp_s2, v) >> static_cast<int16_t>(1);
+    return __builtin_bit_cast(nsp_h2, __builtin_bit_cast(uint32_t, x) & 0xBF80BF80u);
+}
+
+__device__ __forceinline__ nsp_h8 nsp_fp8_decode(nsp_u2 v, float scale256) {
+    const _Float16 scale = static_cast<_Float16>(scale256);
+    const nsp_h2 a = nsp_fp8_widen(v.x << 8) * scale;
+    const nsp_h2 b = nsp_fp8_widen(v.x) * scale;
+    const nsp_h2 c = nsp_fp8_widen(v.y << 8) * scale;
+    const nsp_h2 d = nsp_fp8_widen(v.y) * scale;
+    return nsp_h8{a.x, b.x, a.y, b.y, c.x, d.x, c.y, d.y};
+}
+
 // Sum of the integers of all lanes; every lane gets it.
 __device__ __forceinline__ uint32_t nsp_wave_sum(uint32_t v) {
     int32_t s = sb32::sum8(static_cast<int32_t>(v));
@@ -73,6 +126,18 @@ __device__ __forceinline__ float nsp_wave_max(float v) {
     v = fmaxf(v, swap8f<4>(v));
     v = fmaxf(v, swap8f<2>(v));
     return fmaxf(v, swap8f<1>(v));
+}
+
+__device__ __forceinline__ uint32_t nsp_umax(uint32_t a, uint32_t b) {
+    return a > b ? a : b;
+}
+
+__device__ __forceinline__ uint32_t nsp_wave_max(uint32_t v) {
+    v = nsp_umax(v, swap16(v));
+    v = nsp_umax(v, swap_by8(v));
+    v = nsp_umax(v, sb32::swap8<4>(v));
+    v = nsp_umax(v, sb32::swap8<2>(v));
+    return nsp_umax(v, sb32::swap8<1>(v));
 }
 
 // Last lane of the lower half of this lane's 2 * kHalf group.
@@ -244,10 +309,33 @@ __global__ void __launch_bounds__(256) nano_sparse_layernorm_kernel(
     }
 }
 
-// Convert one token's K/V/indexer-key rows to FP16 and write them into the
-// chunk selected by the absolute token position.  With norm weights the
-// indexer key arrives raw and is normalized here, which saves a launch.
-template <bool kNormKey>
+// Exponent byte of a group whose largest |x| has the bits `amax`: the smallest
+// power of two that keeps |x| / scale within 448.  448 is 1.75 * 2^8, so the
+// exponent of `amax` goes up by one when its mantissa is above 1.75.
+__device__ __forceinline__ uint32_t nsp_fp8_exponent(uint32_t amax) {
+    const uint32_t e = (amax + 0x1FFFFFu) >> 23;
+    // Below 2^-119 the group is stored as zeros, with any scale.
+    return e < 8 ? 127u : e > 255 ? 255u : e;
+}
+
+// x / scale as E4M3, rounded to nearest, ties to even.
+__device__ __forceinline__ uint8_t nsp_fp8_encode(float x, uint32_t exponent) {
+    const float y = fabsf(x) * __uint_as_float((262u - exponent) << 23);
+    uint32_t code;
+    if (y < 0x1p-6f) {
+        code = static_cast<uint32_t>(rintf(y * 512.0f));
+    } else {
+        const uint32_t u = __float_as_uint(y);
+        code = ((u + 0x7FFFFu + ((u >> 20) & 1u)) >> 20) - 960u;
+        code = code < 0x7Eu ? code : 0x7Eu;
+    }
+    return static_cast<uint8_t>(((__float_as_uint(x) >> 24) & 0x80u) | code);
+}
+
+// Convert one token's K/V/indexer-key rows to the cache format and write them
+// into the chunk selected by the absolute token position.  With norm weights
+// the indexer key arrives raw and is normalized here, which saves a launch.
+template <bool kNormKey, bool kFp8>
 __global__ void __launch_bounds__(256) nano_sparse_store_kv_kernel(
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -275,29 +363,68 @@ __global__ void __launch_bounds__(256) nano_sparse_store_kv_kernel(
 
     const float kv = k[static_cast<size_t>(local_token) * kKeyDim + tid];
     const float vv = v[static_cast<size_t>(local_token) * kValDim + tid];
-    __half* k_dst = reinterpret_cast<__half*>(k_table[chunk]) +
-                    static_cast<size_t>(off) * kKeyDim;
-    __half* v_dst = reinterpret_cast<__half*>(v_table[chunk]) +
-                    static_cast<size_t>(off) * kValDim;
-    __half* idx_dst = reinterpret_cast<__half*>(idx_table[chunk]) +
-                      static_cast<size_t>(off) * kIdxDim;
-    k_dst[tid] = __float2half_rn(kv);
-    v_dst[tid] = __float2half_rn(vv);
-
     const float* idx_row = idx_k + static_cast<size_t>(local_token) * kIdxDim;
+    float iv = 0.0f;
     if constexpr (kNormKey) {
         __shared__ double s_red[kNormBlock];
         float y[1];
         nsp_layernorm_row<1>(idx_row, norm_w, norm_b, kIdxDim, eps, s_red, y);
         if (tid < kIdxDim) {
-            idx_dst[tid] = __float2half_rn(y[0]);
+            iv = y[0];
             if (idx_out != nullptr) {
-                idx_out[static_cast<size_t>(local_token) * kIdxDim + tid] = y[0];
+                idx_out[static_cast<size_t>(local_token) * kIdxDim + tid] = iv;
+            }
+        }
+    } else if (tid < kIdxDim) {
+        iv = idx_row[tid];
+    }
+
+    if constexpr (kFp8) {
+        // Threads 0 .. 127 own the first group of K and V and the indexer key,
+        // the others the second group of K and V.
+        static_assert(kGroup == 128 && kIdxDim == kGroup);
+        const float x[3] = {kv, vv, iv};
+        const uint64_t rows[3] = {k_table[chunk], v_table[chunk], idx_table[chunk]};
+        const int32_t group = tid >> 7;
+        __shared__ uint32_t s_amax[3][8];
+        // Compared as integers, a NaN is above every number.
+#pragma unroll
+        for (int32_t r = 0; r < 3; ++r) {
+            const uint32_t m = nsp_wave_max(__float_as_uint(fabsf(x[r])));
+            if ((tid & 31) == 0) {
+                s_amax[r][tid >> 5] = m;
+            }
+        }
+        lds_barrier();
+#pragma unroll
+        for (int32_t r = 0; r < 3; ++r) {
+            if (r == 2 && group > 0) {
+                break;
+            }
+            const uint32_t* m = &s_amax[r][group * 4];
+            const uint32_t e = nsp_fp8_exponent(
+                nsp_umax(nsp_umax(m[0], m[1]), nsp_umax(m[2], m[3])));
+            const int32_t dim = r == 2 ? kIdxDim : kKeyDim;
+            uint8_t* dst = reinterpret_cast<uint8_t*>(rows[r]);
+            dst[static_cast<size_t>(off) * dim + tid] = nsp_fp8_encode(x[r], e);
+            if ((tid & 127) == 0) {
+                const uint64_t to =
+                    r == 2 ? KvRows<true, kIdxDim>::exponents(rows[r], off, chunk_shift)
+                           : KvRows<true, kKeyDim>::exponents(rows[r], off, chunk_shift);
+                reinterpret_cast<uint8_t*>(to)[group] = static_cast<uint8_t>(e);
             }
         }
     } else {
+        __half* k_dst = reinterpret_cast<__half*>(k_table[chunk]) +
+                        static_cast<size_t>(off) * kKeyDim;
+        __half* v_dst = reinterpret_cast<__half*>(v_table[chunk]) +
+                        static_cast<size_t>(off) * kValDim;
+        __half* idx_dst = reinterpret_cast<__half*>(idx_table[chunk]) +
+                          static_cast<size_t>(off) * kIdxDim;
+        k_dst[tid] = __float2half_rn(kv);
+        v_dst[tid] = __float2half_rn(vv);
         if (tid < kIdxDim) {
-            idx_dst[tid] = __float2half_rn(idx_row[tid]);
+            idx_dst[tid] = __float2half_rn(iv);
         }
     }
 }
@@ -575,7 +702,7 @@ __global__ void __launch_bounds__(1024) nano_sparse_topk_kernel(
 
 // ---------------------------------------------------------------------------
 // Cell scores.  A quad of lanes owns one cache row; each lane holds eight
-// neighboring dimensions of every 32-wide step, read as one 16-byte load.
+// neighboring dimensions of every 32-wide step, read as one load.
 // ---------------------------------------------------------------------------
 
 // Sum of 32 partial products in the order 16, 8, 4, 2, 1.  Lane p of a quad
@@ -601,6 +728,7 @@ constexpr int32_t kScanBlock = 256;
 constexpr int32_t kScanKeys = 256;  // keys of one round
 constexpr int32_t kScanRows = 4;    // keys per quad and round
 
+template <bool kFp8>
 __global__ void __launch_bounds__(256) nano_sparse_indexer_scores_kernel(
     const float* __restrict__ q,
     const float* __restrict__ weights,
@@ -637,17 +765,39 @@ __global__ void __launch_bounds__(256) nano_sparse_indexer_scores_kernel(
         if (base >= n_total) {
             break;
         }
+        using Rows = KvRows<kFp8, kIdxDim>;
         const uint64_t chunk = idx_table[base >> chunk_shift];
+        const uint32_t off = (base & ((1 << chunk_shift) - 1)) + quad;
         const uint64_t addr =
-            chunk +
-            static_cast<uint64_t>(base & ((1 << chunk_shift) - 1)) * (kIdxDim * 2) +
-            quad * (kIdxDim * 2) + part * 16;
+            chunk + static_cast<uint64_t>(off) * Rows::kBytes + part * (Rows::kBytes / 16);
         nsp_h8 key[kScanRows][4];
+        if constexpr (kFp8) {
+            const uint64_t exponents = Rows::exponents(chunk, off, chunk_shift);
+            nsp_u2 raw[kScanRows][4];
+            uint32_t e[kScanRows];
 #pragma unroll
-        for (int32_t u = 0; u < kScanRows; ++u) {
+            for (int32_t u = 0; u < kScanRows; ++u) {
+                e[u] = nsp_load<uint8_t>(exponents + u * 8);
 #pragma unroll
-            for (int32_t j = 0; j < 4; ++j) {
-                key[u][j] = nsp_load<nsp_h8>(addr + u * 8 * (kIdxDim * 2) + j * 64);
+                for (int32_t j = 0; j < 4; ++j) {
+                    raw[u][j] = nsp_load<nsp_u2>(addr + u * 8 * kIdxDim + j * 32);
+                }
+            }
+#pragma unroll
+            for (int32_t u = 0; u < kScanRows; ++u) {
+                const float scale = nsp_fp8_scale(e[u]);
+#pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    key[u][j] = nsp_fp8_decode(raw[u][j], scale);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int32_t u = 0; u < kScanRows; ++u) {
+#pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    key[u][j] = nsp_load<nsp_h8>(addr + u * 8 * (kIdxDim * 2) + j * 64);
+                }
             }
         }
 
@@ -738,6 +888,9 @@ __global__ void __launch_bounds__(256) nano_sparse_fill_indices_kernel(
 //      63 loads outstanding).
 //
 // Null `indices` means cells 0 .. n - 1 (context not above the top-k).
+//
+// FP8 rows need their exponent bytes too.  A row has two of them, and they
+// travel in the top 16 bits of its address, which are zero for GPU memory.
 // ---------------------------------------------------------------------------
 constexpr int32_t kAttnBlock = 512;
 constexpr int32_t kAttnWaves = kAttnBlock / 32;
@@ -759,7 +912,10 @@ __device__ __forceinline__ void nsp_keep(uint32_t v) {
 #endif
 }
 
+constexpr uint64_t kAddressMask = (1ull << 48) - 1;
+
 // Requests kValueBatch V rows; each lane takes two neighboring dimensions.
+template <bool kFp8>
 __device__ __forceinline__ void nsp_load_values(
     const uint64_t* s_addr,
     int32_t batch,
@@ -768,43 +924,71 @@ __device__ __forceinline__ void nsp_load_values(
 ) {
 #pragma unroll
     for (int32_t i = 0; i < kValueBatch; ++i) {
-        v[i] = nsp_load<uint32_t>(s_addr[batch * kValueBatch + i] + byte_offset);
+        const uint64_t row = s_addr[batch * kValueBatch + i];
+        if constexpr (kFp8) {
+            v[i] = nsp_load<uint16_t>((row & kAddressMask) + byte_offset);
+        } else {
+            v[i] = nsp_load<uint32_t>(row + byte_offset);
+        }
     }
 }
 
-template <int32_t kHeads>
+// Adds kCells cells from cell `first` on.  `group` is the scale group of the
+// lane's two dimensions.  An FP8 scale goes to p instead of both values: a power
+// of two gives the same product either way.
+template <int32_t kHeads, bool kFp8, int32_t kCells>
 __device__ __forceinline__ void nsp_add_values(
     const float (*s_p)[kCellSlots],
-    int32_t batch,
+    const uint64_t* s_addr,
+    int32_t group,
+    int32_t first,
     int32_t n,
-    const uint32_t (&v)[kValueBatch],
+    bool full,
+    const uint32_t* v,
     float (&acc)[kHeads][2]
 ) {
-    const int32_t first = batch * kValueBatch;
-    const bool full = first + kValueBatch <= n;
+    nsp_h2 value[kCells];
+    float scale[kCells];
+#pragma unroll
+    for (int32_t i = 0; i < kCells; ++i) {
+        if constexpr (kFp8) {
+            // The exponents are bytes 2 and 3 of the upper address word.  The
+            // rotation moves this group's byte to the exponent field.
+            const uint32_t e = reinterpret_cast<const uint32_t*>(s_addr + first + i)[1];
+            const uint32_t turn = group == 0 ? 25 : 1;
+            scale[i] = __uint_as_float(
+                ((e >> turn) | (e << (32 - turn))) & 0x7F800000u);
+            // Bytes 0 and 1 go to bytes 1 and 3.
+            value[i] = nsp_fp8_widen(__builtin_amdgcn_perm(0u, v[i], 0x010C000Cu));
+        } else {
+            value[i] = __builtin_bit_cast(nsp_h2, v[i]);
+        }
+    }
 #pragma unroll
     for (int32_t h = 0; h < kHeads; ++h) {
-        nsp_f4 p[kValueBatch / 4];
+        nsp_f4 p[kCells / 4];
 #pragma unroll
-        for (int32_t i = 0; i < kValueBatch / 4; ++i) {
+        for (int32_t i = 0; i < kCells / 4; ++i) {
             p[i] = *reinterpret_cast<const nsp_f4*>(&s_p[h][first + 4 * i]);
+            if constexpr (kFp8) {
+                p[i] *= nsp_f4{scale[4 * i], scale[4 * i + 1], scale[4 * i + 2],
+                               scale[4 * i + 3]};
+            }
         }
         float a = acc[h][0];
         float b = acc[h][1];
         if (full) {
 #pragma unroll
-            for (int32_t i = 0; i < kValueBatch; ++i) {
-                const nsp_h2 x = __builtin_bit_cast(nsp_h2, v[i]);
-                a = fmaf(p[i >> 2][i & 3], static_cast<float>(x[0]), a);
-                b = fmaf(p[i >> 2][i & 3], static_cast<float>(x[1]), b);
+            for (int32_t i = 0; i < kCells; ++i) {
+                a = fmaf(p[i >> 2][i & 3], static_cast<float>(value[i][0]), a);
+                b = fmaf(p[i >> 2][i & 3], static_cast<float>(value[i][1]), b);
             }
         } else {
 #pragma unroll
-            for (int32_t i = 0; i < kValueBatch; ++i) {
-                const nsp_h2 x = __builtin_bit_cast(nsp_h2, v[i]);
+            for (int32_t i = 0; i < kCells; ++i) {
                 const bool valid = first + i < n;
-                a = valid ? fmaf(p[i >> 2][i & 3], static_cast<float>(x[0]), a) : a;
-                b = valid ? fmaf(p[i >> 2][i & 3], static_cast<float>(x[1]), b) : b;
+                a = valid ? fmaf(p[i >> 2][i & 3], static_cast<float>(value[i][0]), a) : a;
+                b = valid ? fmaf(p[i >> 2][i & 3], static_cast<float>(value[i][1]), b) : b;
             }
         }
         acc[h][0] = a;
@@ -812,7 +996,28 @@ __device__ __forceinline__ void nsp_add_values(
     }
 }
 
-template <int32_t kHeads>
+template <int32_t kHeads, bool kFp8>
+__device__ __forceinline__ void nsp_add_batch(
+    const float (*s_p)[kCellSlots],
+    const uint64_t* s_addr,
+    int32_t group,
+    int32_t batch,
+    int32_t n,
+    const uint32_t (&v)[kValueBatch],
+    float (&acc)[kHeads][2]
+) {
+    // Decoded FP8 values and their scales need registers of their own.
+    constexpr int32_t kCells = kFp8 ? 16 : kValueBatch;
+    const int32_t first = batch * kValueBatch;
+    const bool full = first + kValueBatch <= n;
+#pragma unroll
+    for (int32_t c = 0; c < kValueBatch; c += kCells) {
+        nsp_add_values<kHeads, kFp8, kCells>(
+            s_p, s_addr, group, first + c, n, full, v + c, acc);
+    }
+}
+
+template <int32_t kHeads, bool kFp8>
 __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
     const float* __restrict__ q,
     const uint32_t* __restrict__ indices,
@@ -826,6 +1031,8 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
     int32_t chunk_shift,
     float scale
 ) {
+    static_assert(kKeyDim == kValDim);
+    using Rows = KvRows<kFp8, kKeyDim>;
     const int32_t qid = blockIdx.y;
     const int32_t tid = threadIdx.x;
     const int32_t lane = tid & 31;
@@ -885,13 +1092,28 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
             k_row[i] = k_table[cell[i] >> chunk_shift];
             v_row[i] = v_table[cell[i] >> chunk_shift];
         }
+        if constexpr (kFp8) {
+            uint32_t k_exp[kSteps];
+            uint32_t v_exp[kSteps];
+#pragma unroll
+            for (int32_t i = 0; i < kSteps; ++i) {
+                const uint32_t off = cell[i] & mask;
+                k_exp[i] = nsp_load<uint16_t>(Rows::exponents(k_row[i], off, chunk_shift));
+                v_exp[i] = nsp_load<uint16_t>(Rows::exponents(v_row[i], off, chunk_shift));
+            }
+#pragma unroll
+            for (int32_t i = 0; i < kSteps; ++i) {
+                k_row[i] |= static_cast<uint64_t>(k_exp[i]) << 48;
+                v_row[i] |= static_cast<uint64_t>(v_exp[i]) << 48;
+            }
+        }
 #pragma unroll
         for (int32_t i = 0; i < kSteps; ++i) {
             const int32_t s = tid + i * kAttnBlock;
             if (s < slots) {
-                s_v[s] = v_row[i] + (cell[i] & mask) * (kValDim * 2);
+                s_v[s] = v_row[i] + (cell[i] & mask) * Rows::kBytes;
                 if (s < kTopK) {
-                    s_k[s] = k_row[i] + (cell[i] & mask) * (kKeyDim * 2);
+                    s_k[s] = k_row[i] + (cell[i] & mask) * Rows::kBytes;
                 }
             }
         }
@@ -905,7 +1127,8 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
     // until the K loop is done.
     uint32_t touched[kTouches];
     {
-        const int32_t lines = n * (2 * kKeyDim * 2 / kLineBytes);
+        constexpr uint32_t kRowLines = Rows::kBytes / kLineBytes;
+        const int32_t lines = n * (2 * kRowLines);
         const int32_t first = tid * gridDim.x + blockIdx.x;
         const int32_t stride = kAttnBlock * gridDim.x;
 #pragma unroll
@@ -913,11 +1136,14 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
             const int32_t line = first + i * stride;
             touched[i] = 0;
             if (line < lines) {
-                const int32_t in_table = line < lines / 2 ? line : line - lines / 2;
-                const int32_t row = in_table >> 2;
-                const uint64_t addr = line < lines / 2 ? s_k[row] : s_v[row];
+                const uint32_t in_table = line < lines / 2 ? line : line - lines / 2;
+                const uint32_t row = in_table / kRowLines;
+                uint64_t addr = line < lines / 2 ? s_k[row] : s_v[row];
+                if constexpr (kFp8) {
+                    addr &= kAddressMask;
+                }
                 touched[i] = nsp_load<uint32_t>(
-                    addr + (in_table & 3) * kLineBytes);
+                    addr + (in_table % kRowLines) * kLineBytes);
             }
         }
     }
@@ -933,12 +1159,36 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
         }
         for (int32_t base = wave * 16; base < n; base += kScoreCells) {
             nsp_h8 key[2][8];
+            if constexpr (kFp8) {
+                nsp_u2 raw[2][8];
+                uint32_t e[2];
 #pragma unroll
-            for (int32_t u = 0; u < 2; ++u) {
-                const uint64_t addr = s_k[base + quad + 8 * u] + part * 16;
+                for (int32_t u = 0; u < 2; ++u) {
+                    const uint64_t row = s_k[base + quad + 8 * u];
+                    e[u] = static_cast<uint32_t>(row >> 48);
 #pragma unroll
-                for (int32_t j = 0; j < 8; ++j) {
-                    key[u][j] = nsp_load<nsp_h8>(addr + j * 64);
+                    for (int32_t j = 0; j < 8; ++j) {
+                        raw[u][j] = nsp_load<nsp_u2>(
+                            (row & kAddressMask) + part * 8 + j * 32);
+                    }
+                }
+#pragma unroll
+                for (int32_t u = 0; u < 2; ++u) {
+                    const float scale[2] = {
+                        nsp_fp8_scale(e[u] & 0xFFu), nsp_fp8_scale(e[u] >> 8)};
+#pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        key[u][j] = nsp_fp8_decode(raw[u][j], scale[j >> 2]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int32_t u = 0; u < 2; ++u) {
+                    const uint64_t addr = s_k[base + quad + 8 * u] + part * 16;
+#pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        key[u][j] = nsp_load<nsp_h8>(addr + j * 64);
+                    }
                 }
             }
             // Not unrolled: one head's 64 query values fit beside the keys, two
@@ -1030,7 +1280,8 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
     }
     static_assert(kValueWaves * 32 * 2 == kValDim);
     const int32_t dim = tid * 2;
-    const int32_t byte_offset = dim * 2;
+    const int32_t byte_offset = kFp8 ? dim : dim * 2;
+    const int32_t group = dim / kGroup;
     const int32_t batches = (n + kValueBatch - 1) / kValueBatch;
     float acc[kHeads][2];
 #pragma unroll
@@ -1040,14 +1291,14 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
     }
     uint32_t v0[kValueBatch];
     uint32_t v1[kValueBatch];
-    nsp_load_values(s_v, 0, byte_offset, v0);
-    if (batches > 1) nsp_load_values(s_v, 1, byte_offset, v1);
+    nsp_load_values<kFp8>(s_v, 0, byte_offset, v0);
+    if (batches > 1) nsp_load_values<kFp8>(s_v, 1, byte_offset, v1);
     for (int32_t b = 0; b < batches; b += 2) {
-        nsp_add_values<kHeads>(s_p, b, n, v0, acc);
-        if (b + 2 < batches) nsp_load_values(s_v, b + 2, byte_offset, v0);
+        nsp_add_batch<kHeads, kFp8>(s_p, s_v, group, b, n, v0, acc);
+        if (b + 2 < batches) nsp_load_values<kFp8>(s_v, b + 2, byte_offset, v0);
         if (b + 1 >= batches) break;
-        nsp_add_values<kHeads>(s_p, b + 1, n, v1, acc);
-        if (b + 3 < batches) nsp_load_values(s_v, b + 3, byte_offset, v1);
+        nsp_add_batch<kHeads, kFp8>(s_p, s_v, group, b + 1, n, v1, acc);
+        if (b + 3 < batches) nsp_load_values<kFp8>(s_v, b + 3, byte_offset, v1);
     }
 #pragma unroll
     for (int32_t h = 0; h < kHeads; ++h) {
@@ -1063,8 +1314,8 @@ __global__ void __launch_bounds__(512) nano_sparse_attention_kernel(
 // heads in one 16x16 WMMA tile.  A 32-cell tile is scored by q.k WMMA, an
 // online softmax produces p, and p.v WMMA accumulates the output.  q and p are
 // split into FP16 hi+lo parts so the result keeps about 22 bits; K/V are the
-// cache's existing FP16 rows.  The selected-cell list and the K/V tables are
-// read only.
+// cache's rows, decoded to FP16 if they are FP8.  The selected-cell list and the
+// K/V tables are read only.
 constexpr int32_t kPromptCells = 32;
 typedef _Float16 nano_pa_h8_t __attribute__((ext_vector_type(8)));
 typedef float nano_pa_f8_t __attribute__((ext_vector_type(8)));
@@ -1093,6 +1344,7 @@ __device__ __forceinline__ nano_pa_f8_t nano_pa_wmma(
 #endif
 }
 
+template <bool kFp8>
 __global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
     const float* __restrict__ q,
     const uint32_t* __restrict__ indices,
@@ -1113,6 +1365,7 @@ __global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
     const int32_t col16 = lane & 15;
     const int32_t half = lane >> 4;
     const int32_t dim0 = warp * 64;
+    using Rows = KvRows<kFp8, kKeyDim>;
     int32_t n = n_selected[qi];
     if (n > top_k) {
         n = top_k;
@@ -1189,12 +1442,31 @@ __global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
             nsp_u4* dst = reinterpret_cast<nsp_u4*>(&S.v[warp][lane][0]);
             if (valid) {
                 const uint32_t cell = ids[lane];
+                const uint64_t chunk = v_table[cell >> chunk_shift];
+                const uint32_t off = cell & ((1u << chunk_shift) - 1u);
                 const uint64_t src =
-                    v_table[cell >> chunk_shift] +
-                    (cell & ((1u << chunk_shift) - 1u)) * 512u + dim0 * 2;
+                    chunk + off * Rows::kBytes + dim0 * (Rows::kBytes / kValDim);
+                if constexpr (kFp8) {
+                    const uint32_t e = nsp_load<uint8_t>(
+                        Rows::exponents(chunk, off, chunk_shift) + dim0 / kGroup);
+                    nsp_u4 raw[4];
 #pragma unroll
-                for (int32_t j = 0; j < 8; ++j) {
-                    dst[j] = nsp_load<nsp_u4>(src + j * 16);
+                    for (int32_t j = 0; j < 4; ++j) {
+                        raw[j] = nsp_load<nsp_u4>(src + j * 16);
+                    }
+                    const float scale = nsp_fp8_scale(e);
+#pragma unroll
+                    for (int32_t j = 0; j < 4; ++j) {
+                        dst[2 * j] = __builtin_bit_cast(
+                            nsp_u4, nsp_fp8_decode(raw[j].xy, scale));
+                        dst[2 * j + 1] = __builtin_bit_cast(
+                            nsp_u4, nsp_fp8_decode(raw[j].zw, scale));
+                    }
+                } else {
+#pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        dst[j] = nsp_load<nsp_u4>(src + j * 16);
+                    }
                 }
             } else {
                 const nsp_u4 zero = {0, 0, 0, 0};
@@ -1212,16 +1484,28 @@ __global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
             const int32_t c = c0 + nt * 16 + col16;
             const bool valid = c < n;
             uint64_t krow = 0;
+            uint32_t e = 0;
             if (valid) {
                 const uint32_t cell = indices[static_cast<size_t>(qi) * index_stride + c];
-                krow = k_table[cell >> chunk_shift] +
-                       (cell & ((1u << chunk_shift) - 1u)) * 512u + dim0 * 2;
+                const uint64_t chunk = k_table[cell >> chunk_shift];
+                const uint32_t off = cell & ((1u << chunk_shift) - 1u);
+                krow = chunk + off * Rows::kBytes + dim0 * (Rows::kBytes / kKeyDim);
+                if constexpr (kFp8) {
+                    e = nsp_load<uint8_t>(
+                        Rows::exponents(chunk, off, chunk_shift) + dim0 / kGroup);
+                }
             }
 #pragma unroll
             for (int32_t kk = 0; kk < 4; ++kk) {
                 nano_pa_h8_t kv;
                 if (valid) {
-                    kv = nsp_load<nano_pa_h8_t>(krow + kk * 32 + half * 16);
+                    if constexpr (kFp8) {
+                        kv = nsp_fp8_decode(
+                            nsp_load<nsp_u2>(krow + kk * 16 + half * 8),
+                            nsp_fp8_scale(e));
+                    } else {
+                        kv = nsp_load<nano_pa_h8_t>(krow + kk * 32 + half * 16);
+                    }
                 } else {
 #pragma unroll
                     for (int32_t i = 0; i < 8; ++i) {
@@ -1355,7 +1639,7 @@ __global__ __launch_bounds__(128) void nano_sparse_prompt_attention_wmma_kernel(
 // keys (eight 16-key WMMA tiles); four waves own the four indexer heads, so
 // the same staged FP16 key tile feeds all heads.  Scores have the exact
 // reLU-per-head-weighted-sum form of the scalar indexer; q is split into FP16
-// hi+lo parts and the FP16 indexer-key cache is read as is.
+// hi+lo parts, and FP8 keys are decoded to FP16 when they are staged.
 struct alignas(16) NanoIndexerPromptSmem {
     float part[4][16][17];
     float w[16][4];
@@ -1363,6 +1647,7 @@ struct alignas(16) NanoIndexerPromptSmem {
     float qmax[4];
 };
 
+template <bool kFp8>
 __global__ __launch_bounds__(128) void nano_sparse_indexer_scores_prompt_wmma_kernel(
     const float* __restrict__ iq,
     const float* __restrict__ iw,
@@ -1441,12 +1726,22 @@ __global__ __launch_bounds__(128) void nano_sparse_indexer_scores_prompt_wmma_ke
             nsp_u4 v0 = {0, 0, 0, 0};
             nsp_u4 v1 = {0, 0, 0, 0};
             if (gkey < n_total) {
-                const uint64_t src =
-                    idx_table[gkey >> chunk_shift] +
-                    static_cast<uint64_t>(gkey & ((1 << chunk_shift) - 1)) * 256 +
-                    part * 32;
-                v0 = nsp_load<nsp_u4>(src);
-                v1 = nsp_load<nsp_u4>(src + 16);
+                using Rows = KvRows<kFp8, kIdxDim>;
+                const uint64_t chunk = idx_table[gkey >> chunk_shift];
+                const uint32_t off = gkey & ((1 << chunk_shift) - 1);
+                const uint64_t src = chunk +
+                    static_cast<uint64_t>(off) * Rows::kBytes + part * (Rows::kBytes / 8);
+                if constexpr (kFp8) {
+                    const uint32_t e = nsp_load<uint8_t>(
+                        Rows::exponents(chunk, off, chunk_shift));
+                    const nsp_u4 raw = nsp_load<nsp_u4>(src);
+                    const float scale = nsp_fp8_scale(e);
+                    v0 = __builtin_bit_cast(nsp_u4, nsp_fp8_decode(raw.xy, scale));
+                    v1 = __builtin_bit_cast(nsp_u4, nsp_fp8_decode(raw.zw, scale));
+                } else {
+                    v0 = nsp_load<nsp_u4>(src);
+                    v1 = nsp_load<nsp_u4>(src + 16);
+                }
             }
             dst[0] = v0;
             dst[1] = v1;
@@ -1545,7 +1840,7 @@ int32_t my_hip_nano_sparse_layernorm_f32(
         x, weight, bias, out, nullptr, rows, n, eps, stream);
 }
 
-int32_t my_hip_nano_sparse_norm_store_kv_f16(
+int32_t my_hip_nano_sparse_norm_store_kv(
     const float* k,
     const float* v,
     const float* idx_k_raw,
@@ -1558,6 +1853,7 @@ int32_t my_hip_nano_sparse_norm_store_kv_f16(
     int32_t token_start,
     int32_t t,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float   eps,
     void*   stream
 ) {
@@ -1566,8 +1862,10 @@ int32_t my_hip_nano_sparse_norm_store_kv_f16(
         norm_w == nullptr || norm_b == nullptr) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
+    auto* kernel = kv_fp8 != 0 ? nano_sparse_store_kv_kernel<true, true>
+                               : nano_sparse_store_kv_kernel<true, false>;
     hipLaunchKernelGGL(
-        nano_sparse_store_kv_kernel<true>,
+        kernel,
         dim3(t), dim3(kNormBlock), 0, static_cast<hipStream_t>(stream),
         k, v, idx_k_raw, norm_w, norm_b, k_table, v_table, idx_table, idx_out,
         token_start, t, shift, eps
@@ -1575,7 +1873,7 @@ int32_t my_hip_nano_sparse_norm_store_kv_f16(
     return static_cast<int32_t>(hipGetLastError());
 }
 
-int32_t my_hip_nano_sparse_store_kv_f16(
+int32_t my_hip_nano_sparse_store_kv(
     const float* k,
     const float* v,
     const float* idx_k,
@@ -1585,6 +1883,7 @@ int32_t my_hip_nano_sparse_store_kv_f16(
     int32_t token_start,
     int32_t t,
     int32_t chunk_size,
+    int32_t kv_fp8,
     void*   stream
 ) {
     const int32_t shift = chunk_shift_of(chunk_size);
@@ -1593,8 +1892,10 @@ int32_t my_hip_nano_sparse_store_kv_f16(
     }
     const float* none = nullptr;
     float* no_out = nullptr;
+    auto* kernel = kv_fp8 != 0 ? nano_sparse_store_kv_kernel<false, true>
+                               : nano_sparse_store_kv_kernel<false, false>;
     hipLaunchKernelGGL(
-        nano_sparse_store_kv_kernel<false>,
+        kernel,
         dim3(t), dim3(kNormBlock), 0, static_cast<hipStream_t>(stream),
         k, v, idx_k, none, none, k_table, v_table, idx_table, no_out,
         token_start, t, shift, 0.0f
@@ -1664,6 +1965,7 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float weight_scale,
     void* stream
 ) {
@@ -1677,7 +1979,8 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
     const int32_t steps = (n_total + kScanKeys - 1) / kScanKeys;
     const int32_t rounds = steps < 112 ? 1 : (steps + 111) / 112;
     hipLaunchKernelGGL(
-        nano_sparse_indexer_scores_kernel,
+        kv_fp8 != 0 ? nano_sparse_indexer_scores_kernel<true>
+                    : nano_sparse_indexer_scores_kernel<false>,
         dim3((steps + rounds - 1) / rounds), dim3(kScanBlock), 0,
         static_cast<hipStream_t>(stream),
         q, weights, idx_table, scores,
@@ -1720,6 +2023,7 @@ int32_t my_hip_nano_sparse_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale,
     void* stream
 ) {
@@ -1736,8 +2040,14 @@ int32_t my_hip_nano_sparse_attention_f32(
     // has blocks to spare; there two heads share the rows they read.  Both
     // forms give a head the same bits.
     const int32_t heads = queries > 1 && n_head % 2 == 0 ? 2 : 1;
+    auto* kernel = heads == 2 ? nano_sparse_attention_kernel<2, false>
+                              : nano_sparse_attention_kernel<1, false>;
+    if (kv_fp8 != 0) {
+        kernel = heads == 2 ? nano_sparse_attention_kernel<2, true>
+                            : nano_sparse_attention_kernel<1, true>;
+    }
     hipLaunchKernelGGL(
-        heads == 2 ? nano_sparse_attention_kernel<2> : nano_sparse_attention_kernel<1>,
+        kernel,
         dim3(n_head / heads, queries), dim3(kAttnBlock), 0,
         static_cast<hipStream_t>(stream),
         q, indices, n_selected, fixed_n_selected,
@@ -1758,6 +2068,7 @@ int32_t my_hip_nano_sparse_prompt_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale_log2,
     void* stream
 ) {
@@ -1770,7 +2081,8 @@ int32_t my_hip_nano_sparse_prompt_attention_f32(
     const dim3 block(128);
     const dim3 grid(static_cast<unsigned int>(queries));
     hipLaunchKernelGGL(
-        nano_sparse_prompt_attention_wmma_kernel,
+        kv_fp8 != 0 ? nano_sparse_prompt_attention_wmma_kernel<true>
+                    : nano_sparse_prompt_attention_wmma_kernel<false>,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q, indices, n_selected, k_table, v_table, out,
         index_stride, chunk_shift_of(chunk_size), kTopK, scale_log2
@@ -1787,6 +2099,7 @@ int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float indexer_scale,
     void* stream
 ) {
@@ -1799,7 +2112,8 @@ int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     const dim3 block(128);
     const dim3 grid(static_cast<unsigned int>((n_total + 127) / 128));
     hipLaunchKernelGGL(
-        nano_sparse_indexer_scores_prompt_wmma_kernel,
+        kv_fp8 != 0 ? nano_sparse_indexer_scores_prompt_wmma_kernel<true>
+                    : nano_sparse_indexer_scores_prompt_wmma_kernel<false>,
         grid, block, 0, static_cast<hipStream_t>(stream),
         iq, iw, idx_table, scores, queries, score_stride, n_total,
         chunk_shift_of(chunk_size), indexer_scale

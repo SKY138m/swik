@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use crate::nano::KvFormat;
 use crate::sampling::SamplingParams;
 use crate::server::engine::ServerEngine;
 use crate::server::fake::FakeChatBackend;
@@ -22,6 +23,7 @@ pub struct ServeArgs {
     pub port: u16,
     pub served_model_name: Option<String>,
     pub ctx_size: usize,
+    pub kv_format: KvFormat,
     pub reasoning_effort: ReasoningEffort,
     pub sampling: SamplingParams,
     pub device: i32,
@@ -65,6 +67,7 @@ impl Default for ServeArgs {
             port: 8080,
             served_model_name: None,
             ctx_size: 32768,
+            kv_format: KvFormat::default(),
             reasoning_effort: ReasoningEffort::High,
             sampling: SamplingParams::nano_default(),
             device: 0,
@@ -120,6 +123,7 @@ pub fn usage() -> String {
      \n\
      Nano engine options:\n\
        --device <id>               HIP GPU device index (default: 0)\n\
+       --kv <fp8|f16>              KV cache number format (default: fp8)\n\
        --expert-slots <N>          Requested VRAM expert slots (default: auto-capped to free VRAM)\n\
        --prefill-chunk <N>         Batched prefill chunk size (default: 8192)\n\
        --no-prefill-batch          Force token-by-token prefill\n\
@@ -219,6 +223,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<i32>()
                     .map_err(|_| format!("invalid --device: {raw}"))?;
             }
+            "--kv" => cfg.kv_format = KvFormat::parse(&next(&mut i, arg)?)?,
             "--expert-slots" => {
                 let raw = next(&mut i, arg)?;
                 cfg.expert_slots = raw
@@ -375,6 +380,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 served_model_name: cfg.served_model_name.clone(),
                 device: cfg.device,
                 ctx_size: cfg.ctx_size,
+                kv_format: cfg.kv_format,
                 expert_slots: cfg.expert_slots,
                 prefill_chunk: cfg.prefill_chunk,
                 no_prefill_batch: cfg.no_prefill_batch,
@@ -496,6 +502,14 @@ mod tests {
         assert!(cfg.mtp_suffix);
         assert!(!cfg.mtp_cpu_share);
         assert!(parse(&["--fake", "--mtp-cpu-share"]).unwrap().mtp_cpu_share);
+    }
+
+    #[test]
+    fn kv_cache_is_fp8_unless_asked() {
+        let kv = |args: &[&str]| parse(args).map(|c| c.kv_format);
+        assert_eq!(kv(&["--fake"]), Ok(KvFormat::Fp8));
+        assert_eq!(kv(&["--fake", "--kv", "f16"]), Ok(KvFormat::F16));
+        assert!(kv(&["--fake", "--kv", "q4"]).is_err());
     }
 
     #[test]

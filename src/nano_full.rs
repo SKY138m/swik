@@ -19,7 +19,7 @@
 use std::time::Instant;
 
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostMail, HostPinnedBuf};
-use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
+use crate::nano::config::{NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{
@@ -249,9 +249,9 @@ impl NanoFullState {
             }
         }
         let kv = if external_kv {
-            SparseKvCache::new_external(cfg, max_tokens, KvFormat::F16, stream)?
+            SparseKvCache::new_external(cfg, max_tokens, cfg.kv_format, stream)?
         } else {
-            SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?
+            SparseKvCache::new(cfg, max_tokens, cfg.kv_format, stream)?
         };
         Ok(Self { gdp, kv, pos: 0 })
     }
@@ -319,8 +319,9 @@ impl NanoFullModel {
     /// `total_slots` is requested as an even split over the MoE layers; the
     /// MoE builder may lower it if free VRAM is short (leaving a 1 GiB
     /// workspace reserve).  `max_tokens` is the capacity of the KV cache (the
-    /// longest sequence this model will run).  `warehouse_config` controls
-    /// the RAM limit, pinned chunks and direct reads of the expert warehouse.
+    /// longest sequence this model will run); `cpu.cfg.kv_format` is its number
+    /// format.  `warehouse_config` controls the RAM limit, pinned chunks and
+    /// direct reads of the expert warehouse.
     pub fn from_cpu(
         cpu: NanoCpuModel,
         total_slots: usize,

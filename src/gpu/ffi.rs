@@ -720,7 +720,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_sparse_norm_store_kv_f16(
+    pub fn my_hip_nano_sparse_norm_store_kv(
         k: *const f32,
         v: *const f32,
         idx_k_raw: *const f32,
@@ -733,11 +733,12 @@ unsafe extern "C" {
         token_start: i32,
         t: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         eps: f32,
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_sparse_store_kv_f16(
+    pub fn my_hip_nano_sparse_store_kv(
         k: *const f32,
         v: *const f32,
         idx_k: *const f32,
@@ -747,6 +748,7 @@ unsafe extern "C" {
         token_start: i32,
         t: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -785,6 +787,7 @@ unsafe extern "C" {
         score_stride: i32,
         n_total: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         weight_scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -811,6 +814,7 @@ unsafe extern "C" {
         n_head: i32,
         index_stride: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -826,6 +830,7 @@ unsafe extern "C" {
         n_head: i32,
         index_stride: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         scale_log2: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -839,6 +844,7 @@ unsafe extern "C" {
         score_stride: i32,
         n_total: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         indexer_scale: f32,
         stream: *mut c_void,
     ) -> i32;

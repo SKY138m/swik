@@ -13,18 +13,26 @@ pub const GDP_HOUSEHOLDER_COUNT: usize = 3;
 
 /// KV cache storage format.  NemoChonk has 8 sparse-attention layers and each
 /// layer keeps one K head/V head plus one indexer key row per token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// `Fp8` is what the model was trained with (`dsa.fp8_kv_cache` and
+/// `dsa.fp8_indexer` in its `params.json`): E4M3 values with one power-of-two
+/// scale per [`FP8_KV_GROUP`] values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvFormat {
     F16,
+    #[default]
     Fp8,
 }
+
+/// Values that share one scale byte in an FP8 cache.
+pub const FP8_KV_GROUP: usize = 128;
 
 impl KvFormat {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "f16" | "fp16" | "bf16" => Ok(Self::F16),
-            "fp8" | "f8" | "e4m3" | "e5m2" => Ok(Self::Fp8),
+            "fp8" | "f8" | "e4m3" => Ok(Self::Fp8),
             other => Err(format!(
                 "unsupported KV format `{other}` (use f16 or fp8)"
             )),
@@ -44,6 +52,14 @@ impl KvFormat {
             Self::Fp8 => 1,
         }
     }
+
+    /// Bytes of one cache row of `width` values, with its FP8 scales.
+    pub fn row_bytes(self, width: usize) -> usize {
+        match self {
+            Self::F16 => width * 2,
+            Self::Fp8 => width + width.div_ceil(FP8_KV_GROUP),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +73,9 @@ pub struct NanoConfig {
     pub n_head_kv: Vec<usize>,
     pub key_length: usize,
     pub value_length: usize,
+    /// How the GPU engine stores the sparse-attention cache.  The file does not
+    /// say; set it before the model is built to get something else.
+    pub kv_format: KvFormat,
     pub n_expert: usize,
     pub n_expert_used: usize,
     pub n_expert_shared: usize,
@@ -299,6 +318,7 @@ impl NanoConfig {
             n_head_kv,
             key_length,
             value_length,
+            kv_format: KvFormat::default(),
             n_expert,
             n_expert_used,
             n_expert_shared,
@@ -399,15 +419,15 @@ impl NanoConfig {
     /// `indexer_head_size` elements.  GDP layers keep a fixed-size state, not
     /// a per-token KV cache.
     pub fn kv_bytes_per_token(&self, format: KvFormat) -> u64 {
-        let mut elements = 0u64;
+        let mut bytes = 0;
         for i in 0..self.n_layer {
             if self.is_sparse(i) {
-                let kv_heads = self.n_head_kv[i] as u64;
-                elements += kv_heads * (self.key_length as u64 + self.value_length as u64);
-                elements += self.indexer_head_size as u64;
+                bytes += self.n_head_kv[i]
+                    * (format.row_bytes(self.key_length) + format.row_bytes(self.value_length));
+                bytes += format.row_bytes(self.indexer_head_size);
             }
         }
-        elements * format.bytes_per_element()
+        bytes as u64
     }
 
     /// Per-layer GDP state, counted as the FP16 state plus the conv tail.
@@ -449,6 +469,7 @@ mod tests {
             n_head_kv,
             key_length: 256,
             value_length: 256,
+            kv_format: KvFormat::default(),
             n_expert: 512,
             n_expert_used: 10,
             n_expert_shared: 1,
@@ -473,7 +494,7 @@ mod tests {
             ssm_decay_min: 0.0,
         };
         assert_eq!(cfg.kv_bytes_per_token(KvFormat::F16), 10_240);
-        assert_eq!(cfg.kv_bytes_per_token(KvFormat::Fp8), 5_120);
+        assert_eq!(cfg.kv_bytes_per_token(KvFormat::Fp8), 5_160);
         assert_eq!(cfg.gdp_state_bytes(), 28_409_856);
     }
 }
