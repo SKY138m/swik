@@ -1961,3 +1961,6 @@ but **neither speed nor GPU output has been measured yet**.
   them while more than 2% of the last 256 tokens lie outside.
 - When the answer is sampled, a draft token is drawn from the draft logits with
   the random number that will pick the target token at that position.
+- Missed experts that are in RAM and would not stay in VRAM are divided between
+  PCIe copies and the CPU so that both finish together.  The copy speed is
+  measured at start-up and the CPU speed while running.

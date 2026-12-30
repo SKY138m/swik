@@ -130,6 +130,7 @@ impl NanoChatBackend {
         configure_cpu_experts(cfg, &mut model, &stream)?;
         if model.mtp.is_some() {
             model.moe.warehouse.enable_read_ahead()?;
+            model.moe.enable_verify_cpu(&stream)?;
         }
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);

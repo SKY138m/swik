@@ -37,19 +37,22 @@ use crate::nano::expert::copy::{build_unpacked_down, unpacked_down_bytes};
 use crate::nano::expert::overlap::{OtherCpuLoad, OverlapRing};
 use crate::nano::expert::pcie::{PcieMissRow, PcieShareController};
 use crate::nano::expert::pool::{ExpertPool, WorkItem};
+use crate::nano::expert::verify::{CpuMiss, ExpertShape, VerifyCpu};
 use crate::nano::expert::{expert_forward, CpuKernel};
 use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, quant_matmul_q8_1_consistent};
 use crate::nano_profile;
+use crate::probe::{default_cache_path, load_cache, system::cpu_info};
 use crate::warehouse::{
     ExpertPart, ExpertSpec, ExpertWarehouse, KvChunkShareConfig, LayerConfig, WarehouseConfig,
     PromptRefillPlan, PromptRefillProgress, WarehouseStats,
 };
 
-/// Free VRAM left untouched when the warehouse caps the requested slot count.
-/// The per-token temporary buffers and driver bookkeeping fit well inside it.
 /// Leading tokens of a verify batch whose missed experts may stay in VRAM.
 const VERIFY_PROMOTE_TOKENS: usize = 4;
+
+/// Free VRAM left untouched when the warehouse caps the requested slot count.
+/// The per-token temporary buffers and driver bookkeeping fit well inside it.
 const VRAM_WORKSPACE_RESERVE_BYTES: u64 = 1 << 30;
 
 /// The routed-expert formats supported by the routed-expert kernels.
@@ -463,6 +466,11 @@ struct VerifyRuntime {
     weights_dev: DeviceBuf<f32>,
     latent_dev: DeviceBuf<f32>,
     q8_latent_dev: DeviceBuf<u8>,
+    /// Quantized input of a latent projection on the router stream, the latent
+    /// rows for the CPU, and the CPU's expert outputs per output slot.
+    routed_q8_dev: DeviceBuf<u8>,
+    cpu_latent_pinned: HostPinnedBuf,
+    cpu_down_pinned: HostPinnedBuf,
     down_out_dev: DeviceBuf<f32>,
     hit_up_dev: DeviceBuf<f32>,
     hit_q8_dev: DeviceBuf<u8>,
@@ -517,6 +525,9 @@ impl VerifyRuntime {
             weights_dev: DeviceBuf::<f32>::alloc(verify_cap)?,
             latent_dev: DeviceBuf::<f32>::alloc(tokens * d)?,
             q8_latent_dev: DeviceBuf::<u8>::alloc(tokens * up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?,
+            routed_q8_dev: DeviceBuf::<u8>::alloc(tokens * (n_embd / 32) * 40)?,
+            cpu_latent_pinned: HostPinnedBuf::alloc(tokens * d * 4, false)?,
+            cpu_down_pinned: HostPinnedBuf::alloc(verify_cap * d * 4, false)?,
             down_out_dev: DeviceBuf::<f32>::alloc(verify_cap * d)?,
             hit_up_dev: DeviceBuf::<f32>::alloc(verify_cap * max_f)?,
             hit_q8_dev: DeviceBuf::<u8>::alloc(
@@ -590,6 +601,8 @@ pub struct NanoMoeModel {
     verify_tokens: usize,
     /// Maximum expert slot stride across MoE layers, for lazy verify scratch.
     verify_scratch_stride: usize,
+    /// Computes some missed experts of verify batches on the CPU.
+    verify_cpu: Option<VerifyCpu>,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -1022,6 +1035,7 @@ impl NanoMoeModel {
             force_resident_misses: 0,
             expert_graphs: (0..n_layer).map(|_| None).collect(),
             cpu_down_host,
+            verify_cpu: None,
             verify: None,
             verify_scratch_stride,
             verify_tokens: 8,
@@ -2779,6 +2793,152 @@ impl NanoMoeModel {
         Ok(true)
     }
 
+    /// Let the CPU compute some of the experts that verify batches miss.  Not
+    /// being able to is no error; the GPU then computes all of them.
+    pub fn enable_verify_cpu(&mut self, stream: &GpuStream) -> Result<(), String> {
+        let kernel = CpuKernel::fastest_available();
+        if kernel == CpuKernel::Scalar || self.validate_cpu_activation(stream).is_err() {
+            return Ok(());
+        }
+        let pool = match &self.cpu_experts {
+            Some(rt) => rt.pool.clone(),
+            None => {
+                let measured = load_cache(&default_cache_path())
+                    .0
+                    .and_then(|c| c.startup)
+                    .map(|s| s.cpu_threads);
+                let threads = measured
+                    .unwrap_or_else(|| cpu_info().physical_cores.saturating_sub(1))
+                    .max(1);
+                let Ok(pool) = ExpertPool::new(threads) else {
+                    return Ok(());
+                };
+                Arc::new(pool)
+            }
+        };
+        let threads = pool.threads();
+        // Time one copy of the size of a few experts.
+        const BYTES: usize = 16 << 20;
+        let host = HostPinnedBuf::alloc(BYTES, false)?;
+        let mut dev = DeviceBuf::<u8>::alloc(BYTES)?;
+        let mut seconds = f64::MAX;
+        for _ in 0..3 {
+            stream.sync()?;
+            let started = Instant::now();
+            let (to, from) = (dev.device_ptr_mut() as *mut c_void, host.as_ptr() as *const c_void);
+            gpu::memcpy_h2d_async(to, from, BYTES, Some(stream))?;
+            stream.sync()?;
+            seconds = seconds.min(started.elapsed().as_secs_f64());
+        }
+        let copy_bytes_s = BYTES as f64 / seconds.max(1e-6);
+        eprintln!(
+            "[mtp] missed experts: {} on {threads} CPU threads, PCIe copies at {:.1} GB/s",
+            kernel.name(),
+            copy_bytes_s / 1e9
+        );
+        self.verify_cpu = Some(VerifyCpu::new(kernel, pool, threads, copy_bytes_s));
+        Ok(())
+    }
+
+    /// Missed experts computed on the CPU so far.
+    pub fn verify_cpu_computed(&self) -> u64 {
+        self.verify_cpu.as_ref().map_or(0, |c| c.computed)
+    }
+
+    /// Split the misses of a verify batch into (CPU, GPU) parts.
+    fn split_cpu_misses(
+        &mut self,
+        layer: usize,
+        all_ids: &[u32],
+        miss: VerifyGroupSubset,
+    ) -> (VerifyGroupSubset, VerifyGroupSubset) {
+        let none = |miss| (VerifyGroupSubset::default(), miss);
+        let Some(cpu) = self.verify_cpu.as_mut() else {
+            return none(miss);
+        };
+        let w = &self.warehouse;
+        let ids = &miss.group_expert_ids;
+        // SSD reads take longer than all copies, so copies are free then.
+        if ids.iter().any(|&id| w.is_ram_resident(layer as u32, id) != Some(true)) {
+            return none(miss);
+        }
+        // Only copies that would be used once are worth avoiding.
+        let mut order: Vec<usize> = (0..ids.len())
+            .filter(|&g| {
+                let first = miss.item_token[miss.group_offsets[g] as usize] as usize;
+                let promote_ok = first < VERIFY_PROMOTE_TOKENS;
+                w.verify_copy_is_transient(layer as u32, ids[g], promote_ok, all_ids)
+            })
+            .collect();
+        order.sort_by_key(|&g| miss.group_counts[g]);
+        let entries: Vec<usize> = order.iter().map(|&g| miss.group_counts[g] as usize).collect();
+        let bytes = ids
+            .first()
+            .and_then(|&id| w.ram_expert_bytes(layer as u32, id))
+            .map_or(0, |(up, down)| up.len() + down.len());
+        let take = cpu.share(&entries, ids.len(), bytes);
+        let chosen: Vec<u32> = order[..take].iter().map(|&g| ids[g]).collect();
+        split_verify_subset_by_residency(&miss, |id| chosen.contains(&id))
+    }
+
+    /// Compute `miss` on the CPU and queue the upload of its output rows.
+    fn compute_cpu_misses(
+        &mut self,
+        layer: usize,
+        miss: &VerifyGroupSubset,
+        tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let NanoMoeModel { layers, warehouse, verify, verify_cpu, cfg, .. } = self;
+        let l = layers[layer].as_ref().ok_or("layer has no experts")?;
+        let v = verify.as_mut().ok_or("verify buffers are missing")?;
+        let cpu = verify_cpu.as_mut().ok_or("CPU experts are not enabled")?;
+        let d = cfg.moe_latent_size;
+        let shape = ExpertShape {
+            up_dtype: l.up_dtype,
+            down_dtype: l.down_dtype,
+            d,
+            f: cfg.n_ff_exp[layer],
+        };
+        let mut jobs = Vec::with_capacity(miss.group_expert_ids.len());
+        for (g, &id) in miss.group_expert_ids.iter().enumerate() {
+            let (up, down) = warehouse
+                .ram_expert_bytes(layer as u32, id)
+                .ok_or_else(|| format!("layer {layer} expert {id} left RAM during a verify batch"))?;
+            let first = miss.group_offsets[g] as usize;
+            let entries = first..first + miss.group_counts[g] as usize;
+            let items = entries
+                .map(|i| (miss.item_token[i] as usize, miss.item_out_slot[i] as usize))
+                .collect();
+            jobs.push(CpuMiss { up, down, items });
+        }
+        // SAFETY: both buffers hold f32 values at page alignment.  The latent
+        // copy ended before `router_done`, and the upload of the previous
+        // layer ended before this layer's router ran.
+        let (latent, out) = unsafe {
+            (
+                std::slice::from_raw_parts(v.cpu_latent_pinned.as_ptr() as *const f32, tokens * d),
+                std::slice::from_raw_parts_mut(
+                    v.cpu_down_pinned.as_mut_ptr() as *mut f32,
+                    v.cpu_down_pinned.len() / 4,
+                ),
+            )
+        };
+        cpu.run(shape, &jobs, latent, out)?;
+        let mut slots: Vec<usize> = miss.item_out_slot.iter().map(|&s| s as usize).collect();
+        slots.sort_unstable();
+        for run in slots.chunk_by(|a, b| a + 1 == *b) {
+            let at = run[0] * d * 4;
+            gpu::memcpy_h2d_async(
+                unsafe { (v.down_out_dev.device_ptr_mut() as *mut u8).add(at) } as *mut c_void,
+                unsafe { v.cpu_down_pinned.as_ptr().add(at) } as *const c_void,
+                run.len() * d * 4,
+                Some(stream),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Launch the batched speculative-verify router + pinned D2H on
     /// `router_stream` right after `read_moe_shortcut`, overlapping it with
     /// GDP/Sparse attention on the main compute stream.
@@ -2843,6 +3003,32 @@ impl NanoMoeModel {
             total_items * 4,
             Some(&self.router_stream),
         )?;
+        if self.verify_cpu.is_some() {
+            // The CPU needs the latent rows as early as the expert ids.  All
+            // buffers belong to `v`, so none is reused while this stream runs.
+            gpu::quantize_q8_1_f32(
+                routed,
+                &mut v.routed_q8_dev,
+                tokens * n_embd,
+                Some(&self.router_stream),
+            )?;
+            gpu::matmul_quant_q8_1_batch_consistent_f32(
+                &v.routed_q8_dev,
+                &l.latent_down.data,
+                &mut v.latent_dev,
+                l.latent_down.exec_type,
+                tokens,
+                self.cfg.moe_latent_size,
+                n_embd,
+                Some(&self.router_stream),
+            )?;
+            gpu::memcpy_d2h_async(
+                v.cpu_latent_pinned.as_mut_ptr() as *mut c_void,
+                v.latent_dev.device_ptr() as *const c_void,
+                tokens * self.cfg.moe_latent_size * 4,
+                Some(&self.router_stream),
+            )?;
+        }
         v.router_done.record(Some(&self.router_stream))?;
         v.pending_router = Some((layer, tokens));
         Ok(())
@@ -2925,15 +3111,20 @@ impl NanoMoeModel {
         {
             let l = self.layers[layer].as_ref().unwrap();
             let v = self.verify.as_mut().unwrap();
-            quant_matmul_q8_1_consistent(
-                routed,
-                &l.latent_down,
-                &mut v.latent_dev,
-                tokens,
-                d,
-                n_embd,
-                stream,
-            )?;
+            if self.verify_cpu.is_some() {
+                // Already computed on the router stream.
+                v.router_done.wait_on_stream(stream)?;
+            } else {
+                quant_matmul_q8_1_consistent(
+                    routed,
+                    &l.latent_down,
+                    &mut v.latent_dev,
+                    tokens,
+                    d,
+                    n_embd,
+                    stream,
+                )?;
+            }
             gpu::nano_moe_quantize_q8k_warp_f32(
                 &v.latent_dev,
                 &mut v.q8_latent_dev,
@@ -3129,6 +3320,7 @@ impl NanoMoeModel {
         };
         if use_scratch {
             let scratch_cap = self.verify.as_ref().unwrap().scratch_cap;
+            let (cpu_miss, miss) = self.split_cpu_misses(layer, &groups.group_expert_ids, miss);
             // More misses than scratch slots (long batches only) take several
             // passes; the GPU finishes one before its slots are reused.
             for (pass, miss) in miss.passes(scratch_cap).iter().enumerate() {
@@ -3302,6 +3494,10 @@ impl NanoMoeModel {
                         verify_cap,
                         Some(stream),
                     )?;
+                }
+
+                if pass == 0 && !cpu_miss.group_expert_ids.is_empty() {
+                    self.compute_cpu_misses(layer, &cpu_miss, tokens, stream)?;
                 }
 
                 // Pass 2: parallel NVMe reads + SSD H2D while GPU computes hit + ram_miss.
@@ -4063,6 +4259,7 @@ struct VerifyExpertGroups {
     combine_weights: Vec<f32>,
 }
 
+#[derive(Default)]
 struct VerifyGroupSubset {
     group_expert_ids: Vec<u32>,
     group_offsets: Vec<u32>,

@@ -3639,6 +3639,68 @@ impl ExpertWarehouse {
         best.map(|(slot, _, _)| slot)
     }
 
+    /// VRAM slot, and the expert in it, that a verify miss in RAM may take.
+    ///
+    /// Under Score replacement, require hysteresis before evicting a resident
+    /// expert: avoid D2H churn for 1-hit wonders (`fast + slow == 0`) unless
+    /// the victim itself has zero score; otherwise the miss streams through
+    /// VRAM scratch with zero eviction and zero D2H.
+    fn verify_promotion(
+        &self,
+        layer_pos: usize,
+        new_idx: usize,
+        promote_ok: bool,
+        selected: &HashSet<usize>,
+    ) -> Option<(usize, Option<usize>)> {
+        if let Some(slot) = self.find_free_slot(layer_pos) {
+            return Some((slot, None));
+        }
+        if !promote_ok || self.cfg.freeze_placement {
+            return None;
+        }
+        let slot = self.choose_vram_victim(layer_pos, selected)?;
+        let victim = self.layers[layer_pos].owner[slot];
+        if let (ReplacePolicy::Score, Some(victim)) = (self.cfg.replace, victim) {
+            let victim_key = self.policy_key(victim);
+            let s_new = &self.states[new_idx];
+            let post_score = (s_new.fast + 1.0) + 0.5 * (s_new.slow + 1.0);
+            let new_key = post_score / self.specs[new_idx].total_bytes().max(1) as f64;
+            let victim_has_ram = self.states[victim].ram.is_some();
+            let hot_enough = if victim_has_ram {
+                (s_new.fast + s_new.slow) > 0.0
+            } else {
+                (s_new.fast + s_new.slow) >= 1.0
+            };
+            let min_ratio = if victim_has_ram { 1.0 } else { 1.75 };
+            if victim_key != 0.0 && !(hot_enough && new_key > victim_key * min_ratio) {
+                return None;
+            }
+        }
+        Some((slot, victim))
+    }
+
+    /// Whether copying this RAM expert for a verify batch would leave nothing
+    /// behind in VRAM.
+    pub fn verify_copy_is_transient(
+        &self,
+        layer: u32,
+        expert: u32,
+        promote_ok: bool,
+        all_unique_ids: &[u32],
+    ) -> bool {
+        let (Some(&pos), Some(&idx)) = (self.layer_pos.get(&layer), self.lookup.get(&(layer, expert)))
+        else {
+            return false;
+        };
+        let selected: HashSet<usize> = all_unique_ids
+            .iter()
+            .filter_map(|&id| self.lookup.get(&(layer, id)).copied())
+            .collect();
+        self.states[idx].ram.is_some()
+            && self.states[idx].vram_slot.is_none()
+            && self.verify_promotion(pos, idx, promote_ok, &selected).is_none()
+    }
+
     fn find_free_slot(&self, layer_pos: usize) -> Option<usize> {
         let l = &self.layers[layer_pos];
         l.owner
@@ -4172,45 +4234,7 @@ impl ExpertWarehouse {
                 continue;
             }
 
-            // Under Score replacement, require hysteresis before evicting a
-            // resident VRAM expert: avoid D2H churn for 1-hit wonders (`fast +
-            // slow == 0`) unless the victim itself has zero score; otherwise
-            // stream through VRAM scratch with zero eviction and zero D2H.
-            let promote_slot: Option<(usize, Option<usize>)> =
-                if let Some(slot) = self.find_free_slot(layer_pos) {
-                    Some((slot, None))
-                } else if promote_ok && !self.cfg.freeze_placement {
-                    self.choose_vram_victim(layer_pos, &selected_set).and_then(|slot| {
-                        let victim_opt = self.layers[layer_pos].owner[slot];
-                        match (self.cfg.replace, victim_opt) {
-                            (ReplacePolicy::Score, Some(victim)) => {
-                                let victim_key = self.policy_key(victim);
-                                let s_new = &self.states[new_idx];
-                                let post_score =
-                                    (s_new.fast + 1.0) + 0.5 * (s_new.slow + 1.0);
-                                let new_key = post_score
-                                    / self.specs[new_idx].total_bytes().max(1) as f64;
-                                let victim_has_ram = self.states[victim].ram.is_some();
-                                let hot_enough = if victim_has_ram {
-                                    (s_new.fast + s_new.slow) > 0.0
-                                } else {
-                                    (s_new.fast + s_new.slow) >= 1.0
-                                };
-                                let min_ratio = if victim_has_ram { 1.0 } else { 1.75 };
-                                if victim_key == 0.0
-                                    || (hot_enough && new_key > victim_key * min_ratio)
-                                {
-                                    Some((slot, Some(victim)))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => Some((slot, victim_opt)),
-                        }
-                    })
-                } else {
-                    None
-                };
+            let promote_slot = self.verify_promotion(layer_pos, new_idx, promote_ok, &selected_set);
 
             if let Some((slot, victim_opt)) = promote_slot {
                 if let Some(victim) = victim_opt {

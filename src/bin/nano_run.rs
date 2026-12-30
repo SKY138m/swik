@@ -954,6 +954,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
     if model.mtp.is_some() {
         model.moe.warehouse.enable_read_ahead()?;
+        model.moe.enable_verify_cpu(&stream)?;
     }
     if moe_graph {
         model.enable_expert_graphs(&stream)?;
@@ -1271,8 +1272,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             let (rw, eh, mg, mi) = model.moe.verify_prof_stats();
             if mg > 0 || rw > 0.0 {
                 println!(
-                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={}",
-                    rw, eh, mg, mi
+                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
+                    rw, eh, mg, mi, model.moe.verify_cpu_computed()
                 );
             }
         }
