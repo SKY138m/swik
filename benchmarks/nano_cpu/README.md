@@ -1945,20 +1945,6 @@ The experiment was therefore not adopted and no output kernel was changed.
 loop.  The target model decides every token; what follows only changes how many
 of them one round confirms and what a round costs.
 
-Decode speed in tok/s on a rented PC (RX 9070 XT, Ryzen 9 9900X, 30 GB RAM,
-WSL2, one run each, greedy, `--mtp-auto --pinned-ram --ram-experts-gib 20`):
-
-| Prompt, tokens written | VRAM slots | `c3b67ec` | `31022d0` |
-|---|---|---|---|
-| Python module, 512 | 5,000 | 54.7 | 106.4 |
-| Rust module, 512 | 5,000 | 57.9 | 116.9 |
-| Edit of a 150-line file, 512 | 5,000 | 61.7 | 113.2 |
-| Edit of a 150-line file, 2,500 | 5,000 | 65.4 | 110.2 |
-| Python module, 512 | all that fit | 57.0 | 112.3 |
-
-The first 500 characters of the Python answer are the same in both versions; the
-rest of the answers was not compared.
-
 - Copies of repeated text grow up to 31 tokens per round while they are right.
 - After an edit inside a copy, 3 matching tokens nearby restart it.
 - An MTP draft whose last 5 tokens match earlier text continues with that text.
@@ -1981,8 +1967,9 @@ rest of the answers was not compared.
   the 262,144 logits of a row are neither copied nor searched on the host.
 - With `--pinned-ram` and a RAM budget that holds the experts VRAM lacks, the
   GPU runs all layers of a round without waiting for the host: it groups the
-  router's picks and copies missed experts from RAM itself.  The host reads the
-  picks after the round and moves frequent experts into VRAM.
+  router's picks and copies missed experts from RAM itself, beside its other
+  work.  The host reads the picks after the round and moves frequent experts into
+  VRAM.
 - With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
   would not stay in VRAM are divided between PCIe copies and the CPU so that
   both finish together.  The copy speed is measured at start-up and the CPU
