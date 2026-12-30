@@ -17,6 +17,7 @@
 //! statistics.
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
@@ -248,6 +249,9 @@ pub struct WarehouseConfig {
     /// Keep the loaded VRAM placement fixed; no online replacement or
     /// prompt-boundary replan.
     pub freeze_placement: bool,
+    /// Rebalance whole VRAM slots between layers of equal slot stride while
+    /// the model runs.  Disabled by default.
+    pub slot_rebalance: bool,
     /// Optional expert-use counts file for startup placement and saving.
     pub counts: Option<CountsConfig>,
     /// Optional shared KV/expert chunk arena.  `None` keeps the original
@@ -269,6 +273,7 @@ impl WarehouseConfig {
             psi_some_limit_pct: 10.0,
             replace: ReplacePolicy::Score,
             freeze_placement: false,
+            slot_rebalance: false,
             counts: None,
             kv_share: None,
         }
@@ -287,6 +292,7 @@ impl WarehouseConfig {
             psi_some_limit_pct: 10.0,
             replace: ReplacePolicy::Score,
             freeze_placement: false,
+            slot_rebalance: false,
             counts: None,
             kv_share: None,
         }
@@ -678,6 +684,9 @@ struct ExpertState {
     cpu_copy_ready: bool,
     last_use: u64,
     use_count: u64,
+    /// Selections observed while the model is in its answer phase.  Prompt
+    /// selections update `use_count` for the replacement policy but not this.
+    decode_count: u64,
     miss_count: u64,
     /// Decayed use counters: half-life 64 and 600 tokens.
     fast: f64,
@@ -881,6 +890,24 @@ pub struct ExpertWarehouse {
     /// Experts the running load has marked resident before their bytes were
     /// read.  A failed load takes these marks back.
     loading: Vec<usize>,
+    /// Capacity of each layer at load, before any online slot lending.
+    slot_initial: Vec<usize>,
+    /// Desired capacity per layer, updated from answer-token observations.
+    slot_target: Vec<usize>,
+    /// State indices of each layer's experts, in spec order.
+    layer_states: Vec<Vec<usize>>,
+    /// Layer positions grouped by equal slot stride.  Only these layers can
+    /// exchange a whole slot without leaving unused bytes inside it.
+    slot_groups: Vec<Vec<usize>>,
+    /// Answer tokens observed in the current model session.
+    answer_tokens: u64,
+    /// True between the end of the prompt and the start of the next prompt.
+    answer_phase: bool,
+    slot_transfers: u64,
+    slot_target_updates: u64,
+    /// Set by the answer-token checkpoint; consumed on the next GPU pass
+    /// before the pass sync so the target recomputation overlaps GPU work.
+    slot_target_update_pending: bool,
 }
 
 struct AlignedScratch {
@@ -1019,6 +1046,17 @@ fn run_one_ssd_job(
 /// Least used experts of a layer among which one with a RAM copy is preferred
 /// when a missed expert takes a VRAM slot.
 const VICTIMS_NEAR: usize = 16;
+
+/// Online slot rebalancing observes answer tokens only, never the prompt.
+const SLOT_REBALANCE_FIRST: u64 = 128;
+const SLOT_REBALANCE_EVERY: u64 = 256;
+/// Keep this many slots in every layer when slots move to another layer.  The
+/// engine's smallest supported pool is much lower, but a very small pool makes
+/// a batch prompt require many reload passes and has error paths that assume
+/// the selected experts fit.
+const SLOT_REBALANCE_MIN: usize = 64;
+/// Bounds the table updates and flags a single token can queue.
+pub(crate) const SLOT_REBALANCE_BUDGET: usize = 24;
 
 /// Threads of a bulk read, and the most experts in one.
 const BULK_READERS: usize = 8;
@@ -1472,6 +1510,7 @@ impl ExpertWarehouse {
                 cpu_copy_ready: false,
                 last_use: 0,
                 use_count: 0,
+                decode_count: 0,
                 miss_count: 0,
                 fast: 0.0,
                 slow: 0.0,
@@ -1552,6 +1591,15 @@ impl ExpertWarehouse {
             verify_ssd: None,
             ahead: None,
             loading: Vec::new(),
+            slot_initial: Vec::new(),
+            slot_target: Vec::new(),
+            layer_states: layer_specs,
+            slot_groups: Vec::new(),
+            answer_tokens: 0,
+            answer_phase: false,
+            slot_transfers: 0,
+            slot_target_updates: 0,
+            slot_target_update_pending: false,
         };
         if let Some(share) = wh.cfg.kv_share.clone() {
             let n_layers = wh.layers.len();
@@ -1559,11 +1607,374 @@ impl ExpertWarehouse {
                 wh.attach_chunk(chunk, chunk % n_layers)?;
             }
         }
+        wh.refresh_slot_rebalance_layout();
         Ok(wh)
     }
 
     pub fn config(&self) -> &WarehouseConfig {
         &self.cfg
+    }
+
+    fn slot_rebalance_active(&self) -> bool {
+        self.cfg.slot_rebalance && self.cfg.kv_share.is_none()
+    }
+
+    fn refresh_slot_rebalance_layout(&mut self) {
+        self.slot_initial = self.layers.iter().map(|l| l.slot_capacity).collect();
+        self.slot_target = self.slot_initial.clone();
+        let mut by_stride: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        for (pos, layer) in self.layers.iter().enumerate() {
+            by_stride
+                .entry(layer.geometry.slot_stride as i64)
+                .or_default()
+                .push(pos);
+        }
+        self.slot_groups = by_stride.into_values().collect();
+    }
+
+    /// Enter or leave the answer phase.  Only answer-phase selections feed the
+    /// slot-rebalancing counters; prompt selections still feed the replacement
+    /// policy through `use_count`.
+    pub fn set_answer_phase(&mut self, enabled: bool) {
+        self.answer_phase = enabled;
+        if !enabled {
+            self.slot_target_update_pending = false;
+        }
+    }
+
+    pub fn answer_phase(&self) -> bool {
+        self.answer_phase
+    }
+
+    pub fn answer_tokens(&self) -> u64 {
+        self.answer_tokens
+    }
+
+    pub fn slot_targets(&self) -> &[usize] {
+        &self.slot_target
+    }
+
+    pub fn slot_initial_capacities(&self) -> &[usize] {
+        &self.slot_initial
+    }
+
+    pub fn slot_transfers(&self) -> u64 {
+        self.slot_transfers
+    }
+
+    /// Start a new answer-observation window without changing capacities.
+    /// Used after the warm-up and by tests; conversation resets use
+    /// [`Self::restore_slot_rebalance_layout`] so the next conversation starts
+    /// from the load-time equal split.
+    pub fn reset_slot_rebalance_session(&mut self) {
+        for st in &mut self.states {
+            st.decode_count = 0;
+        }
+        self.answer_tokens = 0;
+        self.answer_phase = false;
+        self.slot_target = self.layers.iter().map(|l| l.slot_capacity).collect();
+        self.slot_transfers = 0;
+        self.slot_target_updates = 0;
+        self.slot_target_update_pending = false;
+    }
+
+    /// Move whole slots back to the load-time capacities and start a new
+    /// answer-observation window.  This runs between conversations, after
+    /// promotions have settled, so it is not on a decode path.  Free slots and
+    /// residents with a RAM copy are preferred; if a donor has neither, the
+    /// coldest resident is copied to RAM (D2H) so the next conversation can
+    /// start from the load-time split.  Online decode passes never allow that
+    /// D2H.  The table updates are queued on `stream` and synchronized before
+    /// this returns, because the caller has no promotion flag to wait on.
+    pub fn restore_slot_rebalance_layout(
+        &mut self,
+        stream: Option<&GpuStream>,
+    ) -> Result<usize, String> {
+        if !self.slot_rebalance_active() {
+            self.reset_slot_rebalance_session();
+            return Ok(0);
+        }
+        if !self.cfg.dry_run && stream.is_none() {
+            return Err("slot restore requires a GPU stream".into());
+        }
+        if !self.cfg.dry_run {
+            if let Some(stream) = stream {
+                stream.sync()?;
+            }
+        }
+        // A failed pass may have left deferred picks that were never applied.
+        // The next conversation must not consume them.
+        self.deferred_observe = None;
+        let initial = self.slot_initial.clone();
+        if initial.len() != self.layers.len() {
+            return Err("slot restore layout does not match the layers".into());
+        }
+        self.slot_target = initial.clone();
+        let max_block = self
+            .layers
+            .iter()
+            .map(|l| l.layer as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let protected = vec![Vec::new(); max_block];
+        let mut donor_changes: BTreeMap<usize, Vec<(u32, u64)>> = BTreeMap::new();
+        let mut exhausted: HashSet<usize> = HashSet::new();
+        let mut moved = 0usize;
+        let groups = self.slot_groups.clone();
+        loop {
+            let mut progress = false;
+            for group in &groups {
+                if group.len() <= 1 {
+                    continue;
+                }
+                let donor = group.iter().copied().find(|&p| {
+                    self.layers[p].slot_capacity > initial[p] && !exhausted.contains(&p)
+                });
+                let receiver = group
+                    .iter()
+                    .copied()
+                    .find(|&p| self.layers[p].slot_capacity < initial[p]);
+                let (Some(donor), Some(receiver)) = (donor, receiver) else {
+                    continue;
+                };
+                if self.try_lend_one_slot(
+                    donor,
+                    receiver,
+                    &protected,
+                    &mut donor_changes,
+                    stream,
+                    true,
+                )? {
+                    moved += 1;
+                    progress = true;
+                } else {
+                    exhausted.insert(donor);
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        if !donor_changes.is_empty() {
+            self.ram_victim_only.clear();
+            self.ram_victim_both.clear();
+        }
+        self.update_host_tables(&donor_changes)?;
+        let changed = donor_changes.values().filter(|changes| !changes.is_empty()).count();
+        if !self.cfg.dry_run {
+            if let Some(stream) = stream {
+                self.rebuild_layer_tables_from_state(stream)?;
+                stream.sync()?;
+            }
+        }
+        let surplus: usize = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(p, l)| initial[p].saturating_sub(l.slot_capacity))
+            .sum();
+        let deficit: usize = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(p, l)| l.slot_capacity.saturating_sub(initial[p]))
+            .sum();
+        if moved > 0 || surplus > 0 || deficit > 0 {
+            eprintln!(
+                "[slot-rebalance] restored equal capacities: moved {moved} slots, {changed} donor tables, below_initial={surplus} above_initial={deficit}"
+            );
+        }
+        self.reset_slot_rebalance_session();
+        Ok(moved)
+    }
+
+    /// Update the host copy of each donor table.  Called before queueing any
+    /// device copy so a failed copy cannot leave another donor's host table
+    /// stale.
+    fn update_host_tables(
+        &mut self,
+        donor_changes: &BTreeMap<usize, Vec<(u32, u64)>>,
+    ) -> Result<(), String> {
+        for (&pos, changes) in donor_changes {
+            let layer = &mut self.layers[pos];
+            for &(id, addr) in changes {
+                let idx = id as usize;
+                if idx >= layer.table_host.len() {
+                    return Err(format!(
+                        "layer {} expert id {id} exceeds table length {}",
+                        layer.layer,
+                        layer.table_host.len()
+                    ));
+                }
+                layer.table_host[idx] = addr;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild every per-layer device table from the authoritative slot
+    /// ownership.  Only VRAM-resident experts have a nonzero entry; the global
+    /// table handles RAM experts.  The caller must synchronize `stream` before
+    /// the table is read.  Used at a conversation boundary to recover from a
+    /// partially failed table update or a failed promotion copy without
+    /// touching the expert placement.
+    fn rebuild_layer_tables_from_state(&mut self, stream: &GpuStream) -> Result<(), String> {
+        let specs = &self.specs;
+        for layer in &mut self.layers {
+            let LayerState {
+                table_host,
+                table_update,
+                table_dev,
+                owner,
+                slot_locs,
+                ..
+            } = layer;
+            let Some(dev) = table_dev.as_mut() else {
+                continue;
+            };
+            let n = table_host.len();
+            if n == 0 {
+                continue;
+            }
+            let base = dev.device_ptr_mut() as *mut c_void;
+            table_host.fill(0);
+            for (slot, owner) in owner.iter().enumerate() {
+                if let Some(idx) = *owner {
+                    let expert = specs[idx].expert as usize;
+                    if expert < n {
+                        table_host[expert] = slot_locs[slot].unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(pinned) = table_update.as_mut() {
+                let bytes = pinned.as_mut_slice();
+                for (i, value) in table_host.iter().enumerate() {
+                    bytes[i * 8..i * 8 + 8].copy_from_slice(&value.to_ne_bytes());
+                }
+                gpu::memcpy_h2d_async(
+                    base,
+                    pinned.as_ptr() as *const c_void,
+                    n * 8,
+                    Some(stream),
+                )?;
+            } else {
+                gpu::memcpy_h2d_async(
+                    base,
+                    table_host.as_ptr() as *const c_void,
+                    n * 8,
+                    Some(stream),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Update every donor's host table and queue its device entries.  The host
+    /// tables are complete before the first device copy is queued.
+    fn apply_donor_tables(
+        &mut self,
+        donor_changes: &BTreeMap<usize, Vec<(u32, u64)>>,
+        stream: Option<&GpuStream>,
+    ) -> Result<Vec<u32>, String> {
+        self.update_host_tables(donor_changes)?;
+        let mut changed_blocks = Vec::new();
+        for (&pos, changes) in donor_changes {
+            if changes.is_empty() {
+                continue;
+            }
+            self.queue_table_changes(pos, &changes, stream)?;
+            changed_blocks.push(self.layers[pos].layer);
+        }
+        Ok(changed_blocks)
+    }
+
+    /// Count one accepted non-verify answer token and mark a target update at
+    /// the configured checkpoints.  The target computation itself runs on the
+    /// next GPU pass before its sync, overlapping the GPU work.
+    pub fn note_answer_step(&mut self) {
+        if !self.slot_rebalance_active() || !self.answer_phase {
+            return;
+        }
+        self.answer_tokens = self.answer_tokens.saturating_add(1);
+        let n = self.answer_tokens;
+        if n == SLOT_REBALANCE_FIRST
+            || (n > SLOT_REBALANCE_FIRST && (n - SLOT_REBALANCE_FIRST) % SLOT_REBALANCE_EVERY == 0)
+        {
+            self.slot_target_update_pending = true;
+        }
+    }
+
+    /// Apply a target update scheduled by [`Self::note_answer_step`], if any.
+    /// Called while the next GPU pass is in flight and before it is
+    /// synchronized, so the host work is not added to the decode critical path.
+    pub fn maybe_update_slot_targets(&mut self) {
+        if self.slot_target_update_pending {
+            self.slot_target_update_pending = false;
+            self.update_slot_targets();
+        }
+    }
+
+    fn layer_decode_counts(&self, pos: usize) -> Vec<u64> {
+        let mut counts: Vec<u64> = self
+            .layer_states[pos]
+            .iter()
+            .map(|&idx| self.states[idx].decode_count)
+            .collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    }
+
+    fn update_slot_targets(&mut self) {
+        if !self.slot_rebalance_active() {
+            return;
+        }
+        let mut target: Vec<usize> = self.layers.iter().map(|l| l.slot_capacity).collect();
+        let counts: Vec<Vec<u64>> = (0..self.layers.len())
+            .map(|p| self.layer_decode_counts(p))
+            .collect();
+        for group in &self.slot_groups {
+            if group.len() <= 1 {
+                continue;
+            }
+            let total: usize = group.iter().map(|&p| self.layers[p].slot_capacity).sum();
+            let mins: Vec<usize> = group
+                .iter()
+                .map(|&p| SLOT_REBALANCE_MIN.min(counts[p].len()))
+                .collect();
+            let min_sum: usize = mins.iter().sum();
+            if total < min_sum {
+                continue;
+            }
+            for (i, &p) in group.iter().enumerate() {
+                target[p] = mins[i];
+            }
+            let mut used = min_sum;
+            let mut heap = std::collections::BinaryHeap::new();
+            for &p in group {
+                if target[p] < counts[p].len() {
+                    heap.push((counts[p][target[p]], Reverse(target[p]), p));
+                }
+            }
+            while used < total {
+                let Some((_count, Reverse(cap), p)) = heap.pop() else {
+                    break;
+                };
+                if cap != target[p] || cap >= counts[p].len() {
+                    continue;
+                }
+                target[p] += 1;
+                used += 1;
+                if target[p] < counts[p].len() {
+                    heap.push((counts[p][target[p]], Reverse(target[p]), p));
+                }
+            }
+        }
+        self.slot_target = target;
+        self.slot_target_updates += 1;
+        eprintln!(
+            "[slot-rebalance] answer_tokens={} targets={:?}",
+            self.answer_tokens, self.slot_target
+        );
     }
 
     /// Prepare the post-prompt refill without copying anything.  The prompt
@@ -1790,6 +2201,7 @@ impl ExpertWarehouse {
     }
 
     fn note_selected(&mut self, selected: &[usize]) {
+        let count_decode = self.slot_rebalance_active() && self.answer_phase;
         for &idx in selected {
             let resident = self.states[idx].vram_slot.is_some();
             let st = &mut self.states[idx];
@@ -1797,6 +2209,9 @@ impl ExpertWarehouse {
                 st.miss_count += 1;
             }
             st.use_count += 1;
+            if count_decode {
+                st.decode_count += 1;
+            }
             st.last_use = self.clock;
             st.fast += 1.0;
             st.slow += 1.0;
@@ -1811,6 +2226,7 @@ impl ExpertWarehouse {
             st.miss_count = 0;
         }
         self.token_clock = 0;
+        self.reset_slot_rebalance_session();
     }
 
     /// Record one token's selected experts for a single layer without moving
@@ -2014,6 +2430,7 @@ impl ExpertWarehouse {
                 prev = token;
             }
         }
+        let count_decode = self.slot_rebalance_active() && self.answer_phase;
         for entries in per_token {
             self.begin_token();
             for rec in entries {
@@ -2025,6 +2442,9 @@ impl ExpertWarehouse {
                         st.miss_count += 1;
                     }
                     st.use_count += 1;
+                    if count_decode {
+                        st.decode_count += 1;
+                    }
                     st.last_use = clock;
                     st.fast += 1.0;
                     st.slow += 1.0;
@@ -4026,23 +4446,26 @@ impl ExpertWarehouse {
         stream: Option<&GpuStream>,
         limit: usize,
     ) -> Result<usize, String> {
-        let done =
-            self.try_settle_gpu_layer(layer, unique_ids, per_token_ids, misses, stream, limit);
+        let done = (|| {
+            self.record_gpu_layer_observations(layer, unique_ids, per_token_ids, misses.len())?;
+            self.try_apply_gpu_layer_promotions(layer, unique_ids, misses, stream, limit)
+        })();
         if done.is_err() {
             self.recover_failed_load(layer, stream);
         }
         done
     }
 
-    fn try_settle_gpu_layer(
+    /// Record the picks and hit statistics of one layer of a pass.  The GPU
+    /// pass records every layer with this before any slot moves so a donor
+    /// eviction cannot turn a hit observed by the pass into a host-side miss.
+    pub fn record_gpu_layer_observations(
         &mut self,
         layer: u32,
         unique_ids: &[u32],
         per_token_ids: &[&[u32]],
-        misses: &[GpuPromotion],
-        stream: Option<&GpuStream>,
-        limit: usize,
-    ) -> Result<usize, String> {
+        miss_count: usize,
+    ) -> Result<(), String> {
         let pos = *self.layer_pos.get(&layer).ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
         let find = |lookup: &HashMap<(u32, u32), usize>, id: u32| {
             lookup.get(&(layer, id)).copied().ok_or_else(|| format!("layer {layer} has no expert {id}"))
@@ -4057,10 +4480,247 @@ impl ExpertWarehouse {
         }
         self.clock = self.clock.wrapping_add(1);
         self.stats.ensure_calls += 1;
-        self.stats.vram_hits += (unique_ids.len() - misses.len()) as u64;
+        self.stats.vram_hits += unique_ids.len().saturating_sub(miss_count) as u64;
         let g = self.layers[pos].geometry;
-        self.stats.vram_loads += misses.len() as u64;
-        self.stats.h2d_bytes += (misses.len() * (g.up_bytes + g.down_bytes)) as u64;
+        self.stats.vram_loads += miss_count as u64;
+        self.stats.h2d_bytes += (miss_count * (g.up_bytes + g.down_bytes)) as u64;
+        Ok(())
+    }
+
+    /// Apply the expert promotions planned for one layer.  Observations for
+    /// the pass must already have been recorded.
+    pub fn apply_gpu_layer_promotions(
+        &mut self,
+        layer: u32,
+        unique_ids: &[u32],
+        misses: &[GpuPromotion],
+        stream: Option<&GpuStream>,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let done = self.try_apply_gpu_layer_promotions(layer, unique_ids, misses, stream, limit);
+        if done.is_err() {
+            self.recover_failed_load(layer, stream);
+        }
+        done
+    }
+
+    /// Move whole slots between layers of equal slot stride toward
+    /// [`Self::slot_target`].  Observations for the pass must already have been
+    /// recorded.  Donors are limited to layers with no planned promotion in
+    /// this pass so each layer has at most one table-update batch.  Only free
+    /// slots and residents with a RAM copy leave: a capacity transfer adds no
+    /// D2H copy.  Returns the number of moved slots and the block ids whose
+    /// expert tables changed.
+    pub fn rebalance_slots_pass(
+        &mut self,
+        promoted_blocks: &[bool],
+        protected_by_block: &[Vec<u32>],
+        stream: Option<&GpuStream>,
+        budget: usize,
+    ) -> Result<(usize, Vec<u32>), String> {
+        if !self.slot_rebalance_active() || self.cfg.freeze_placement || budget == 0 {
+            return Ok((0, Vec::new()));
+        }
+        struct GroupState {
+            donors: Vec<(usize, usize)>,
+            receivers: Vec<(usize, usize)>,
+        }
+        let mut groups: Vec<GroupState> = Vec::new();
+        for group in &self.slot_groups {
+            if group.len() <= 1 {
+                continue;
+            }
+            let mut donors = Vec::new();
+            let mut receivers = Vec::new();
+            for &pos in group {
+                let cap = self.layers[pos].slot_capacity;
+                let target = self.slot_target[pos];
+                if cap > target {
+                    let block = self.layers[pos].layer as usize;
+                    if !promoted_blocks.get(block).copied().unwrap_or(true) {
+                        donors.push((pos, cap - target));
+                    }
+                } else if cap < target && self.find_free_slot(pos).is_none() {
+                    receivers.push((pos, target - cap));
+                }
+            }
+            if !donors.is_empty() && !receivers.is_empty() {
+                groups.push(GroupState { donors, receivers });
+            }
+        }
+        if groups.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let mut donor_changes: BTreeMap<usize, Vec<(u32, u64)>> = BTreeMap::new();
+        let mut exhausted: HashSet<usize> = HashSet::new();
+        let mut moved = 0usize;
+        while moved < budget {
+            let mut progress = false;
+            for gs in &mut groups {
+                if moved >= budget {
+                    break;
+                }
+                let Some(di) = gs
+                    .donors
+                    .iter()
+                    .position(|&(pos, left)| left > 0 && !exhausted.contains(&pos))
+                else {
+                    continue;
+                };
+                let Some(ri) = gs.receivers.iter().position(|&(_, left)| left > 0) else {
+                    continue;
+                };
+                let donor_pos = gs.donors[di].0;
+                let receiver_pos = gs.receivers[ri].0;
+                if self.try_lend_one_slot(
+                    donor_pos,
+                    receiver_pos,
+                    protected_by_block,
+                    &mut donor_changes,
+                    stream,
+                    false,
+                )? {
+                    moved += 1;
+                    gs.donors[di].1 -= 1;
+                    gs.receivers[ri].1 -= 1;
+                    progress = true;
+                } else {
+                    exhausted.insert(donor_pos);
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        if !donor_changes.is_empty() {
+            self.ram_victim_only.clear();
+            self.ram_victim_both.clear();
+        }
+        let changed_blocks = self.apply_donor_tables(&donor_changes, stream)?;
+        if moved > 0 {
+            self.slot_transfers += moved as u64;
+        }
+        Ok((moved, changed_blocks))
+    }
+
+    fn try_lend_one_slot(
+        &mut self,
+        donor_pos: usize,
+        receiver_pos: usize,
+        protected_by_block: &[Vec<u32>],
+        donor_changes: &mut BTreeMap<usize, Vec<(u32, u64)>>,
+        stream: Option<&GpuStream>,
+        allow_d2h: bool,
+    ) -> Result<bool, String> {
+        if self.layers[donor_pos].slot_capacity <= self.slot_target[donor_pos]
+            || self.layers[receiver_pos].slot_capacity >= self.slot_target[receiver_pos]
+        {
+            return Ok(false);
+        }
+        let slot = if let Some(slot) = self.find_free_slot(donor_pos) {
+            slot
+        } else {
+            let block = self.layers[donor_pos].layer as usize;
+            let Some(protected) = protected_by_block.get(block) else {
+                return Ok(false);
+            };
+            let mut best: Option<(f64, u64, usize, usize)> = None;
+            let mut fallback: Option<(f64, u64, usize, usize)> = None;
+            for (slot, owner) in self.layers[donor_pos].owner.iter().enumerate() {
+                let Some(idx) = *owner else {
+                    continue;
+                };
+                let expert = self.specs[idx].expert;
+                if protected.contains(&expert) {
+                    continue;
+                }
+                let key = match self.cfg.replace {
+                    ReplacePolicy::Lru => self.states[idx].last_use as f64,
+                    ReplacePolicy::Score => self.policy_key(idx),
+                };
+                let last = self.states[idx].last_use;
+                let target = if self.states[idx].ram.is_some() {
+                    &mut best
+                } else if allow_d2h {
+                    &mut fallback
+                } else {
+                    continue;
+                };
+                let better = match *target {
+                    None => true,
+                    Some((bk, bl, bs, _)) => {
+                        key < bk || (key == bk && (last < bl || (last == bl && slot < bs)))
+                    }
+                };
+                if better {
+                    *target = Some((key, last, slot, idx));
+                }
+            }
+            let Some((_, _, slot, idx)) = best.or(fallback) else {
+                return Ok(false);
+            };
+            if self.states[idx].ram.is_none() {
+                let need = self.specs[idx].ram_bytes();
+                let Some(range) = self.ram_from_copy(need)? else {
+                    return Ok(false);
+                };
+                if self.cfg.dry_run {
+                    self.stats.d2h_bytes += self.specs[idx].total_bytes() as u64;
+                } else {
+                    let Some(stream) = stream else {
+                        self.ram.free(range);
+                        return Err("slot restore D2H requires a GPU stream".into());
+                    };
+                    if let Err(e) =
+                        self.enqueue_d2h_expert(idx, donor_pos, slot, range, Some(stream))
+                    {
+                        self.ram.free(range);
+                        return Err(e);
+                    }
+                }
+                self.states[idx].ram = Some(range);
+            }
+            let expert = self.specs[idx].expert;
+            self.states[idx].vram_slot = None;
+            self.layers[donor_pos].owner[slot] = None;
+            donor_changes
+                .entry(donor_pos)
+                .or_default()
+                .push((expert, 0));
+            slot
+        };
+        let loc = self.layers[donor_pos].slot_locs[slot];
+        let moved_owner = {
+            let l = &mut self.layers[donor_pos];
+            let _ = l.owner.swap_remove(slot);
+            let _ = l.slot_locs.swap_remove(slot);
+            l.slot_capacity = l.owner.len();
+            l.owner.get(slot).copied().flatten()
+        };
+        if let Some(idx) = moved_owner {
+            self.states[idx].vram_slot = Some(slot as u32);
+        }
+        let l = &mut self.layers[receiver_pos];
+        l.owner.push(None);
+        l.slot_locs.push(loc);
+        l.slot_capacity = l.owner.len();
+        Ok(true)
+    }
+
+    fn try_apply_gpu_layer_promotions(
+        &mut self,
+        layer: u32,
+        unique_ids: &[u32],
+        misses: &[GpuPromotion],
+        stream: Option<&GpuStream>,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let pos = *self.layer_pos.get(&layer).ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
+        let find = |lookup: &HashMap<(u32, u32), usize>, id: u32| {
+            lookup.get(&(layer, id)).copied().ok_or_else(|| format!("layer {layer} has no expert {id}"))
+        };
         if self.cfg.freeze_placement {
             return Ok(0);
         }
@@ -6515,5 +7175,381 @@ mod tests {
                 let _ = std::fs::remove_file(&file);
             }
         }
+    }
+
+    fn slot_test_model(
+        up: usize,
+        down: usize,
+        experts: u32,
+        caps: &[usize],
+    ) -> ExpertWarehouse {
+        let mut specs = Vec::new();
+        for layer in 0..caps.len() as u32 {
+            for expert in 0..experts {
+                specs.push(make_spec(layer, expert, up, down, 64));
+            }
+        }
+        let layers = caps
+            .iter()
+            .enumerate()
+            .map(|(i, &slot_capacity)| LayerConfig {
+                layer: i as u32,
+                slot_capacity,
+            })
+            .collect();
+        let mut cfg = WarehouseConfig::dry_run(0);
+        cfg.replace = ReplacePolicy::Lru;
+        cfg.slot_rebalance = true;
+        ExpertWarehouse::new(None, specs, layers, cfg, None).unwrap()
+    }
+
+    fn fill_slot_pool(wh: &mut ExpertWarehouse, layer: u32, slots: usize, ram: bool) {
+        let pos = *wh.layer_pos.get(&layer).unwrap();
+        for slot in 0..slots {
+            let idx = *wh.lookup.get(&(layer, slot as u32)).unwrap();
+            wh.layers[pos].owner[slot] = Some(idx);
+            wh.states[idx].vram_slot = Some(slot as u32);
+            wh.states[idx].last_use = slot as u64;
+            if ram {
+                wh.states[idx].ram = Some(RamRange {
+                    chunk: 0,
+                    offset: 0,
+                    len: 0,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn slot_rebalance_targets_use_answer_tokens_only() {
+        let mut wh = slot_test_model(1024, 1024, 80, &[70, 70]);
+        assert_eq!(wh.slot_groups.len(), 1);
+        wh.observe_selection_ids(0, &[0, 1, 2]);
+        assert_eq!(wh.states[0].decode_count, 0);
+        for expert in 0..76u32 {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            wh.states[idx].decode_count = 100;
+        }
+        wh.set_answer_phase(true);
+        for _ in 0..127 {
+            wh.note_answer_step();
+        }
+        assert_eq!(wh.slot_targets(), &[70, 70]);
+        wh.note_answer_step();
+        assert_eq!(wh.answer_tokens(), 128);
+        wh.maybe_update_slot_targets();
+        assert_eq!(wh.slot_targets(), &[76, 64]);
+
+        // The next update is 256 answer tokens later.
+        for expert in 0..76u32 {
+            let idx = *wh.lookup.get(&(0, expert)).unwrap();
+            wh.states[idx].decode_count = 0;
+            let idx = *wh.lookup.get(&(1, expert)).unwrap();
+            wh.states[idx].decode_count = 100;
+        }
+        for _ in 0..255 {
+            wh.note_answer_step();
+        }
+        assert_eq!(wh.answer_tokens(), 383);
+        assert_eq!(wh.slot_targets(), &[76, 64]);
+        wh.note_answer_step();
+        assert_eq!(wh.answer_tokens(), 384);
+        wh.maybe_update_slot_targets();
+        assert_eq!(wh.slot_targets(), &[64, 76]);
+
+        wh.observe_selection_ids(1, &[0]);
+        let idx = *wh.lookup.get(&(1, 0)).unwrap();
+        assert_eq!(wh.states[idx].decode_count, 100);
+    }
+
+    #[test]
+    fn slot_rebalance_lends_free_slots_only_within_one_stride() {
+        let mut wh = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh, 0, 70, false);
+        wh.slot_target = vec![76, 64];
+        let bytes = wh.slot_bytes_total();
+        let protected = vec![Vec::new(), Vec::new()];
+        let (moved, changed) = wh
+            .rebalance_slots_pass(&[false, false], &protected, None, 24)
+            .unwrap();
+        assert_eq!(moved, 6);
+        assert!(changed.is_empty());
+        assert_eq!(wh.layers[0].slot_capacity, 76);
+        assert_eq!(wh.layers[1].slot_capacity, 64);
+        assert_eq!(wh.slot_bytes_total(), bytes);
+        assert_eq!(wh.layers[0].owner.iter().filter(|o| o.is_none()).count(), 6);
+        assert_eq!(wh.layers[1].owner.len(), 64);
+
+        // A donor with promotions this pass is left alone.
+        let mut wh2 = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh2, 0, 70, false);
+        wh2.slot_target = vec![76, 64];
+        let (moved, changed) = wh2
+            .rebalance_slots_pass(&[false, true], &protected, None, 24)
+            .unwrap();
+        assert_eq!((moved, changed.len()), (0, 0));
+
+        // A receiver that still has a free slot waits until it fills it.
+        let mut wh3 = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh3, 0, 69, false);
+        wh3.slot_target = vec![76, 64];
+        let (moved, _) = wh3
+            .rebalance_slots_pass(&[false, false], &protected, None, 24)
+            .unwrap();
+        assert_eq!(moved, 0);
+
+        // Different slot strides have no group to exchange slots in.
+        let mut specs = Vec::new();
+        for expert in 0..80u32 {
+            specs.push(make_spec(0, expert, 2048, 1024, 64));
+            specs.push(make_spec(1, expert, 1024, 1024, 64));
+        }
+        let layers = vec![
+            LayerConfig { layer: 0, slot_capacity: 70 },
+            LayerConfig { layer: 1, slot_capacity: 70 },
+        ];
+        let mut cfg = WarehouseConfig::dry_run(0);
+        cfg.replace = ReplacePolicy::Lru;
+        cfg.slot_rebalance = true;
+        let mut wh4 = ExpertWarehouse::new(None, specs, layers, cfg, None).unwrap();
+        fill_slot_pool(&mut wh4, 0, 70, false);
+        wh4.slot_target = vec![76, 64];
+        let (moved, _) = wh4
+            .rebalance_slots_pass(&[false, false], &protected, None, 24)
+            .unwrap();
+        assert_eq!(moved, 0);
+    }
+
+    #[test]
+    fn slot_rebalance_evicts_ram_copies_and_clears_donor_tables() {
+        let mut wh = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh, 0, 70, false);
+        fill_slot_pool(&mut wh, 1, 70, true);
+        for pos in 0..2 {
+            for expert in 0..70usize {
+                wh.layers[pos].table_host[expert] = 0x1000 + expert as u64;
+            }
+        }
+        let protected = vec![Vec::new(), vec![0, 1, 2]];
+        wh.slot_target = vec![76, 64];
+        let bytes = wh.slot_bytes_total();
+        let (moved, changed) = wh
+            .rebalance_slots_pass(&[false, false], &protected, None, 24)
+            .unwrap();
+        assert_eq!(moved, 6);
+        assert_eq!(changed, vec![1]);
+        assert_eq!(wh.layers[0].slot_capacity, 76);
+        assert_eq!(wh.layers[1].slot_capacity, 64);
+        assert_eq!(wh.slot_bytes_total(), bytes);
+        for expert in 3..9u32 {
+            let idx = *wh.lookup.get(&(1, expert)).unwrap();
+            assert!(wh.states[idx].vram_slot.is_none(), "expert {expert}");
+            assert!(wh.states[idx].ram.is_some());
+            assert_eq!(wh.layers[1].table_host[expert as usize], 0);
+        }
+        for expert in [0u32, 1, 2, 9, 10] {
+            let idx = *wh.lookup.get(&(1, expert)).unwrap();
+            assert!(wh.states[idx].vram_slot.is_some(), "expert {expert}");
+            assert_ne!(wh.layers[1].table_host[expert as usize], 0);
+        }
+        for pos in 0..2 {
+            for (slot, owner) in wh.layers[pos].owner.iter().enumerate() {
+                if let Some(idx) = *owner {
+                    assert_eq!(wh.states[idx].vram_slot, Some(slot as u32));
+                    assert_eq!(wh.specs[idx].layer, wh.layers[pos].layer);
+                }
+            }
+        }
+
+        // With no RAM copy and no free slot, no D2H is added and no move occurs.
+        let mut wh2 = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh2, 0, 70, false);
+        fill_slot_pool(&mut wh2, 1, 70, false);
+        wh2.slot_target = vec![76, 64];
+        let empty = vec![Vec::new(), Vec::new()];
+        let (moved, changed) = wh2
+            .rebalance_slots_pass(&[false, false], &empty, None, 24)
+            .unwrap();
+        assert_eq!((moved, changed.len()), (0, 0));
+    }
+
+    #[test]
+    fn slot_rebalance_counts_only_answer_phase_selections() {
+        let mut wh = small_model(0);
+        wh.cfg.slot_rebalance = true;
+        wh.set_answer_phase(false);
+        let idx = *wh.lookup.get(&(0, 2)).unwrap();
+        wh.note_selected(&[idx]);
+        assert_eq!(wh.states[idx].use_count, 1);
+        assert_eq!(wh.states[idx].decode_count, 0);
+
+        wh.set_answer_phase(true);
+        wh.note_selected(&[idx]);
+        assert_eq!(wh.states[idx].decode_count, 1);
+        let before = wh.states[idx].decode_count;
+        wh.observe_selection_ids(0, &[2]);
+        assert_eq!(wh.states[idx].decode_count, before);
+        assert_eq!(wh.states[idx].use_count, 3);
+
+        wh.begin_deferred_observe();
+        wh.ensure_experts(0, &[2], None).unwrap();
+        wh.ensure_experts(1, &[2], None).unwrap();
+        wh.apply_deferred_observe_tokens(1, 2).unwrap();
+        assert_eq!(wh.states[idx].decode_count, before + 1);
+
+        wh.slot_target = vec![1, 1];
+        wh.reset_slot_rebalance_session();
+        assert_eq!(wh.answer_tokens(), 0);
+        assert!(!wh.answer_phase());
+        assert_eq!(wh.slot_targets(), &[4, 4]);
+        assert_eq!(wh.states[idx].decode_count, 0);
+        assert_eq!(wh.states[idx].use_count, 4);
+    }
+
+    #[test]
+    fn slot_rebalance_restores_equal_capacities_without_losing_experts() {
+        let mut wh = slot_test_model(1024, 1024, 80, &[70, 70]);
+        fill_slot_pool(&mut wh, 0, 70, false);
+        fill_slot_pool(&mut wh, 1, 70, true);
+        let protected = vec![Vec::new(), Vec::new()];
+        wh.slot_target = vec![76, 64];
+        let (moved, changed) = wh
+            .rebalance_slots_pass(&[false, false], &protected, None, 24)
+            .unwrap();
+        assert_eq!((moved, changed), (6, vec![1]));
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (76, 64));
+
+        let restored = wh.restore_slot_rebalance_layout(None).unwrap();
+        assert_eq!(restored, 6);
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (70, 70));
+        assert_eq!(wh.slot_targets(), &[70, 70]);
+        assert_eq!(wh.slot_transfers(), 0);
+        assert!(!wh.answer_phase());
+        for layer in 0..2u32 {
+            for expert in 0..70u32 {
+                let idx = *wh.lookup.get(&(layer, expert)).unwrap();
+                assert!(
+                    wh.states[idx].vram_slot.is_some() || wh.states[idx].ram.is_some(),
+                    "layer {layer} expert {expert} lost both its VRAM slot and its RAM copy"
+                );
+            }
+        }
+
+        // Restoring an already equal layout is a no-op.
+        assert_eq!(wh.restore_slot_rebalance_layout(None).unwrap(), 0);
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (70, 70));
+    }
+
+    #[test]
+    fn slot_restore_leaves_capacities_unequal_when_no_victim_can_leave() {
+        let mut wh = slot_test_model(1024, 1024, 80, &[76, 64]);
+        fill_slot_pool(&mut wh, 0, 76, false);
+        fill_slot_pool(&mut wh, 1, 64, false);
+        // Pretend the load-time split was equal and a previous conversation
+        // moved six slots, but every donor resident lacks a RAM copy.
+        wh.slot_initial = vec![70, 70];
+        wh.slot_target = vec![70, 70];
+        let restored = wh.restore_slot_rebalance_layout(None).unwrap();
+        assert_eq!(restored, 0);
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (76, 64));
+        // The next session starts from the capacities that actually exist.
+        assert_eq!(wh.slot_targets(), &[76, 64]);
+        for layer in 0..2u32 {
+            for expert in 0..(if layer == 0 { 76 } else { 64 }) {
+                let idx = *wh.lookup.get(&(layer, expert)).unwrap();
+                assert!(wh.states[idx].vram_slot.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn slot_rebalance_restore_rebuilds_tables_and_copies_ramless_victim() {
+        let Ok(stream) = GpuStream::new() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let stream = Some(&stream);
+        const UP: usize = 1024;
+        const DOWN: usize = 1024;
+        let mut data = Vec::new();
+        let mut specs = Vec::new();
+        for layer in 0..2u32 {
+            for expert in 0..8u32 {
+                let mut spec = make_spec(layer, expert, UP, DOWN, 0);
+                spec.up.file_offset = data.len() as u64;
+                data.extend((0..UP).map(|i| (i as u32 * 7 + expert * 31 + layer * 101) as u8));
+                spec.down.file_offset = data.len() as u64;
+                data.extend((0..DOWN).map(|i| (i as u32 * 11 + expert * 17 + layer * 53) as u8));
+                specs.push(spec);
+            }
+        }
+        let file = std::env::temp_dir().join(format!(
+            "swik-slot-restore-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&file, &data).unwrap();
+        let mut cfg = WarehouseConfig {
+            ram_limit_bytes: 24 * 1024,
+            pinned_ram: false,
+            direct_io: false,
+            ..WarehouseConfig::vram_only()
+        };
+        cfg.slot_rebalance = true;
+        cfg.replace = ReplacePolicy::Lru;
+        let layers = vec![
+            LayerConfig { layer: 0, slot_capacity: 4 },
+            LayerConfig { layer: 1, slot_capacity: 4 },
+        ];
+        let mut wh =
+            ExpertWarehouse::new(Some(&file), specs, layers, cfg, stream).unwrap();
+
+        // Layer 1 donates two slots with RAM copies; layer 0 receives them.
+        wh.ensure_experts(1, &[0, 1, 2, 3], stream).unwrap();
+        let l1: Vec<usize> = (0..4u32)
+            .map(|e| *wh.lookup.get(&(1, e)).unwrap())
+            .collect();
+        wh.fill_ram_from_order(&l1, stream).unwrap();
+        wh.ensure_experts(0, &[0, 1, 2, 3], stream).unwrap();
+        for e in 0..4u32 {
+            let idx = *wh.lookup.get(&(0, e)).unwrap();
+            if wh.states[idx].ram.is_some() {
+                wh.evict_ram_entry(idx, false);
+            }
+        }
+        wh.slot_target = vec![6, 2];
+        let protected = vec![Vec::new(); 2];
+        let (moved, changed) = wh
+            .rebalance_slots_pass(&[false, false], &protected, stream, 24)
+            .unwrap();
+        assert_eq!((moved, changed), (2, vec![1]));
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (6, 2));
+
+        // Fill the two new layer-0 slots, then leave every layer-0 resident
+        // without a RAM copy.  Restore must perform a D2H for the victims.
+        wh.ensure_experts(0, &[4, 5], stream).unwrap();
+        for e in 0..6u32 {
+            let idx = *wh.lookup.get(&(0, e)).unwrap();
+            if wh.states[idx].ram.is_some() {
+                wh.evict_ram_entry(idx, false);
+            }
+        }
+        let restored = wh.restore_slot_rebalance_layout(stream).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!((wh.layers[0].slot_capacity, wh.layers[1].slot_capacity), (4, 4));
+        assert_eq!(wh.slot_targets(), &[4, 4]);
+        assert_consistent(&wh, stream);
+        for e in 0..6u32 {
+            let idx = *wh.lookup.get(&(0, e)).unwrap();
+            let st = &wh.states[idx];
+            assert!(st.vram_slot.is_some() || st.ram.is_some(), "expert {e} lost both");
+            if st.vram_slot.is_none() {
+                let (up, down) = wh.ram_expert_bytes(0, e).unwrap();
+                let at = e as usize * (UP + DOWN);
+                assert!(*up == data[at..at + UP], "layer 0 expert {e} up");
+                assert!(*down == data[at + UP..at + UP + DOWN], "layer 0 expert {e} down");
+            }
+        }
+        drop(wh);
+        let _ = std::fs::remove_file(&file);
     }
 }

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::gpu::{CombineWeights, ExpertItems, ExpertMatrix, HostMail, HostPicks};
-use crate::warehouse::GpuPromotion;
+use crate::warehouse::{GpuPromotion, SLOT_REBALANCE_BUDGET};
 
 /// Router buffers and copy events for up to `tokens` tokens per batch.
 pub(super) struct PickBufs {
@@ -909,6 +909,9 @@ impl NanoMoeModel {
         if !std::mem::take(&mut self.gpu_pass.on) {
             return Ok(());
         }
+        if !self.gpu_pass.verify && self.warehouse.config().slot_rebalance {
+            self.warehouse.maybe_update_slot_targets();
+        }
         stream.sync()?;
         if let Some(late) = &self.gpu_pass.promo_late {
             let failed = unsafe {
@@ -960,7 +963,28 @@ impl NanoMoeModel {
         if !self.gpu_pass.verify {
             self.warehouse.begin_deferred_observe();
         }
+        let rebalance =
+            !self.gpu_pass.verify && self.warehouse.config().slot_rebalance;
+        let mut protected_by_block = if rebalance {
+            vec![Vec::new(); self.layers.len()]
+        } else {
+            Vec::new()
+        };
+        let mut promoted_blocks = if rebalance {
+            vec![false; self.layers.len()]
+        } else {
+            Vec::new()
+        };
+        struct LayerPlan {
+            il: usize,
+            layer: u32,
+            unique_ids: Vec<u32>,
+            promotions: Vec<GpuPromotion>,
+        }
+        let mut plans: Vec<LayerPlan> = Vec::with_capacity(self.layers.len());
         let mut moe_layers = 0;
+        let mut prof_miss_groups = 0u64;
+        let mut prof_miss_items = 0u64;
         for il in 0..self.layers.len() {
             if self.layers[il].is_none() {
                 continue;
@@ -1012,26 +1036,90 @@ impl NanoMoeModel {
                         .find_map(|&(id, addr)| (id == expert).then_some(addr)),
                 })
                 .collect();
-            let moved = self.warehouse.settle_gpu_layer(
-                layer,
-                &groups.group_expert_ids,
-                &per_token,
-                &promotions,
+            let unique_ids = groups.group_expert_ids;
+            if rebalance {
+                self.warehouse.record_gpu_layer_observations(
+                    layer,
+                    &unique_ids,
+                    &per_token,
+                    promotions.len(),
+                )?;
+                protected_by_block[il] = unique_ids.clone();
+                promoted_blocks[il] = !promotions.is_empty();
+                plans.push(LayerPlan { il, layer, unique_ids, promotions });
+            } else {
+                let moved = self.warehouse.settle_gpu_layer(
+                    layer,
+                    &unique_ids,
+                    &per_token,
+                    &promotions,
+                    Some(&self.router_stream),
+                    promo_left,
+                )?;
+                promo_left = promo_left.saturating_sub(moved);
+                if moved > 0 {
+                    let mask = 1u64 << il;
+                    gpu::set_promo_ready(flags, mask, new_epoch, &self.router_stream)?;
+                    self.gpu_pass.promo_mask |= mask;
+                }
+            }
+            prof_miss_groups += miss.group_expert_ids.len() as u64;
+            prof_miss_items += miss.item_token.len() as u64;
+        }
+        if moe_layers > 0 && self.verify.is_none() {
+            return Err("verify buffers are missing".into());
+        }
+        if rebalance {
+            let (moved, changed_blocks) = self.warehouse.rebalance_slots_pass(
+                &promoted_blocks,
+                &protected_by_block,
+                Some(&self.router_stream),
+                SLOT_REBALANCE_BUDGET,
+            )?;
+            if moved > 0 {
+                let changed_tables = changed_blocks.len();
+                let mut mask = 0u64;
+                for block in changed_blocks {
+                    if block as usize >= gpu::PROMO_LAYERS {
+                        return Err(format!(
+                            "slot rebalance changed block {block}, beyond promotion flag width"
+                        ));
+                    }
+                    mask |= 1u64 << block;
+                }
+                if mask != 0 {
+                    gpu::set_promo_ready(flags, mask, new_epoch, &self.router_stream)?;
+                    self.gpu_pass.promo_mask |= mask;
+                }
+                eprintln!(
+                    "[slot-rebalance] moved {moved} slots, {changed_tables} donor tables"
+                );
+            }
+        }
+        for plan in plans {
+            if plan.promotions.is_empty() {
+                continue;
+            }
+            let moved = self.warehouse.apply_gpu_layer_promotions(
+                plan.layer,
+                &plan.unique_ids,
+                &plan.promotions,
                 Some(&self.router_stream),
                 promo_left,
             )?;
             promo_left = promo_left.saturating_sub(moved);
             if moved > 0 {
-                let mask = 1u64 << il;
+                let mask = 1u64 << plan.il;
                 gpu::set_promo_ready(flags, mask, new_epoch, &self.router_stream)?;
                 self.gpu_pass.promo_mask |= mask;
             }
-            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
-            v.prof_miss_groups += miss.group_expert_ids.len() as u64;
-            v.prof_miss_items += miss.item_token.len() as u64;
         }
         if !self.gpu_pass.verify {
             self.warehouse.apply_deferred_observe_tokens(1, moe_layers)?;
+        }
+        if let Some(v) = self.verify.as_mut() {
+            v.prof_miss_groups += prof_miss_groups;
+            v.prof_miss_items += prof_miss_items;
         }
         let host_s = t.elapsed().as_secs_f64();
         nano_profile::note_host("ensure_experts", host_s);

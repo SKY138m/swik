@@ -1939,6 +1939,236 @@ The experiment was therefore not adopted and no output kernel was changed.
 - The output-head bound measurement had 0 violations in 134,217,728 word
   scores; the largest `|exact - approx| / bound` ratio was 0.1828.
 
+## Online per-layer VRAM slot rebalancing
+
+`nano_run generate --slot-rebalance`, `nano_run eval-tokens --slot-rebalance`
+and `swik serve --slot-rebalance` opt into moving whole VRAM expert slots
+between MoE layers while a model answers.  The total expert VRAM stays at the
+load-time 5,767 slots (11.205 GiB, B = 12,031,672,320 bytes) and the number of
+slots per layer changes.  The option is off by default.
+
+### Result
+
+Same release binary, off vs on, three questions and three runs each, 5,767
+slots, 18.0 GiB RAM, 512 generated tokens with `--ignore-eos`, no counts warm
+start and no MTP.  Runs were interleaved and the off/on order alternated;
+times are medians of three.  Answer-window counters come from
+`[decode-warehouse]`, not the prompt-inclusive final warehouse totals.
+
+| Question | Decode off (s) | Decode on (s) | Change | Answer hit off/on | Answer loads off/on | Answer H2D off/on (GiB) | Answer D2H off/on (GiB) | H2D+D2H sum change (GiB, %) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Korean (ko-03) | 4.787 | 4.752 | -0.73% | 92.42% / 92.89% | 10840 / 10173 (-6.15%) | 19.529 / 18.205 | 6.280 / 6.299 | -1.305 (-5.1%) |
+| Code (code-03) | 4.208 | 4.213 | +0.12% | 95.62% / 95.65% | 6267 / 6221 (-0.73%) | 11.723 / 11.609 | 3.793 / 3.983 | +0.076 (+0.5%) |
+| English (en-03) | 4.884 | 4.820 | -1.31% | 91.78% / 92.21% | 11756 / 11140 (-5.24%) | 21.618 / 20.462 | 6.483 / 6.566 | -1.073 (-3.8%) |
+
+Individual decode times (s, same order as the runs): ko-03 off 4.775/4.787/4.791 on 4.796/4.750/4.752; code-03 off 4.207/4.208/4.702 on 4.213/4.237/4.195; en-03 off 4.889/4.884/4.860 on 5.166/4.820/4.801.  The
+median changes are small: English is slightly faster, Korean is close to run
+noise, and code has no gain.
+
+Decode time changed by -0.73% / +0.12% / -1.31%
+(Korean / code / English; positive is slower), while answer-window expert
+loads changed by
+-6.15% / -0.73% / -5.24%.
+The generated token sequences and their SHA-256 were identical for every
+off/on pair of each question (short SHA-256: `ko-03` `adbc2614956e892a`,
+`code-03` `3df101db42d3cd69`, `en-03` `63be40ee15fc9e85`).
+Answer-window SSD reads were zero in both
+modes.  Online slot moves themselves add no D2H; the answer-window D2H rose
+in all three questions (see the table), which is consistent with the changed
+placement changing later promotion victims.  The sum of answer-window H2D
+and D2H changed by -1.305 (-5.1%) / +0.076 (+0.5%) / -1.073 (-3.8%) GiB (negative means less).
+
+The option adds no wait for a copy: up to 24 whole slots move per pass and
+the moves are spread over many tokens (the on runs moved
+385/347/380 slots over 511 steps).  The
+target recomputation at the 128 and 384 answer-token checkpoints runs on the
+next GPU pass before its synchronization; the latency table shows the
+checkpoint steps and the following steps separately.  Five of the six
+following-step medians (steps 129 and 385) were 0.15-0.64 ms higher; the
+option adds no extra GPU sync.  p99 host-visible forward time changed by
++0.202 / -0.051 / -0.416 ms
+(positive means a longer tail).  The measurements show a small tail change
+and a small average speed change, not a whole-token stall.
+
+| Question | p50 off/on (ms) | p95 off/on (ms) | p99 off/on (ms) | Median max off/on (ms) | Step 128 off/on (ms) | Step 129 off/on (ms) | Step 384 off/on (ms) | Step 385 off/on (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Korean (ko-03) | 9.013 / 8.861 | 12.585 / 12.703 | 13.858 / 14.060 | 15.419 / 15.457 | 10.002 / 10.278 | 10.066 / 10.558 | 7.896 / 7.848 | 9.725 / 10.054 |
+| Code (code-03) | 7.735 / 7.743 | 11.292 / 11.336 | 13.584 / 13.533 | 14.135 / 14.084 | 8.711 / 8.669 | 8.971 / 9.119 | 8.257 / 8.439 | 7.613 / 8.257 |
+| English (en-03) | 9.303 / 9.087 | 12.699 / 12.720 | 15.336 / 14.920 | 18.023 / 17.920 | 7.819 / 7.908 | 9.681 / 9.971 | 7.428 / 7.263 | 10.436 / 10.145 |
+
+`--decode-latency` measures each `forward_token` call's host-visible wall
+time, prints the five slowest steps, and needs no GPU sync.  Step 128/384 is
+the checkpoint step; step 129/385 is the first pass that applies the new
+targets.  A few individual runs had a single outlier far above their p99:
+the largest single-run maxima were 452 ms (off, code run 3) and
+352 ms (on, English run 1).  The cause was not identified.  The table reports
+per-run maxima as medians and uses p99 as the tail metric.
+
+The per-byte ideal from the 300-conversation replay is not reached: this is
+a same-stride implementation.  The replay's answer-token estimate for
+same-stride slot lending with answer-only counts was 10.84% / 7.25% / 10.39%
+miss-byte reduction (Korean / code / English), and an unconstrained
+cross-stride slot allocation was 26.55% / 15.97% / 25.21%.  The measured
+answer-window load reductions above are lower, especially for code.  The
+replay is a miss-byte estimate on a different sample and metric from the
+measured engine load counts; it is not a performance prediction for these
+three questions, and the difference was not isolated.  A shared slot arena
+for cross-stride bytes is future work.
+
+### How it works
+
+- Capacities at load are recorded.  Only layers with the same
+  `slot_stride` form a group, and each group's total slots are conserved.
+- Each expert has an answer-only `decode_count`.  Prompt selections and the
+  existing `use_count`/decay counters still drive replacement but do not feed
+  this count.
+- At 128 answer tokens and every 256 after that (384, 640, ...), the target
+  capacities are recomputed.  Every layer starts at `min(64, expert_count)`.
+  Extra slots go one at a time to the layer whose next most-used expert has
+  the largest answer count.  Inside a same-stride group every slot has the
+  same byte cost, so this is the marginal benefit per byte.  Ties prefer the
+  smaller current target.  The target computation is scheduled on the next
+  GPU pass before its sync so its host work can overlap GPU work.
+- A GPU pass records all layer observations and plans promotions before any
+  slot move.  A donor is above its target and has no promotion in that pass.
+  A receiver is below its target and has no free slot at pass start.  The
+  donor gives a free slot first, otherwise its coldest resident with a RAM
+  copy that the pass did not select.  Its table entry is cleared, its
+  promotion flag is raised before receiver promotions, and the receiver's new
+  empty slot is filled by its next promotion (the existing scratch-to-slot D2D
+  path when available).  Up to 24 slots move per pass.  Online moves add no
+  D2H and no SSD read.
+- A conversation reset restores the load-time capacities.  It prefers free
+  slots and RAM-copy victims; if a donor has neither at this boundary it may
+  copy the coldest resident to RAM (D2H).  It then rebuilds every per-layer
+  device table from slot ownership and synchronizes.  That also repairs table
+  state after a failed promotion copy.  Decode never performs the boundary
+  D2H.
+- The option uses the existing GPU pass and `router_stream`; no new VRAM
+  buffers or streaming kernels are added.  It is rejected with `--share-kv`,
+  `--cpu-experts`, `--freeze-placement`, `--force-resident`,
+  `--defer-prompt-refill`, `--timing`/`--timeline`, and `--mtp-model`; the
+  server rejects CPU-expert, frozen-placement and MTP combinations.
+- With the flag off, the per-layer observation/promotion order and the
+  deferred-observation order are the same as the base.  In a separate
+  base/off/on check (one run each) with the release binary at commit 88698a8
+  (`off` is the same binary as `on` without the option), the off runs had the same
+  warehouse counters as base; off decode was within 0.5% of base on the three
+  single runs (ko 4.745/4.762 s, code 4.180/4.198 s, en 4.868/4.857 s for
+  base/off).
+
+### Measurement method
+
+- Model: `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` on the RX 9070
+  (`gfx1201`), 5,767 expert slots (11.205 GiB), 18.0 GiB RAM, context 2048,
+  `--no-warm-start`, no counts file, no MTP, default replacement policy.
+- Questions: `ko-03`, `code-03` and `en-03` from
+  `benchmarks/expert_usage/questions.json` (prompt lengths 37, 95 and 39
+  tokens).  Each run generated 512 tokens with `--ignore-eos`.
+- Off/on use the same release binary; the runs were interleaved and the
+  order alternated.  The base/off/on check (one run each) used the release
+  binary at commit 88698a8 (the parent `fix/nano-expert-promotion` branch).
+- `--decode-latency` (new, generate only, non-MTP) measures each
+  `forward_token` call, prints p50/p95/p99/max, the five slowest steps and
+  steps 128/129/384/385, and does not synchronize the GPU.
+  `--warehouse-status` prints the answer-window
+  `[decode-warehouse]` counters used above.
+- Replay estimate: the 300 final conversations in
+  `benchmarks/expert_usage/records` (Korean 121, code 30, English 119) were
+  replayed through the per-layer LRU proxy, observing answer tokens only.
+  This is an estimate, not a GPU run.  Baseline answer miss bytes were
+  40.429 MB/token (Korean), 51.126 (code) and 43.084 (English).  Ideal
+  unconstrained slot allocation after 128 answer tokens reduced miss bytes by
+  26.55% / 15.97% / 25.21%; same-stride, answer-only counts every 256 tokens
+  reduced them by 10.84% / 7.25% / 10.39%.  Prompt-only counts were harmful
+  for short prompts (Korean +14.2pp, code +51.8pp, English +29.5pp miss
+  bytes), so prompt selections do not feed the new counter.
+
+### Limits
+
+- Same-stride only.  Exchanging bytes between different strides would need a
+  shared slot arena or changed per-layer buffers; this PR keeps the existing
+  per-layer slot buffers.  The global per-byte criterion is therefore only
+  partially met.
+- The real speed gain is small and question-dependent (see the decode table):
+  English is slightly faster, Korean is close to run noise, and code has no
+  gain.  This is not a step that reaches 5.000 ms/token: the `--force-resident`
+  no-expert-copy bound was about 1.982 s for 256 tokens (7.7 ms/token), so
+  compute and wait time remain the main work.
+- Answers shorter than 128 tokens get no target update.  The 512-token
+  `--ignore-eos` measurements are not a general answer-length distribution,
+  and there is one question per language rather than the 300-conversation
+  set.
+- These runs used 18.0 GiB RAM and had zero answer-window SSD reads.  Long
+  conversations with RAM eviction and SSD reads were not validated.
+- The target uses cumulative answer selection counts, with no decay or
+  hysteresis; a late topic shift is still weighted by all earlier answer
+  tokens.  The 128/256 schedule, minimum 64 slots and budget 24 are fixed
+  constants.
+- `--moe-graph` is allowed with the option but was not measured here.
+  `--slot-rebalance` rejects `--timing`/`--timeline`, so the latency flag
+  above is the per-step measurement path.
+- The latency numbers are host-visible `forward_token` wall times, not pure
+  GPU kernel times.  The median max is shown; individual host or environment
+  outliers can exceed it, and their cause was not identified.
+- Restore may leave capacities unequal if no free/RAM-copy victim exists and
+  RAM cannot be allocated; it logs residual counts.  Failure recovery covers
+  table/owner consistency at conversation boundaries.  A promotion copy that
+  is queued successfully but fails only at stream sync can leave the owner
+  recorded for a slot whose bytes are incomplete; the request aborts, and the
+  model should be reloaded before trusting a later request.  The same applies
+  to a queued D2H at reset.  This failure path is a merge-review item; there
+  is no in-request hot recovery of a failed copy.
+- A temporary D2H is possible only at a conversation reset, when restore
+  cannot find a free or RAM-copy victim.  It is not on the decode path.
+- Full-run SSD reads include the prompt and were identical for off/on; the
+  answer window had zero SSD reads in both modes.
+
+### Checks
+
+- `cargo check --all-targets`: pass.
+- `cargo test --lib`: 203 passed, 2 ignored.  The slot tests include
+  answer-only counters, same-stride donation, RAM-copy victim selection,
+  restore without losing experts, restore residual handling, and a live-GPU
+  restore test that rebuilds per-layer tables and copies a RAM-less victim
+  (skipped when no GPU is available).
+- `cargo build --release --bin nano_run --bin swik`: pass.
+- 18 final runs (off/on, three questions, three repeats): answer token
+  sequences and SHA-256 identical, answer-window SSD reads zero.  The
+  base/off/on comparison also had identical warehouse counters for base and
+  off.
+- `eval-tokens` 256-token off/on runs, with all tokens as answer and with
+  `--prompt-tokens 64`, produced the same SWIKLOG1 SHA-256
+  `8beaa06a3802256a8963c90cea4d5200e7de5c6453cd1f337ad6a87ec36150b9` in all
+  four runs.  The rebalancing runs moved slots; the prompt-token runs also
+  exercised the prompt boundary before answer counting started.
+- A 549-token `eval-tokens` off/on run, taken from a generated sequence and
+  crossing both the 128 and 384 answer-token target updates, produced the
+  same SWIKLOG1 SHA-256
+  `cb50d1df8e520c2da7ae9a5c64ea5fd36705557d8764696b0a84edaf49e8051b`.
+- Live server smoke test (`swik serve --slot-rebalance`, 5,767 slots, 18.0 GiB
+  RAM): the first 300-token request moved slots; the second request's
+  `reset_state` restored 236 slots with `below_initial=0 above_initial=0`
+  and completed without an error.
+- `--slot-rebalance` validation rejects `--share-kv`, `--cpu-experts`,
+  `--freeze-placement`, `--force-resident`, `--defer-prompt-refill`,
+  `--timing`/`--timeline`, and `--mtp-model`; the server config rejects
+  CPU-expert, frozen-placement and MTP combinations.
+- The live-GPU restore test is skipped when no GPU is available; it ran on
+  the RX 9070.  The server smoke test is a manual two-request run.
+
+### Completion criteria
+
+| Criterion | Result |
+| --- | --- |
+| Total expert VRAM fixed, slot count variable | **Met:** 5,767 slots / 11.205 GiB; same-stride group totals conserved; no new VRAM buffers. |
+| Allocate to layers by actual-access benefit per byte | **Partially met:** marginal answer counts per whole slot within same-stride groups; cross-stride global ideal not implemented. |
+| Start equal and reallocate from observed values | **Met in code and live tests:** answer-only counters, 128/256 schedule, same-stride targets; the server's second request restored 236 slots with zero residual and the live GPU restore test passed. |
+| Reallocation must not make decode wait | **Met for slot moves; following-step cost measured:** moves are spread under budget 24 and add no copy wait or extra GPU sync; the target recomputation runs on the next pass before its sync and five of six step 129/385 medians were 0.15-0.64 ms higher; p99 changed by +0.202/-0.051/-0.416 ms. |
+| Same answers | **Met:** generated token sequences and SHA-256 identical for each question's off/on runs; a 549-token eval crossing both target updates also matched; no kernel math change. |
+| Default off | **Met:** off uses the base per-layer promotion/observation order; off warehouse counters matched base 88698a8 in the base/off/on check. |
+| Measurable decode speedup | **Partially met:** median decode time changed by -0.73% / +0.12% / -1.31% (Korean / code / English; positive is slower); small and question-dependent. |
+
 ## MTP decoding
 
 `nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting

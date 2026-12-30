@@ -40,6 +40,7 @@ pub struct ServeArgs {
     pub preload_ram: bool,
     pub replace: String,
     pub freeze_placement: bool,
+    pub slot_rebalance: bool,
     pub counts_file: Option<PathBuf>,
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
@@ -83,6 +84,7 @@ impl Default for ServeArgs {
             preload_ram: false,
             replace: "score".into(),
             freeze_placement: false,
+            slot_rebalance: false,
             counts_file: None,
             default_counts: None,
             warm_start: true,
@@ -134,6 +136,7 @@ pub fn usage() -> String {
        --no-cpu-copies / --preload-ram\n\
        --replace <score|lru>       VRAM replacement policy (default: score)\n\
        --freeze-placement          Freeze VRAM placement (requires --cpu-experts)\n\
+       --slot-rebalance            Move expert slots between same-stride layers from answer use; off by default\n\
        --counts-file <path>        Persist expert usage counts\n\
        --default-counts <path>     Warm-start counts fallback\n\
        --no-warm-start             Ignore persisted counts on startup\n\
@@ -270,6 +273,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--preload-ram" => cfg.preload_ram = true,
             "--replace" => cfg.replace = next(&mut i, arg)?,
             "--freeze-placement" => cfg.freeze_placement = true,
+            "--slot-rebalance" => cfg.slot_rebalance = true,
             "--counts-file" => cfg.counts_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--default-counts" => cfg.default_counts = Some(PathBuf::from(next(&mut i, arg)?)),
             "--no-warm-start" => cfg.warm_start = false,
@@ -390,6 +394,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 preload_ram: cfg.preload_ram,
                 replace,
                 freeze_placement: cfg.freeze_placement,
+                slot_rebalance: cfg.slot_rebalance,
                 counts_file: cfg.counts_file.clone(),
                 default_counts: cfg.default_counts.clone(),
                 warm_start: cfg.warm_start,
