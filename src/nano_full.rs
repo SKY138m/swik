@@ -24,6 +24,8 @@ use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
 use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
+use crate::sampling::TokenSampler;
+use crate::shortlist::Shortlist;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
@@ -166,6 +168,20 @@ struct FullVerifyRuntime {
     argmax_pinned: HostPinnedBuf,
     /// Verified logits, allocated by the first call that needs them.
     logits_pinned: Option<HostPinnedBuf>,
+    /// Tokens a sampler may pick, allocated the same way.
+    shortlist: Option<Shortlist>,
+    /// The latest verification filled `shortlist`; rows that did not fit are
+    /// in `logits_pinned`.
+    short: bool,
+}
+
+/// What the host keeps of the verified logits.
+#[derive(Clone, Copy, PartialEq)]
+enum KeepLogits {
+    No,
+    /// Tokens at most this far below the best one of their row.
+    Window(f32),
+    All,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -1096,7 +1112,7 @@ impl NanoFullModel {
         tokens: &[u32],
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        let mut plan = self.forward_verify_impl(tokens, true, false, stream)?;
+        let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, stream)?;
         let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
         for row in 0..tokens.len() {
             logits.extend_from_slice(self.verify_logits(&plan, row)?);
@@ -1105,16 +1121,32 @@ impl NanoFullModel {
         Ok(plan)
     }
 
-    /// Speculative verification for sampled decoding.  The logits stay in a
-    /// pinned host buffer; read them with [`Self::verify_logits`] before the
-    /// next verification.
+    /// Speculative verification for sampled decoding.  `window` is
+    /// [`TokenSampler::window`]; draw with [`Self::sample_verified`] before
+    /// the next verification.
     pub fn forward_verify_sampled(
         &mut self,
         tokens: &[u32],
+        window: Option<f32>,
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, true, timing, stream)
+        let keep = window.map_or(KeepLogits::All, KeepLogits::Window);
+        self.forward_verify_impl(tokens, keep, timing, stream)
+    }
+
+    /// Draw the token that follows one row of the latest verification.
+    pub fn sample_verified(
+        &self,
+        plan: &FullVerifyPlan,
+        row: usize,
+        sampler: &mut TokenSampler,
+    ) -> Result<u32, String> {
+        let short = self.verify_rt.as_ref().filter(|rt| rt.short).and_then(|rt| rt.shortlist.as_ref());
+        match short.and_then(|s| s.row(row)) {
+            Some(candidates) => sampler.sample_candidates(candidates),
+            None => sampler.sample_logits(self.verify_logits(plan, row)?),
+        }
     }
 
     /// Logits of one row of the latest verification that kept them.
@@ -1144,7 +1176,7 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, false, timing, stream)
+        self.forward_verify_impl(tokens, KeepLogits::No, timing, stream)
     }
 
     /// Allow verify batches of up to `tokens` tokens (at most
@@ -1172,7 +1204,7 @@ impl NanoFullModel {
     fn forward_verify_impl(
         &mut self,
         tokens: &[u32],
-        want_logits: bool,
+        keep: KeepLogits,
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
@@ -1222,18 +1254,17 @@ impl NanoFullModel {
                     false,
                 )?,
                 logits_pinned: None,
+                shortlist: None,
+                short: false,
             });
         }
 
-        if want_logits {
-            let rt = self.verify_rt.as_mut().unwrap();
-            if rt.logits_pinned.is_none() {
-                rt.logits_pinned = Some(HostPinnedBuf::alloc(
-                    self.verify_max * cfg.n_vocab * std::mem::size_of::<f32>(),
-                    false,
-                )?);
-            }
+        let rt = self.verify_rt.as_mut().unwrap();
+        rt.short = matches!(keep, KeepLogits::Window(_));
+        if rt.short && rt.shortlist.is_none() {
+            rt.shortlist = Some(Shortlist::new(self.verify_max)?);
         }
+        let logits_bytes = self.verify_max * cfg.n_vocab * std::mem::size_of::<f32>();
 
         let result = (|| -> Result<FullVerifyPlan, String> {
             let NanoFullModel {
@@ -1396,12 +1427,27 @@ impl NanoFullModel {
                 n_tokens * std::mem::size_of::<i32>(),
                 Some(stream),
             )?;
-            if want_logits {
+            if let (KeepLogits::Window(window), Some(short)) = (keep, vrt.shortlist.as_mut()) {
+                short.launch(&logits_dev, verify_argmax_dev, n_tokens, cfg.n_vocab, window, stream)?;
+                stream.sync()?;
+            }
+            let whole: Vec<usize> = match (keep, vrt.shortlist.as_ref()) {
+                (KeepLogits::No, _) => Vec::new(),
+                (KeepLogits::Window(_), Some(short)) => {
+                    (0..n_tokens).filter(|&row| short.row(row).is_none()).collect()
+                }
+                _ => (0..n_tokens).collect(),
+            };
+            if !whole.is_empty() && vrt.logits_pinned.is_none() {
+                vrt.logits_pinned = Some(HostPinnedBuf::alloc(logits_bytes, false)?);
+            }
+            for rows in whole.chunk_by(|a, b| a + 1 == *b) {
                 let host = vrt.logits_pinned.as_mut().unwrap();
+                let at = rows[0] * cfg.n_vocab * std::mem::size_of::<f32>();
                 gpu::memcpy_d2h_async(
-                    host.as_mut_ptr() as *mut std::ffi::c_void,
-                    logits_dev.device_ptr(),
-                    n_tokens * cfg.n_vocab * std::mem::size_of::<f32>(),
+                    unsafe { (host.as_mut_ptr() as *mut u8).add(at) } as *mut std::ffi::c_void,
+                    unsafe { (logits_dev.device_ptr() as *const u8).add(at) } as *const std::ffi::c_void,
+                    rows.len() * cfg.n_vocab * std::mem::size_of::<f32>(),
                     Some(stream),
                 )?;
             }

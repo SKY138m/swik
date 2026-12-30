@@ -17,6 +17,7 @@ use std::path::Path;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glimmer_gpu::GpuQuantMatrix;
 use crate::sampling::TokenSampler;
+use crate::shortlist::Shortlist;
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig};
 use crate::nano::sparse::{
@@ -228,6 +229,7 @@ pub struct NanoMtpModel {
     margin_pinned: HostPinnedBuf,
     /// Logits of a sampled draft step.
     logits_pinned: Option<HostPinnedBuf>,
+    shortlist: Option<Shortlist>,
     h_chain_dev: DeviceBuf<f32>,
     h_norm_tmp_dev: DeviceBuf<f32>,
     // optional own head
@@ -757,6 +759,7 @@ impl NanoMtpModel {
             next_idx_pinned,
             margin_pinned,
             logits_pinned: None,
+            shortlist: None,
             h_chain_dev,
             h_norm_tmp_dev,
             own_output_matrix,
@@ -1356,19 +1359,13 @@ impl NanoMtpModel {
             4,
             Some(stream),
         )?;
-        if sampler.is_some() {
-            let host = match self.logits_pinned.as_mut() {
-                Some(host) => host,
-                None => self
-                    .logits_pinned
-                    .insert(HostPinnedBuf::alloc(cfg.n_vocab * 4, false)?),
+        let window = sampler.as_ref().and_then(|s| s.window());
+        if let Some(window) = window {
+            let short = match self.shortlist.as_mut() {
+                Some(short) => short,
+                None => self.shortlist.insert(Shortlist::new(1)?),
             };
-            gpu::memcpy_d2h_async(
-                host.as_mut_ptr() as *mut c_void,
-                logits_dev.device_ptr() as *const c_void,
-                rows * 4,
-                Some(stream),
-            )?;
+            short.launch(&logits_dev, &self.next_idx_dev, 1, rows, window, stream)?;
         }
         // Single stream sync for the entire draft step!
         stream.sync()?;
@@ -1386,13 +1383,30 @@ impl NanoMtpModel {
         }
         self.calls += 1;
 
-        let next_id = match (sampler, self.logits_pinned.as_ref()) {
-            // SAFETY: the buffer holds `n_vocab >= rows` floats and the stream
-            // was synchronized above.
-            (Some(sampler), Some(host)) => sampler.sample_logits(unsafe {
-                std::slice::from_raw_parts(host.as_ptr() as *const f32, rows)
-            })?,
-            _ => unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
+        let short = window.and_then(|_| self.shortlist.as_ref()?.row(0));
+        let next_id = match (sampler, short) {
+            (None, _) => unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
+            (Some(sampler), Some(candidates)) => sampler.sample_candidates(candidates)?,
+            (Some(sampler), None) => {
+                let host = match self.logits_pinned.as_mut() {
+                    Some(host) => host,
+                    None => self
+                        .logits_pinned
+                        .insert(HostPinnedBuf::alloc(cfg.n_vocab * 4, false)?),
+                };
+                gpu::memcpy_d2h_async(
+                    host.as_mut_ptr() as *mut c_void,
+                    logits_dev.device_ptr() as *const c_void,
+                    rows * 4,
+                    Some(stream),
+                )?;
+                stream.sync()?;
+                // SAFETY: the buffer holds `n_vocab >= rows` floats and the
+                // copy has ended.
+                sampler.sample_logits(unsafe {
+                    std::slice::from_raw_parts(host.as_ptr() as *const f32, rows)
+                })?
+            }
         };
         let margin = unsafe { *(self.margin_pinned.as_ptr() as *const f32) };
         Ok((next_id, margin))

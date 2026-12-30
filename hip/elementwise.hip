@@ -629,6 +629,39 @@ __global__ __launch_bounds__(256) void argmax_batch_f32_kernel(
     if (tid == 0) out_ids[row] = s_idx[0];
 }
 
+// Per row, the tokens at most `window` below the row's best token.  A row of
+// `out` holds 2 * (cap + 1) words: the number found (may exceed cap), up to cap
+// ids, an unused word, and the logits of those ids.
+__global__ __launch_bounds__(256) void shortlist_f32_kernel(
+    const float* __restrict__   logits,
+    const int32_t* __restrict__ best,
+    uint32_t* __restrict__      out,
+    int32_t                     n_vocab,
+    int32_t                     cap,
+    float                       window
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* r = logits + static_cast<size_t>(row) * n_vocab;
+    uint32_t* o = out + static_cast<size_t>(row) * 2 * (cap + 1);
+    __shared__ unsigned int s_found;
+    if (tid == 0) s_found = 0u;
+    __syncthreads();
+    const float floor = r[best[row]] - window;
+    for (int i = tid; i < n_vocab; i += 256) {
+        const float v = r[i];
+        if (v >= floor) {
+            const unsigned int at = atomicAdd(&s_found, 1u);
+            if (at < static_cast<unsigned int>(cap)) {
+                o[1 + at] = static_cast<uint32_t>(i);
+                reinterpret_cast<float*>(o)[cap + 1 + at] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) o[0] = s_found;
+}
+
 // Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to the top-16 winners.
 __global__ __launch_bounds__(512) void topk16_logits_f32_kernel(
     const float* __restrict__ logits,
@@ -794,6 +827,25 @@ int32_t my_hip_argmax_batch_f32(
         argmax_batch_f32_kernel,
         dim3(m), dim3(256), 0, static_cast<hipStream_t>(stream),
         logits, out_ids, n_vocab
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_shortlist_f32(
+    const float*   logits,
+    const int32_t* best,
+    uint32_t*      out,
+    int32_t        m,
+    int32_t        n_vocab,
+    int32_t        cap,
+    float          window,
+    void*          stream
+) {
+    if (m <= 0 || n_vocab <= 0 || cap <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        shortlist_f32_kernel,
+        dim3(m), dim3(256), 0, static_cast<hipStream_t>(stream),
+        logits, best, out, n_vocab, cap, window
     );
     return static_cast<int32_t>(hipGetLastError());
 }

@@ -4060,6 +4060,39 @@ pub fn nano_moe_flag_release(
     )
 }
 
+/// List, per row of `logits`, up to `cap` tokens at most `window` below the
+/// row's best token.  Rows of `out` hold `2 * (cap + 1)` words.
+#[allow(clippy::too_many_arguments)]
+pub fn shortlist_f32(
+    logits: &DeviceBuf<f32>,
+    best: &DeviceBuf<i32>,
+    out: &mut DeviceBuf<u32>,
+    m: usize,
+    n_vocab: usize,
+    cap: usize,
+    window: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if logits.len() < m * n_vocab || best.len() < m || out.len() < m * 2 * (cap + 1) {
+        return Err("shortlist_f32 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_shortlist_f32(
+                logits.as_ptr(),
+                best.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_vocab).map_err(|_| "n_vocab overflow")?,
+                i32::try_from(cap).map_err(|_| "cap overflow")?,
+                window,
+                stream_ptr(stream),
+            )
+        },
+        "shortlist_f32",
+    )
+}
+
 /// Batch argmax over [m, n_vocab] F32 logits -> [m] int32 token IDs.
 pub fn argmax_batch_f32(
     logits: &DeviceBuf<f32>,

@@ -153,6 +153,15 @@ impl TokenSampler {
         self.params
     }
 
+    /// How far below the best logit a token may be and still be drawn; `None`
+    /// when the choice depends on the whole vocabulary.
+    pub fn window(&self) -> Option<f32> {
+        let SamplingParams { temperature, top_p, min_p, .. } = self.params;
+        // Top-p needs the probability mass of every token.
+        (!self.params.is_greedy() && min_p > 0.0 && top_p >= 1.0)
+            .then(|| (-(min_p as f64).ln() * temperature as f64) as f32)
+    }
+
     /// Sample one token ID directly from a vocabulary logit slice.
     pub fn sample_logits(&mut self, logits: &[f32]) -> Result<u32, String> {
         if logits.is_empty() {
@@ -169,22 +178,23 @@ impl TokenSampler {
             }
         }
         // The vocabulary has 262,144 entries and min-p keeps only a few of
-        // them, so drop the rest before the sort below.  Top-p needs the
-        // probability mass of every token and keeps the full list.
-        let floor = if self.params.min_p > 0.0 && self.params.top_p >= 1.0 {
-            // Slightly below the threshold; step 4 applies it exactly.
-            max_logit as f64
-                + (self.params.min_p as f64).ln() * self.params.temperature as f64
-                - 1e-3 * (1.0 + max_logit.abs() as f64)
-        } else {
-            f64::NEG_INFINITY
-        } as f32;
-        let mut candidates: Vec<(u32, f32)> = logits
+        // them, so drop the rest before the sort below.
+        let floor = self.window().map_or(f32::NEG_INFINITY, |w| {
+            // Slightly below the threshold; the min-p step applies it exactly.
+            max_logit - w - 1e-3 * (1.0 + max_logit.abs())
+        });
+        let candidates: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite() && **v >= floor)
             .map(|(i, &v)| (i as u32, v))
             .collect();
+        self.sample_candidates(candidates)
+    }
+
+    /// Sample from tokens and their logits, which must include every token
+    /// inside [`Self::window`].
+    pub fn sample_candidates(&mut self, mut candidates: Vec<(u32, f32)>) -> Result<u32, String> {
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -359,6 +369,25 @@ mod tests {
         assert!(p.validate().is_err());
         p.min_p = 1.5;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn candidates_draw_like_the_whole_vocabulary() {
+        let logits: Vec<f32> = (0..500).map(|i| (i * 37 % 101) as f32 * 0.1).collect();
+        for (temperature, top_k) in [(1.0, 0), (0.6, 0), (1.0, 5)] {
+            let params = SamplingParams { temperature, top_k, seed: Some(3), ..SamplingParams::nano_default() };
+            let mut a = TokenSampler::new(params).unwrap();
+            let mut b = a.clone();
+            let floor = 10.0 - a.window().unwrap() - 0.01;
+            let mut few: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).filter(|c| c.1 >= floor).collect();
+            few.reverse();
+            for _ in 0..50 {
+                assert_eq!(a.sample_logits(&logits), b.sample_candidates(few.clone()));
+            }
+        }
+        let top_p = SamplingParams { top_p: 0.9, ..SamplingParams::nano_default() };
+        assert_eq!(TokenSampler::new(top_p).unwrap().window(), None);
+        assert_eq!(TokenSampler::new(SamplingParams::greedy()).unwrap().window(), None);
     }
 
     #[test]

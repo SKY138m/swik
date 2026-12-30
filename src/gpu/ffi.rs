@@ -1056,6 +1056,17 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_shortlist_f32(
+        logits: *const f32,
+        best: *const i32,
+        out: *mut u32,
+        m: i32,
+        n_vocab: i32,
+        cap: i32,
+        window: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_topk16_logits_f32(
         logits: *const f32,
         out_ids: *mut i32,

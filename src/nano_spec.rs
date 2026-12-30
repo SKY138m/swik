@@ -902,8 +902,8 @@ impl SpecSession {
         candidates.extend_from_slice(&drafts);
         model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
         let verify_start = Instant::now();
-        let mut plan = if sampler.is_some() {
-            model.forward_verify_sampled(&candidates, self.cfg.timing, stream)?
+        let mut plan = if let Some(s) = sampler.as_deref() {
+            model.forward_verify_sampled(&candidates, s.window(), self.cfg.timing, stream)?
         } else {
             model.forward_verify_argmax_timed(&candidates, self.cfg.timing, stream)?
         };
@@ -912,7 +912,7 @@ impl SpecSession {
         let mut accepted = 0usize;
         let bonus = loop {
             let token = match sampler.as_deref_mut() {
-                Some(s) => s.sample_logits(model.verify_logits(&plan, accepted)?)?,
+                Some(s) => model.sample_verified(&plan, accepted, s)?,
                 None => plan.argmax_ids[accepted],
             };
             if drafts.get(accepted) != Some(&token) {

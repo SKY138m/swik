@@ -1214,6 +1214,18 @@ int32_t my_hip_argmax_batch_f32(
     void*        stream
 );
 
+/// Per-row ids and logits of the tokens at most `window` below token best[row].
+int32_t my_hip_shortlist_f32(
+    const float*   logits,
+    const int32_t* best,
+    uint32_t*      out,
+    int32_t        m,
+    int32_t        n_vocab,
+    int32_t        cap,
+    float          window,
+    void*          stream
+);
+
 /// Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to winners.
 int32_t my_hip_topk16_logits_f32(
     const float* logits,
