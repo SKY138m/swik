@@ -506,6 +506,8 @@ struct SuffixDraft {
 pub struct SpecSession {
     cfg: SpecConfig,
     pub stats: SpecStats,
+    /// Token before `current`.
+    prev: u32,
     suffix: Option<SuffixDrafter>,
     /// Present with `--mtp-long-copy`.
     copy_len: Option<CopyLength>,
@@ -560,6 +562,7 @@ impl SpecSession {
     pub fn new(cfg: SpecConfig, prompt: &[usize], last_hidden: Vec<f32>) -> Result<Self, String> {
         check_width(cfg.width)?;
         Ok(Self {
+            prev: prompt.last().map_or(0, |&t| t as u32),
             suffix: cfg.suffix.then(|| SuffixDrafter::new(prompt)),
             stats: SpecStats {
                 disabled: cfg.suffix_only,
@@ -663,6 +666,7 @@ impl SpecSession {
             if let Some(h) = hidden {
                 self.h_pending = h;
             }
+            self.prev = current;
             return Ok(SpecRound {
                 tokens: vec![current],
                 next: Some(next),
@@ -694,6 +698,7 @@ impl SpecSession {
         if self.probe_left == 0 {
             self.finish_probe();
         }
+        self.prev = current;
         Ok(SpecRound {
             tokens: vec![current],
             next: Some(next),
@@ -759,7 +764,7 @@ impl SpecSession {
         limit: usize,
         stream: &GpuStream,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
-        let NanoFullModel { gpu, cpu, mtp, .. } = model;
+        let NanoFullModel { gpu, cpu, mtp, moe, .. } = model;
         let mtp = mtp.as_mut().ok_or("MTP model is missing")?;
         let mut drafts = Vec::with_capacity(width);
         let mut margins = Vec::with_capacity(width);
@@ -785,6 +790,9 @@ impl SpecSession {
                     stream,
                 )?
             };
+            if self.cfg.opts.prefetch {
+                moe.warehouse.read_ahead(token, draft);
+            }
             drafts.push(draft);
             margins.push(margin);
             token = draft;
@@ -826,6 +834,17 @@ impl SpecSession {
             0
         };
         let draft_start = Instant::now();
+        if self.cfg.opts.prefetch {
+            let w = &mut model.moe.warehouse;
+            w.begin_read_ahead();
+            w.read_ahead(self.prev, current);
+            let copied = suffix_draft.as_ref().map_or(&[][..], |d| &d.tokens);
+            let mut prev = current;
+            for &token in copied {
+                w.read_ahead(prev, token);
+                prev = token;
+            }
+        }
         let suffix = suffix_draft.is_some();
         let source = suffix_draft.as_ref().map(|d| d.source.clone());
         let (drafts, margins) = match suffix_draft {
@@ -837,6 +856,9 @@ impl SpecSession {
         let mut candidates = Vec::with_capacity(1 + drafts.len());
         candidates.push(current);
         candidates.extend_from_slice(&drafts);
+        if self.cfg.opts.prefetch {
+            model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
+        }
         let verify_start = Instant::now();
         let mut plan = if sampler.is_some() {
             model.forward_verify_sampled(&candidates, self.cfg.timing, stream)?
@@ -922,6 +944,7 @@ impl SpecSession {
         for &token in &candidates[1..] {
             self.remember(token);
         }
+        self.prev = candidates[accepted];
         if let (Some(source), Some(r), Some(s)) = (source, &mut self.copy_resume, &self.suffix) {
             r.note(source, accepted, s.history().len());
         }

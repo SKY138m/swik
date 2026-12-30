@@ -8,7 +8,8 @@ pub const SPEC_USAGE: &str = "\
        --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass\n\
        --mtp-copy-resume           Continue a copied passage after a small edit in it\n\
        --mtp-extend <N>            Lengthen an MTP draft with earlier text once N tokens match (3..16)\n\
-       --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost";
+       --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost\n\
+       --mtp-prefetch              Read predicted experts from the SSD while drafting";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
@@ -23,6 +24,8 @@ pub struct SpecOptions {
     pub extend: usize,
     /// Longest MTP draft chosen by [`WidthPolicy`]; 0 keeps the fixed rule.
     pub wide: usize,
+    /// Read the experts that drafted tokens used before from the SSD early.
+    pub prefetch: bool,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -46,6 +49,7 @@ impl SpecOptions {
             "--mtp-copy-resume" => self.copy_resume = true,
             "--mtp-extend" => self.extend = number(flag, &value()?, 3, 16)?,
             "--mtp-wide" => self.wide = number(flag, &value()?, 4, 7)?,
+            "--mtp-prefetch" => self.prefetch = true,
             _ => return Ok(false),
         }
         Ok(true)

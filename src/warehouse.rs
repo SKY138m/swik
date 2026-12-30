@@ -28,6 +28,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::expert_ahead::{ExpertPredictor, ReadAhead, ReadFn};
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
 
 const PAGE: usize = crate::platform::PAGE_SIZE;
@@ -864,6 +865,8 @@ pub struct ExpertWarehouse {
     /// buffer for speculative verification SSD misses (remains `None` when
     /// MTP verify is not used).
     verify_ssd: Option<VerifySsdReader>,
+    /// Present with `--mtp-prefetch`.
+    ahead: Option<ExpertAhead>,
     /// Experts the running load has marked resident before their bytes were
     /// read.  A failed load takes these marks back.
     loading: Vec<usize>,
@@ -921,7 +924,16 @@ struct SsdBatchResult {
     error: Option<String>,
 }
 
+/// Guessing and early reading of SSD experts for speculative verification.
+struct ExpertAhead {
+    predictor: ExpertPredictor,
+    reader: Arc<ReadAhead>,
+    /// Token before the running verification, and its tokens.
+    verifying: Option<(u32, Vec<u32>)>,
+}
+
 struct SsdPoolShared {
+    ahead: Option<Arc<ReadAhead>>,
     direct: Option<File>,
     buffered: Option<File>,
     state: Mutex<SsdPoolState>,
@@ -941,12 +953,22 @@ struct SsdPoolState {
 fn run_one_ssd_job(
     direct: Option<&File>,
     buffered: Option<&File>,
+    ahead: Option<&ReadAhead>,
     scratch: &mut AlignedScratch,
     job: SsdReadJob,
     acc: &mut SsdBatchResult,
 ) {
     if job.bytes == 0 {
         return;
+    }
+    if let Some(ahead) = ahead {
+        // SAFETY: `dst` is the job's own range of `bytes` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst, job.bytes) };
+        if ahead.take(job.file_offset, dst) {
+            acc.reads += 1;
+            acc.bytes += job.bytes as u64;
+            return;
+        }
     }
     if let Some(file) = direct {
         let shift = (job.file_offset % PAGE as u64) as usize;
@@ -998,6 +1020,7 @@ impl VerifySsdReader {
         buffered: Option<&File>,
         scratch_bytes: usize,
         staging_bytes: usize,
+        ahead: Option<Arc<ReadAhead>>,
     ) -> Result<Self, String> {
         let direct_clone = match direct {
             Some(f) => Some(f.try_clone().map_err(|e| format!("clone direct file: {e}"))?),
@@ -1010,6 +1033,7 @@ impl VerifySsdReader {
         let main_scratch = AlignedScratch::new(scratch_bytes)?;
         let staging = HostPinnedBuf::alloc(staging_bytes, false)?;
         let shared = Arc::new(SsdPoolShared {
+            ahead,
             direct: direct_clone,
             buffered: buffered_clone,
             state: Mutex::new(SsdPoolState {
@@ -1060,6 +1084,7 @@ impl VerifySsdReader {
                             run_one_ssd_job(
                                 shared_w.direct.as_ref(),
                                 shared_w.buffered.as_ref(),
+                                shared_w.ahead.as_deref(),
                                 &mut scratch_w,
                                 job,
                                 &mut local,
@@ -1099,6 +1124,7 @@ impl VerifySsdReader {
             run_one_ssd_job(
                 self.shared.direct.as_ref(),
                 self.shared.buffered.as_ref(),
+                self.shared.ahead.as_deref(),
                 &mut self.main_scratch,
                 jobs[0],
                 &mut local,
@@ -1136,6 +1162,7 @@ impl VerifySsdReader {
             run_one_ssd_job(
                 self.shared.direct.as_ref(),
                 self.shared.buffered.as_ref(),
+                self.shared.ahead.as_deref(),
                 &mut self.main_scratch,
                 job,
                 &mut local,
@@ -1444,6 +1471,7 @@ impl ExpertWarehouse {
             ram_victim_both: Vec::new(),
             ram_victim_only: Vec::new(),
             verify_ssd: None,
+            ahead: None,
             loading: Vec::new(),
         };
         if let Some(share) = wh.cfg.kv_share.clone() {
@@ -1729,6 +1757,124 @@ impl ExpertWarehouse {
     /// `ensure_experts` still loads residents and updates hit statistics,
     /// but the use counts and miss flags wait until the accepted prefix is
     /// known.  Rejected draft tokens therefore do not affect placement.
+    /// Start guessing the experts of drafted tokens and reading them early.
+    /// Call it before the first prompt.
+    pub fn enable_read_ahead(&mut self) -> Result<(), String> {
+        const READERS: usize = 2;
+        const BUDGET: usize = 256 << 20;
+        const REMEMBERED_TOKENS: usize = 16_384;
+        if self.cfg.dry_run || self.ahead.is_some() {
+            return Ok(());
+        }
+        let clone = |f: &Option<File>| -> Result<Option<File>, String> {
+            f.as_ref()
+                .map(|f| f.try_clone().map_err(|e| format!("clone model file: {e}")))
+                .transpose()
+        };
+        let largest = self
+            .specs
+            .iter()
+            .map(|s| s.up.bytes.max(s.down.bytes))
+            .max()
+            .unwrap_or(PAGE);
+        let mut readers: Vec<ReadFn> = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let (direct, buffered) = (clone(&self.direct_file)?, clone(&self.buffered_file)?);
+            let mut scratch = AlignedScratch::new(align_up(largest + 2 * PAGE, PAGE))?;
+            readers.push(Box::new(move |file_offset, bytes| {
+                let mut data = vec![0u8; bytes];
+                let job = SsdReadJob {
+                    file_offset,
+                    bytes,
+                    dst: data.as_mut_ptr(),
+                };
+                let mut result = SsdBatchResult::default();
+                run_one_ssd_job(
+                    direct.as_ref(),
+                    buffered.as_ref(),
+                    None,
+                    &mut scratch,
+                    job,
+                    &mut result,
+                );
+                result.error.is_none().then_some(data)
+            }));
+        }
+        self.ahead = Some(ExpertAhead {
+            predictor: ExpertPredictor::new(REMEMBERED_TOKENS),
+            reader: Arc::new(ReadAhead::new(readers, BUDGET)?),
+            verifying: None,
+        });
+        // The verification reader picks the cache up when it is created.
+        self.verify_ssd = None;
+        Ok(())
+    }
+
+    pub fn reads_ahead(&self) -> bool {
+        self.ahead.is_some()
+    }
+
+    /// Remember the experts of one prompt token: `(layer, expert ids)`.
+    pub fn learn_experts<'a>(
+        &mut self,
+        prev: Option<u32>,
+        token: u32,
+        layers: impl Iterator<Item = (u32, &'a [u32])>,
+    ) {
+        let Some(ahead) = self.ahead.as_mut() else {
+            return;
+        };
+        let mut used = Vec::new();
+        for (layer, ids) in layers {
+            used.extend(
+                ids.iter()
+                    .filter_map(|&id| self.lookup.get(&(layer, id)))
+                    .map(|&idx| idx as u32),
+            );
+        }
+        ahead.predictor.learn(prev, token, used);
+    }
+
+    /// A new round starts: reads guessed for the last one are dropped.
+    pub fn begin_read_ahead(&mut self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.reader.cancel_queued();
+        }
+    }
+
+    /// Queue the SSD experts that `token` used the last time it was seen.
+    pub fn read_ahead(&mut self, prev: u32, token: u32) {
+        let Some(ahead) = &self.ahead else {
+            return;
+        };
+        let Some(experts) = ahead.predictor.predict(prev, token) else {
+            return;
+        };
+        for &idx in experts.iter() {
+            let (st, spec) = (&self.states[idx as usize], &self.specs[idx as usize]);
+            if st.ram.is_none() && st.vram_slot.is_none() {
+                ahead.reader.submit(spec.up.file_offset, spec.up.bytes);
+                ahead.reader.submit(spec.down.file_offset, spec.down.bytes);
+            }
+        }
+    }
+
+    /// The next verification computes `tokens` after `before`.
+    pub fn note_verify_tokens(&mut self, before: u32, tokens: &[u32]) {
+        if let Some(ahead) = self.ahead.as_mut() {
+            ahead.verifying = Some((before, tokens.to_vec()));
+        }
+    }
+
+    /// One log line about the reads made early.
+    pub fn read_ahead_summary(&self) -> Option<String> {
+        let s = self.ahead.as_ref()?.reader.stats();
+        Some(format!(
+            "[mtp] prefetch: {} expert parts read early, {} used",
+            s.read, s.used
+        ))
+    }
+
     pub fn begin_deferred_observe(&mut self) {
         self.deferred_observe = Some(Vec::new());
     }
@@ -1758,12 +1904,23 @@ impl ExpertWarehouse {
                 per_token[rec.token].push(rec);
             }
         }
+        let verified = self.ahead.as_mut().and_then(|a| a.verifying.take());
         for (token, entries) in per_token.iter().enumerate() {
             if entries.len() != n_moe {
                 return Err(format!(
                     "verify observation for accepted token {token} has {} layer entries, expected {n_moe}",
                     entries.len()
                 ));
+            }
+        }
+        if let (Some(ahead), Some((before, tokens))) = (self.ahead.as_mut(), verified) {
+            let mut prev = before;
+            for (&token, entries) in tokens.iter().zip(&per_token) {
+                let used = entries.iter().flat_map(|e| &e.selected);
+                ahead
+                    .predictor
+                    .learn(Some(prev), token, used.map(|&idx| idx as u32).collect());
+                prev = token;
             }
         }
         for entries in per_token {
@@ -4245,6 +4402,7 @@ impl ExpertWarehouse {
                     self.buffered_file.as_ref(),
                     scratch_bytes,
                     staging_bytes,
+                    self.ahead.as_ref().map(|a| Arc::clone(&a.reader)),
                 )?);
             }
 

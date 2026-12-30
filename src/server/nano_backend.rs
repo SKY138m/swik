@@ -126,6 +126,9 @@ impl NanoChatBackend {
             &stream,
         )?;
         configure_cpu_experts(cfg, &mut model, &stream)?;
+        if cfg.spec.opts.prefetch {
+            model.moe.warehouse.enable_read_ahead()?;
+        }
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);
         let free_gib = gpu::free_mem_bytes(cfg.device).unwrap_or(0) as f64 / (GIB as f64);
@@ -364,6 +367,9 @@ impl ChatBackend for NanoChatBackend {
                 spec.stats.summary(),
                 completion_tokens as f64 / secs.max(1e-9)
             );
+            if let Some(line) = self.model.moe.warehouse.read_ahead_summary() {
+                eprintln!("[swik serve] {line}");
+            }
         } else {
             while completion_tokens < req.max_tokens {
                 if cancel.load(Ordering::Relaxed) {

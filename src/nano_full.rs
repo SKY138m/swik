@@ -974,6 +974,19 @@ impl NanoFullModel {
             }
         }
 
+        if moe.warehouse.reads_ahead() {
+            // Only the newest tokens: older ones would be forgotten anyway.
+            const LEARNED: usize = 8192;
+            for t in n_tokens.saturating_sub(LEARNED)..n_tokens {
+                let layers = (0..cfg.n_layer).filter(|&il| cfg.is_moe(il)).map(|il| {
+                    let off = (t * cfg.n_layer + il) * used;
+                    (il as u32, &selected[off..off + used])
+                });
+                let prev = t.checked_sub(1).map(|p| tokens[p]);
+                moe.warehouse.learn_experts(prev, tokens[t], layers);
+            }
+        }
+
         // Advance the count clock token by token, after the grouped
         // computation.  Each token's layer selections are now in `selected`.
         for token in 0..n_tokens {

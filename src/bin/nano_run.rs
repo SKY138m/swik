@@ -953,6 +953,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         &stream,
     )?;
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
+    if spec_config.opts.prefetch {
+        model.moe.warehouse.enable_read_ahead()?;
+    }
     if moe_graph {
         model.enable_expert_graphs(&stream)?;
     }
@@ -1329,6 +1332,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     wr
                 );
             }
+        }
+        if let Some(line) = model.moe.warehouse.read_ahead_summary() {
+            println!("{line}");
         }
         let mtp_rounds = s.mtp_rounds;
         let mtp_drafted = s.drafted.saturating_sub(s.suffix_drafted);

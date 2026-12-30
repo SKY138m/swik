@@ -3,6 +3,7 @@ pub mod chat;
 #[cfg(feature = "hip")]
 pub mod dflash;
 pub mod engine;
+pub mod expert_ahead;
 pub mod gguf;
 #[cfg(feature = "hip")]
 pub mod glimmer_gpu;
