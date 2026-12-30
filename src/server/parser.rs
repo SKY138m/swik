@@ -9,19 +9,76 @@
 //!   - Format 2 (compact): `[TOOL_CALLS]<name>{...}`
 //!   - Format 3 (JSON array): `[TOOL_CALLS][{"name": ..., "arguments": ...}]`
 //!
+//! Control tags are recognized by token id ([`ControlTokenIds`]), never by
+//! their spelling: a model that writes `</s>` or `[ARGS]` inside a string emits
+//! ordinary text tokens, and those stay text.
+//!
 //! Also handles incremental UTF-8 assembly across split BPE tokens, custom
 //! `stop` sequences without leaking stop strings, and structured diagnostics
 //! for malformed or truncated tool calls.
 
 use serde_json::Value;
 
-const TAG_THINK_OPEN: &str = "[THINK]";
-const TAG_THINK_CLOSE: &str = "[/THINK]";
-const TAG_TOOL_CALLS: &str = "[TOOL_CALLS]";
-const TAG_ARGS: &str = "[ARGS]";
-const TAG_CALL_ID: &str = "[CALL_ID]";
-const TAG_EOS: &str = "</s>";
-const TAG_BOS: &str = "<s>";
+use crate::tokenizer::Tokenizer;
+
+/// Control tokens that structure Nano's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlTag {
+    ThinkOpen,
+    ThinkClose,
+    ToolCalls,
+    Args,
+    CallId,
+    Eos,
+    Bos,
+}
+
+impl ControlTag {
+    const ALL: [Self; 7] = [
+        Self::ThinkOpen,
+        Self::ThinkClose,
+        Self::ToolCalls,
+        Self::Args,
+        Self::CallId,
+        Self::Eos,
+        Self::Bos,
+    ];
+
+    /// Vocabulary entry of the token, which is also how it decodes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThinkOpen => "[THINK]",
+            Self::ThinkClose => "[/THINK]",
+            Self::ToolCalls => "[TOOL_CALLS]",
+            Self::Args => "[ARGS]",
+            Self::CallId => "[CALL_ID]",
+            Self::Eos => "</s>",
+            Self::Bos => "<s>",
+        }
+    }
+}
+
+/// Token ids of the [`ControlTag`]s in one model's vocabulary.
+#[derive(Clone, Debug, Default)]
+pub struct ControlTokenIds(Vec<(usize, ControlTag)>);
+
+impl ControlTokenIds {
+    pub fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
+        Self(
+            ControlTag::ALL
+                .into_iter()
+                .filter_map(|tag| Some((*tokenizer.token_to_id.get(tag.as_str())?, tag)))
+                .collect(),
+        )
+    }
+
+    pub fn tag(&self, token_id: usize) -> Option<ControlTag> {
+        self.0
+            .iter()
+            .find(|(id, _)| *id == token_id)
+            .map(|(_, tag)| *tag)
+    }
+}
 
 /// Incremental UTF-8 byte assembler so multi-byte characters split across
 /// tokens (e.g. Korean or emoji) never emit replacement characters mid-stream.
@@ -88,7 +145,7 @@ pub enum ParsedDelta {
     },
 }
 
-/// Finalized tool call collected during a generation.
+/// Tool call collected during a generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedToolCall {
     pub id: String,
@@ -109,6 +166,8 @@ pub enum MalformedReason {
 /// Diagnostic record for a malformed tool call (never causes a crash).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MalformedToolCall {
+    /// Position among the announced calls (the next free one if this call had
+    /// no usable name and was never announced).
     pub index: usize,
     pub raw: String,
     pub reason: MalformedReason,
@@ -124,26 +183,18 @@ enum State {
     ToolJsonArray,
 }
 
-struct ActiveToolCall {
-    index: usize,
-    id: String,
-    name: String,
-    args: String,
-}
-
 /// Streaming parser for Mistral 5 Nano generated token bytes.
 pub struct NanoOutputParser {
+    control: ControlTokenIds,
     utf8: Utf8Assembler,
     state: State,
-    buf: String,
     stop_sequences: Vec<String>,
     stop_matched: Option<String>,
     id_prefix: String,
-    next_call_index: usize,
     pending_name: String,
     pending_call_id: Option<String>,
-    active_call: Option<ActiveToolCall>,
     json_array_buf: String,
+    announced_calls: Vec<ParsedToolCall>,
     completed_calls: Vec<ParsedToolCall>,
     malformed_calls: Vec<MalformedToolCall>,
     /// Accumulates content bytes for stop-sequence matching across chunks.
@@ -152,24 +203,27 @@ pub struct NanoOutputParser {
 }
 
 impl NanoOutputParser {
-    pub fn new(id_prefix: impl Into<String>, stop_sequences: Vec<String>) -> Self {
+    pub fn new(
+        control: ControlTokenIds,
+        id_prefix: impl Into<String>,
+        stop_sequences: Vec<String>,
+    ) -> Self {
         let stop_sequences: Vec<String> = stop_sequences
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
         let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         Self {
+            control,
             utf8: Utf8Assembler::default(),
             state: State::Normal,
-            buf: String::new(),
             stop_sequences,
             stop_matched: None,
             id_prefix: id_prefix.into(),
-            next_call_index: 0,
             pending_name: String::new(),
             pending_call_id: None,
-            active_call: None,
             json_array_buf: String::new(),
+            announced_calls: Vec::new(),
             completed_calls: Vec::new(),
             malformed_calls: Vec::new(),
             content_holdback: String::new(),
@@ -177,41 +231,37 @@ impl NanoOutputParser {
         }
     }
 
-    /// Feed raw decoded bytes of one generated token.
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<ParsedDelta> {
-        if self.stop_matched.is_some() {
-            return Vec::new();
-        }
-        let text = self.utf8.push(bytes);
-        if text.is_empty() {
-            return Vec::new();
-        }
-        self.push_str(&text)
-    }
-
-    /// Feed a UTF-8 string fragment directly.
-    pub fn push_str(&mut self, text: &str) -> Vec<ParsedDelta> {
-        if self.stop_matched.is_some() || text.is_empty() {
-            return Vec::new();
-        }
-        self.buf.push_str(text);
+    /// Feed one generated token and its decoded bytes.
+    pub fn push_token(&mut self, token_id: usize, bytes: &[u8]) -> Vec<ParsedDelta> {
         let mut out = Vec::new();
-        self.drain(false, &mut out);
+        if self.stop_matched.is_some() {
+            return out;
+        }
+        if let Some(tag) = self.control.tag(token_id) {
+            let tail = self.utf8.finish();
+            self.push_text(&tail, &mut out);
+            if self.stop_matched.is_none() {
+                self.push_control(tag, &mut out);
+            }
+        } else {
+            let text = self.utf8.push(bytes);
+            self.push_text(&text, &mut out);
+        }
         out
     }
 
     /// Flush all buffered bytes and finalize any in-flight tool call.
-    pub fn finish(&mut self) -> Vec<ParsedDelta> {
+    ///
+    /// `cut_off` says that the token limit ended the output rather than the
+    /// model, so a tool call still being written is incomplete.
+    pub fn finish(&mut self, cut_off: bool) -> Vec<ParsedDelta> {
         let mut out = Vec::new();
         if self.stop_matched.is_none() {
             let tail = self.utf8.finish();
-            if !tail.is_empty() {
-                self.buf.push_str(&tail);
-            }
-            self.drain(true, &mut out);
+            self.push_text(&tail, &mut out);
             self.flush_content_holdback(&mut out);
         }
-        self.finalize_pending_tool(&mut out);
+        self.finalize_pending_tool(cut_off, &mut out);
         out
     }
 
@@ -219,257 +269,89 @@ impl NanoOutputParser {
         self.stop_matched.as_deref()
     }
 
+    /// Calls that parsed cleanly.
     pub fn tool_calls(&self) -> &[ParsedToolCall] {
         &self.completed_calls
+    }
+
+    /// Every call announced with [`ParsedDelta::ToolCallStart`], in index
+    /// order, including malformed ones with their arguments as generated.
+    pub fn announced_tool_calls(&self) -> &[ParsedToolCall] {
+        &self.announced_calls
     }
 
     pub fn malformed_tool_calls(&self) -> &[MalformedToolCall] {
         &self.malformed_calls
     }
 
-    fn drain(&mut self, eof: bool, out: &mut Vec<ParsedDelta>) {
-        loop {
-            if self.stop_matched.is_some() {
-                self.buf.clear();
-                break;
+    fn push_control(&mut self, tag: ControlTag, out: &mut Vec<ParsedDelta>) {
+        use ControlTag as T;
+        match (self.state, tag) {
+            (_, T::Bos) => {}
+            (State::Normal, T::ThinkOpen) => {
+                self.flush_content_holdback(out);
+                self.state = State::Thinking;
             }
-            match self.state {
-                State::Normal => {
-                    let tags = [TAG_THINK_OPEN, TAG_TOOL_CALLS, TAG_EOS, TAG_BOS];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, &tags) {
-                        if pos > 0 {
-                            let chunk = self.buf[..pos].to_string();
-                            self.emit_content(&chunk, out);
-                            if self.stop_matched.is_some() {
-                                self.buf.clear();
-                                break;
-                            }
-                        }
-                        self.buf.drain(..pos + tag.len());
-                        if tag == TAG_THINK_OPEN {
-                            self.flush_content_holdback(out);
-                            self.state = State::Thinking;
-                        } else if tag == TAG_TOOL_CALLS {
-                            self.flush_content_holdback(out);
-                            self.begin_tool_header();
-                        }
-                        continue;
-                    }
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        let chunk = self.buf[..emit_len].to_string();
-                        self.buf.drain(..emit_len);
-                        self.emit_content(&chunk, out);
-                    }
-                    break;
-                }
-                State::Thinking => {
-                    let tags = [TAG_THINK_CLOSE, TAG_EOS, TAG_BOS];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, &tags) {
-                        if pos > 0 {
-                            let chunk = self.buf[..pos].to_string();
-                            out.push(ParsedDelta::Reasoning(chunk));
-                        }
-                        self.buf.drain(..pos + tag.len());
-                        if tag == TAG_THINK_CLOSE {
-                            self.state = State::Normal;
-                        }
-                        continue;
-                    }
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        let chunk = self.buf[..emit_len].to_string();
-                        self.buf.drain(..emit_len);
-                        out.push(ParsedDelta::Reasoning(chunk));
-                    }
-                    break;
-                }
-                State::ToolHeader => {
-                    // Check if the payload starts with `[` (Format 3 JSON array)
-                    // before any tool name characters appear.
-                    if self.pending_name.trim().is_empty() {
-                        let trimmed = self.buf.trim_start();
-                        if trimmed.starts_with('[')
-                            && !trimmed.starts_with(TAG_ARGS)
-                            && !trimmed.starts_with(TAG_CALL_ID)
-                            && !trimmed.starts_with(TAG_TOOL_CALLS)
-                            && (eof
-                                || !is_prefix_of_any(
-                                    trimmed,
-                                    &[TAG_ARGS, TAG_CALL_ID, TAG_TOOL_CALLS],
-                                ))
-                        {
-                            let leading_ws = self.buf.len() - trimmed.len();
-                            self.buf.drain(..leading_ws);
-                            self.json_array_buf.clear();
-                            self.state = State::ToolJsonArray;
-                            continue;
-                        }
-                    }
-
-                    let tags = [TAG_ARGS, TAG_CALL_ID, TAG_TOOL_CALLS, TAG_EOS, TAG_BOS];
-                    let tag_hit = find_earliest_tag(&self.buf, &tags);
-                    let brace_hit = self.buf.find('{');
-
-                    // Format 2 (`[TOOL_CALLS]fn_name{...}`): `{` arrives before any tag.
-                    if let Some(bpos) = brace_hit {
-                        let before_tag = tag_hit.map(|(tpos, _)| bpos < tpos).unwrap_or(true);
-                        if before_tag {
-                            self.pending_name.push_str(&self.buf[..bpos]);
-                            self.buf.drain(..bpos);
-                            if self.start_active_tool_call(out) {
-                                self.state = State::ToolArgs;
-                            } else {
-                                self.state = State::Normal;
-                            }
-                            continue;
-                        }
-                    }
-
-                    if let Some((pos, tag)) = tag_hit {
-                        self.pending_name.push_str(&self.buf[..pos]);
-                        self.buf.drain(..pos + tag.len());
-                        if tag == TAG_ARGS {
-                            if self.start_active_tool_call(out) {
-                                self.state = State::ToolArgs;
-                            } else {
-                                self.state = State::Normal;
-                            }
-                        } else if tag == TAG_CALL_ID {
-                            self.pending_call_id = Some(String::new());
-                            self.state = State::ToolCallId;
-                        } else if tag == TAG_TOOL_CALLS {
-                            self.record_malformed_header();
-                            self.begin_tool_header();
-                        } else if tag == TAG_EOS {
-                            self.record_malformed_header();
-                            self.state = State::Normal;
-                        }
-                        continue;
-                    }
-
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let take = self.buf.len() - keep;
-                    if take > 0 {
-                        // Do not drain a lone leading `[` yet if it could still
-                        // be a JSON array or tag prefix.
-                        if self.pending_name.trim().is_empty()
-                            && self.buf[..take].trim().starts_with('[')
-                            && !eof
-                        {
-                            break;
-                        }
-                        self.pending_name.push_str(&self.buf[..take]);
-                        self.buf.drain(..take);
-                    }
-                    break;
-                }
-                State::ToolCallId => {
-                    let tags = [TAG_ARGS, TAG_TOOL_CALLS, TAG_EOS, TAG_BOS];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, &tags) {
-                        if let Some(ref mut cid) = self.pending_call_id {
-                            cid.push_str(&self.buf[..pos]);
-                        }
-                        self.buf.drain(..pos + tag.len());
-                        if tag == TAG_ARGS {
-                            if self.start_active_tool_call(out) {
-                                self.state = State::ToolArgs;
-                            } else {
-                                self.state = State::Normal;
-                            }
-                        } else if tag == TAG_TOOL_CALLS {
-                            self.record_malformed_header();
-                            self.begin_tool_header();
-                        } else if tag == TAG_EOS {
-                            self.record_malformed_header();
-                            self.state = State::Normal;
-                        }
-                        continue;
-                    }
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let take = self.buf.len() - keep;
-                    if take > 0 {
-                        if let Some(ref mut cid) = self.pending_call_id {
-                            cid.push_str(&self.buf[..take]);
-                        }
-                        self.buf.drain(..take);
-                    }
-                    break;
-                }
-                State::ToolArgs => {
-                    let tags = [TAG_TOOL_CALLS, TAG_EOS, TAG_BOS];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, &tags) {
-                        if pos > 0 {
-                            let chunk = self.buf[..pos].to_string();
-                            self.push_active_args(&chunk, out);
-                        }
-                        self.buf.drain(..pos + tag.len());
-                        if tag == TAG_TOOL_CALLS {
-                            self.finalize_active_call();
-                            self.begin_tool_header();
-                        } else if tag == TAG_EOS {
-                            self.finalize_active_call();
-                            self.state = State::Normal;
-                        }
-                        continue;
-                    }
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        let chunk = self.buf[..emit_len].to_string();
-                        self.buf.drain(..emit_len);
-                        self.push_active_args(&chunk, out);
-                    }
-                    break;
-                }
-                State::ToolJsonArray => {
-                    let tags = [TAG_TOOL_CALLS, TAG_EOS, TAG_BOS];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, &tags) {
-                        self.json_array_buf.push_str(&self.buf[..pos]);
-                        self.buf.drain(..pos + tag.len());
-                        self.finalize_json_array(out);
-                        if tag == TAG_TOOL_CALLS {
-                            self.begin_tool_header();
-                        } else if tag == TAG_EOS {
-                            self.state = State::Normal;
-                        }
-                        continue;
-                    }
-                    let keep = if eof {
-                        0
-                    } else {
-                        longest_tag_suffix(&self.buf, &tags)
-                    };
-                    let take = self.buf.len() - keep;
-                    if take > 0 {
-                        self.json_array_buf.push_str(&self.buf[..take]);
-                        self.buf.drain(..take);
-                    }
-                    break;
+            (State::Thinking, T::ThinkClose) => self.state = State::Normal,
+            (State::Normal, T::ToolCalls) => {
+                self.flush_content_holdback(out);
+                self.begin_tool_header();
+            }
+            (State::Normal | State::Thinking, T::Eos) => {}
+            (State::ToolHeader, T::CallId) => {
+                self.pending_call_id = Some(String::new());
+                self.state = State::ToolCallId;
+            }
+            (State::ToolHeader | State::ToolCallId, T::Args) => self.start_active_tool_call(out),
+            (
+                State::ToolHeader | State::ToolCallId | State::ToolArgs | State::ToolJsonArray,
+                T::ToolCalls | T::Eos,
+            ) => {
+                self.finalize_pending_tool(false, out);
+                if tag == T::ToolCalls {
+                    self.begin_tool_header();
                 }
             }
+            // A tag with no meaning in this state is kept as written.
+            _ => self.push_text(tag.as_str(), out),
+        }
+    }
+
+    fn push_text(&mut self, text: &str, out: &mut Vec<ParsedDelta>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            State::Normal => self.emit_content(text, out),
+            State::Thinking => out.push(ParsedDelta::Reasoning(text.to_string())),
+            State::ToolHeader => {
+                self.pending_name.push_str(text);
+                if self.pending_name.trim_start().starts_with('[') {
+                    // Format 3: a JSON array takes the place of the name.
+                    self.json_array_buf = std::mem::take(&mut self.pending_name);
+                    self.state = State::ToolJsonArray;
+                } else if let Some(pos) = self.pending_name.find('{') {
+                    // Format 2: the arguments follow the name directly.
+                    let args = self.pending_name.split_off(pos);
+                    self.start_active_tool_call(out);
+                    self.push_text(&args, out);
+                }
+            }
+            State::ToolCallId => {
+                if let Some(ref mut id) = self.pending_call_id {
+                    id.push_str(text);
+                }
+            }
+            State::ToolArgs => {
+                if let Some(call) = self.announced_calls.last_mut() {
+                    call.arguments.push_str(text);
+                    out.push(ParsedDelta::ToolCallArgs {
+                        index: self.announced_calls.len() - 1,
+                        delta: text.to_string(),
+                    });
+                }
+            }
+            State::ToolJsonArray => self.json_array_buf.push_str(text),
         }
     }
 
@@ -536,67 +418,58 @@ impl NanoOutputParser {
         self.state = State::ToolHeader;
     }
 
-    fn start_active_tool_call(&mut self, out: &mut Vec<ParsedDelta>) -> bool {
-        let name = self.pending_name.trim().to_string();
-        self.pending_name.clear();
-        let explicit_id = self
-            .pending_call_id
-            .take()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
+    /// Announce the pending call and collect its arguments, or fall back to
+    /// plain content when it has no name.
+    fn start_active_tool_call(&mut self, out: &mut Vec<ParsedDelta>) {
+        let name = std::mem::take(&mut self.pending_name).trim().to_string();
+        let id = self.pending_call_id.take();
         if name.is_empty() {
-            self.malformed_calls.push(MalformedToolCall {
-                index: self.next_call_index,
-                raw: String::new(),
-                reason: MalformedReason::EmptyToolName,
-            });
-            return false;
+            let index = self.announced_calls.len();
+            self.record_malformed(index, String::new(), MalformedReason::EmptyToolName);
+            self.state = State::Normal;
+        } else {
+            self.announce_call(id.as_deref(), name, out);
+            self.state = State::ToolArgs;
         }
+    }
 
-        let index = self.next_call_index;
-        self.next_call_index += 1;
-        let id = explicit_id.unwrap_or_else(|| format!("call_{}_{}", self.id_prefix, index));
+    /// Emit [`ParsedDelta::ToolCallStart`] for a new call without arguments.
+    fn announce_call(&mut self, id: Option<&str>, name: String, out: &mut Vec<ParsedDelta>) {
+        let index = self.announced_calls.len();
+        let id = match id.map(str::trim) {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => format!("call_{}_{}", self.id_prefix, index),
+        };
         out.push(ParsedDelta::ToolCallStart {
             index,
             id: id.clone(),
             name: name.clone(),
         });
-        self.active_call = Some(ActiveToolCall {
-            index,
+        self.announced_calls.push(ParsedToolCall {
             id,
             name,
-            args: String::new(),
+            arguments: String::new(),
         });
-        true
     }
 
-    fn push_active_args(&mut self, chunk: &str, out: &mut Vec<ParsedDelta>) {
-        if chunk.is_empty() {
-            return;
-        }
-        if let Some(ref mut active) = self.active_call {
-            active.args.push_str(chunk);
-            out.push(ParsedDelta::ToolCallArgs {
-                index: active.index,
-                delta: chunk.to_string(),
-            });
-        }
+    fn record_malformed(&mut self, index: usize, raw: String, reason: MalformedReason) {
+        self.malformed_calls.push(MalformedToolCall { index, raw, reason });
     }
 
-    fn finalize_active_call(&mut self) {
-        let Some(active) = self.active_call.take() else {
-            return;
-        };
-        let trimmed = active.args.trim();
+    fn finalize_active_call(&mut self, cut_off: bool) {
+        let index = self.announced_calls.len() - 1;
+        let call = &mut self.announced_calls[index];
+        let trimmed = call.arguments.trim();
+        if cut_off && trimmed.is_empty() {
+            // Not a call without arguments: they were still to come.
+            let raw = format!("{}[ARGS]", call.name);
+            return self.record_malformed(index, raw, MalformedReason::TruncatedToolCall);
+        }
         let normalized = if trimmed.is_empty() { "{}" } else { trimmed };
         match serde_json::from_str::<Value>(normalized) {
             Ok(_) => {
-                self.completed_calls.push(ParsedToolCall {
-                    id: active.id,
-                    name: active.name,
-                    arguments: normalized.to_string(),
-                });
+                call.arguments = normalized.to_string();
+                self.completed_calls.push(call.clone());
             }
             Err(err) => {
                 let reason = if looks_truncated_json(normalized) {
@@ -604,183 +477,81 @@ impl NanoOutputParser {
                 } else {
                     MalformedReason::InvalidJson(err.to_string())
                 };
-                self.malformed_calls.push(MalformedToolCall {
-                    index: active.index,
-                    raw: format!("{}[ARGS]{}", active.name, active.args),
-                    reason,
-                });
+                let raw = format!("{}[ARGS]{}", call.name, call.arguments);
+                self.record_malformed(index, raw, reason);
             }
         }
     }
 
-    fn record_malformed_header(&mut self) {
-        let raw = self.pending_name.trim().to_string();
-        self.pending_name.clear();
-        self.pending_call_id = None;
-        let reason = if raw.is_empty() {
-            MalformedReason::EmptyToolName
-        } else {
-            MalformedReason::MissingArgs
-        };
-        self.malformed_calls.push(MalformedToolCall {
-            index: self.next_call_index,
-            raw,
-            reason,
-        });
+    /// A call that ended before its arguments began. It is still announced if
+    /// its name is complete, so the client can tell the model what was missing.
+    fn finalize_header(&mut self, cut_off: bool, out: &mut Vec<ParsedDelta>) {
+        let name = std::mem::take(&mut self.pending_name).trim().to_string();
+        let id = self.pending_call_id.take();
+        let index = self.announced_calls.len();
+        if name.is_empty() {
+            self.record_malformed(index, name, MalformedReason::EmptyToolName);
+            return;
+        }
+        if !cut_off {
+            self.announce_call(id.as_deref(), name.clone(), out);
+        }
+        self.record_malformed(index, name, MalformedReason::MissingArgs);
     }
 
     fn finalize_json_array(&mut self, out: &mut Vec<ParsedDelta>) {
         let raw = std::mem::take(&mut self.json_array_buf);
+        let index = self.announced_calls.len();
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            self.malformed_calls.push(MalformedToolCall {
-                index: self.next_call_index,
-                raw,
-                reason: MalformedReason::TruncatedToolCall,
-            });
-            return;
-        }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
+        let items = match serde_json::from_str(trimmed) {
+            Ok(Value::Array(items)) => items,
+            Ok(_) => {
+                let reason = MalformedReason::InvalidArrayPayload(
+                    "expected JSON array after [TOOL_CALLS]".into(),
+                );
+                return self.record_malformed(index, raw, reason);
+            }
             Err(err) => {
                 let reason = if looks_truncated_json(trimmed) {
                     MalformedReason::TruncatedToolCall
                 } else {
                     MalformedReason::InvalidArrayPayload(err.to_string())
                 };
-                self.malformed_calls.push(MalformedToolCall {
-                    index: self.next_call_index,
-                    raw,
-                    reason,
-                });
-                return;
+                return self.record_malformed(index, raw, reason);
             }
         };
-        let Some(items) = parsed.as_array() else {
-            self.malformed_calls.push(MalformedToolCall {
-                index: self.next_call_index,
-                raw,
-                reason: MalformedReason::InvalidArrayPayload(
-                    "expected JSON array after [TOOL_CALLS]".into(),
-                ),
-            });
-            return;
-        };
         for item in items {
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
+            let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("").trim();
+            let index = self.announced_calls.len();
+            let name = text("name").to_string();
             if name.is_empty() {
-                self.malformed_calls.push(MalformedToolCall {
-                    index: self.next_call_index,
-                    raw: item.to_string(),
-                    reason: MalformedReason::EmptyToolName,
-                });
+                self.record_malformed(index, item.to_string(), MalformedReason::EmptyToolName);
                 continue;
             }
             let args = match item.get("arguments") {
-                Some(Value::String(s)) => {
-                    let s = s.trim();
-                    if s.is_empty() {
-                        "{}".to_string()
-                    } else if serde_json::from_str::<Value>(s).is_ok() {
-                        s.to_string()
-                    } else {
-                        self.malformed_calls.push(MalformedToolCall {
-                            index: self.next_call_index,
-                            raw: item.to_string(),
-                            reason: MalformedReason::InvalidJson(
-                                "arguments string is not valid JSON".into(),
-                            ),
-                        });
-                        continue;
-                    }
-                }
-                Some(Value::Null) | None => "{}".to_string(),
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::String(_)) | Some(Value::Null) | None => "{}".to_string(),
                 Some(other) => other.to_string(),
             };
-            let index = self.next_call_index;
-            self.next_call_index += 1;
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("call_{}_{}", self.id_prefix, index));
-            out.push(ParsedDelta::ToolCallStart {
-                index,
-                id: id.clone(),
-                name: name.clone(),
-            });
+            self.announce_call(Some(text("id")), name, out);
             out.push(ParsedDelta::ToolCallArgs {
                 index,
                 delta: args.clone(),
             });
-            self.completed_calls.push(ParsedToolCall {
-                id,
-                name,
-                arguments: args,
-            });
+            self.announced_calls[index].arguments = args;
+            self.finalize_active_call(false);
         }
     }
 
-    fn finalize_pending_tool(&mut self, out: &mut Vec<ParsedDelta>) {
-        match self.state {
-            State::ToolArgs => {
-                self.finalize_active_call();
-                self.state = State::Normal;
-            }
-            State::ToolHeader | State::ToolCallId => {
-                self.record_malformed_header();
-                self.state = State::Normal;
-            }
-            State::ToolJsonArray => {
-                self.finalize_json_array(out);
-                self.state = State::Normal;
-            }
-            State::Normal | State::Thinking => {}
+    fn finalize_pending_tool(&mut self, cut_off: bool, out: &mut Vec<ParsedDelta>) {
+        match std::mem::replace(&mut self.state, State::Normal) {
+            State::ToolArgs => self.finalize_active_call(cut_off),
+            State::ToolHeader | State::ToolCallId => self.finalize_header(cut_off, out),
+            State::ToolJsonArray => self.finalize_json_array(out),
+            State::Thinking => self.state = State::Thinking,
+            State::Normal => {}
         }
     }
-}
-
-fn find_earliest_tag<'a>(haystack: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, &'a str)> = None;
-    for &tag in tags {
-        if let Some(pos) = haystack.find(tag) {
-            let replace = match best {
-                None => true,
-                Some((bpos, btag)) => pos < bpos || (pos == bpos && tag.len() > btag.len()),
-            };
-            if replace {
-                best = Some((pos, tag));
-            }
-        }
-    }
-    best
-}
-
-/// Return the length (in bytes) of the longest suffix of `s` that is a proper
-/// prefix of any tag in `tags`.
-fn longest_tag_suffix(s: &str, tags: &[&str]) -> usize {
-    let max_tag = tags.iter().map(|t| t.len()).max().unwrap_or(0);
-    let max_check = s.len().min(max_tag.saturating_sub(1));
-    for len in (1..=max_check).rev() {
-        let start = s.len() - len;
-        if !s.is_char_boundary(start) {
-            continue;
-        }
-        let suffix = &s[start..];
-        if tags.iter().any(|t| t.starts_with(suffix)) {
-            return len;
-        }
-    }
-    0
-}
-
-fn is_prefix_of_any(s: &str, tags: &[&str]) -> bool {
-    !s.is_empty() && tags.iter().any(|t| t.starts_with(s))
 }
 
 fn looks_truncated_json(s: &str) -> bool {
@@ -811,33 +582,61 @@ fn looks_truncated_json(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::fake::build_nano_test_tokenizer;
 
-    fn collect(chunks: &[&[u8]], stops: Vec<String>) -> (String, String, NanoOutputParser) {
-        let mut p = NanoOutputParser::new("req1", stops);
+    /// Feed `raw` through a real tokenizer (tags become control tokens) with
+    /// ordinary text split into `chunk`-byte tokens.
+    fn collect(raw: &str, chunk: usize, stops: Vec<String>) -> (String, String, NanoOutputParser) {
+        const TEXT_ID: usize = usize::MAX;
+        let tok = build_nano_test_tokenizer();
+        let control = ControlTokenIds::from_tokenizer(&tok);
+        let mut p = NanoOutputParser::new(control.clone(), "req1", stops);
+        let mut deltas = Vec::new();
+        let mut text = Vec::new();
+        for id in tok.encode(raw, Some(false)) {
+            let bytes = tok.decode_token_bytes(id);
+            if control.tag(id).is_some() {
+                deltas.extend(p.push_token(TEXT_ID, &std::mem::take(&mut text)));
+                deltas.extend(p.push_token(id, &bytes));
+                continue;
+            }
+            text.extend(bytes);
+            if text.len() >= chunk {
+                deltas.extend(p.push_token(TEXT_ID, &std::mem::take(&mut text)));
+            }
+        }
+        deltas.extend(p.push_token(TEXT_ID, &text));
+        deltas.extend(p.finish(false));
+
         let mut content = String::new();
         let mut reasoning = String::new();
-        let mut deltas = Vec::new();
-        for c in chunks {
-            deltas.extend(p.push_bytes(c));
-        }
-        deltas.extend(p.finish());
+        let mut streamed: Vec<(String, String)> = Vec::new();
         for d in deltas {
             match d {
                 ParsedDelta::Content(s) => content.push_str(&s),
                 ParsedDelta::Reasoning(s) => reasoning.push_str(&s),
-                ParsedDelta::ToolCallStart { .. } | ParsedDelta::ToolCallArgs { .. } => {}
+                ParsedDelta::ToolCallStart { index, name, .. } => {
+                    assert_eq!(index, streamed.len());
+                    streamed.push((name, String::new()));
+                }
+                ParsedDelta::ToolCallArgs { index, delta } => streamed[index].1 += &delta,
             }
         }
+        // The deltas and the final list must describe the same calls.
+        let listed: Vec<_> = p
+            .announced_tool_calls()
+            .iter()
+            .map(|c| (c.name.clone(), c.arguments.clone()))
+            .collect();
+        assert_eq!(streamed, listed);
         (content, reasoning, p)
     }
 
     #[test]
     fn splits_thinking_and_answer_across_arbitrary_byte_boundaries() {
         let full = "[THINK]먼저 생각해 보자. [TOOL_CALLS]는 생각 안에서는 무시.[/THINK]정답은 42입니다.</s>";
-        // Feed 1 byte at a time to stress both UTF-8 assembly and tag prefix matching.
-        let bytes = full.as_bytes();
-        let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
-        let (content, reasoning, parser) = collect(&chunks, vec![]);
+        // Feed 1 byte at a time to stress UTF-8 assembly.
+        let (content, reasoning, parser) = collect(full, 1, vec![]);
         assert_eq!(
             reasoning,
             "먼저 생각해 보자. [TOOL_CALLS]는 생각 안에서는 무시."
@@ -854,8 +653,7 @@ mod tests {
             r#"[TOOL_CALLS]read_file[ARGS]{"path": "src/lib.rs"}"#,
             r#"[TOOL_CALLS]run_tests[CALL_ID]cid_99[ARGS]{"filter": "sampling"}</s>"#
         );
-        let chunks: Vec<&[u8]> = raw.as_bytes().chunks(3).collect();
-        let (content, reasoning, parser) = collect(&chunks, vec![]);
+        let (content, reasoning, parser) = collect(raw, 3, vec![]);
         assert_eq!(reasoning, "Read both files.");
         assert_eq!(content, "");
         assert!(parser.malformed_tool_calls().is_empty());
@@ -871,14 +669,13 @@ mod tests {
     #[test]
     fn parses_compact_brace_and_json_array_tool_call_variants() {
         let raw_b = r#"[TOOL_CALLS]get_weather{"city": "Seoul"}</s>"#;
-        let (_, _, p_b) = collect(&[raw_b.as_bytes()], vec![]);
+        let (_, _, p_b) = collect(raw_b, 64, vec![]);
         assert_eq!(p_b.tool_calls().len(), 1);
         assert_eq!(p_b.tool_calls()[0].name, "get_weather");
         assert_eq!(p_b.tool_calls()[0].arguments, r#"{"city": "Seoul"}"#);
 
         let raw_a = r#"[TOOL_CALLS][{"name": "read_file", "arguments": {"path": "a.rs"}, "id": "x1"}]</s>"#;
-        let chunks_a: Vec<&[u8]> = raw_a.as_bytes().chunks(5).collect();
-        let (_, _, p_a) = collect(&chunks_a, vec![]);
+        let (_, _, p_a) = collect(raw_a, 5, vec![]);
         assert_eq!(p_a.tool_calls().len(), 1);
         assert_eq!(p_a.tool_calls()[0].id, "x1");
         assert_eq!(p_a.tool_calls()[0].name, "read_file");
@@ -888,8 +685,7 @@ mod tests {
     #[test]
     fn stop_sequence_halts_without_leaking_stop_text() {
         let raw = "Hello world\nSTOP_HERE trailing garbage";
-        let chunks: Vec<&[u8]> = raw.as_bytes().chunks(2).collect();
-        let (content, _, parser) = collect(&chunks, vec!["\nSTOP_HERE".into()]);
+        let (content, _, parser) = collect(raw, 2, vec!["\nSTOP_HERE".into()]);
         assert_eq!(content, "Hello world");
         assert_eq!(parser.stop_matched(), Some("\nSTOP_HERE"));
     }
@@ -897,7 +693,7 @@ mod tests {
     #[test]
     fn malformed_and_truncated_tool_calls_are_reported_cleanly() {
         let truncated = r#"[TOOL_CALLS]edit_file[ARGS]{"path": "a.rs", "content": "unterminated"#;
-        let (_, _, p1) = collect(&[truncated.as_bytes()], vec![]);
+        let (_, _, p1) = collect(truncated, 64, vec![]);
         assert!(p1.tool_calls().is_empty());
         assert_eq!(p1.malformed_tool_calls().len(), 1);
         assert_eq!(
@@ -906,13 +702,26 @@ mod tests {
         );
 
         let missing_args = "[TOOL_CALLS]edit_file</s>";
-        let (_, _, p2) = collect(&[missing_args.as_bytes()], vec![]);
+        let (_, _, p2) = collect(missing_args, 64, vec![]);
         assert!(p2.tool_calls().is_empty());
         assert_eq!(p2.malformed_tool_calls().len(), 1);
         assert_eq!(
             p2.malformed_tool_calls()[0].reason,
             MalformedReason::MissingArgs
         );
+
+        // One bad entry of a JSON array keeps its place among the good ones.
+        let array = concat!(
+            r#"[TOOL_CALLS][{"name": "a", "arguments": {"n": 1}}, "#,
+            r#"{"name": "b", "arguments": "{oops"}, {"name": "c"}]</s>"#
+        );
+        let (_, _, p3) = collect(array, 4, vec![]);
+        assert_eq!(p3.tool_calls().len(), 2);
+        assert_eq!(p3.malformed_tool_calls().len(), 1);
+        assert_eq!(p3.malformed_tool_calls()[0].index, 1);
+        let announced = p3.announced_tool_calls();
+        assert_eq!(announced.len(), 3);
+        assert_eq!(announced[1].arguments, "{oops");
     }
 
     #[test]
@@ -934,8 +743,7 @@ mod tests {
                     r#"[TOOL_CALLS]a_tool[ARGS]{{"n": {i}}}[TOOL_CALLS]b_tool[ARGS]{{"flag": true}}</s>"#
                 ),
             };
-            let chunks: Vec<&[u8]> = payload.as_bytes().chunks(7).collect();
-            let (_, _, p) = collect(&chunks, vec![]);
+            let (_, _, p) = collect(&payload, 7, vec![]);
             ok_count += p.tool_calls().len();
             bad_count += p.malformed_tool_calls().len();
         }

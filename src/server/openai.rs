@@ -414,10 +414,11 @@ pub fn build_models_response(info: &ModelInfo) -> Value {
     })
 }
 
-/// Build `GET /health` JSON response.
-pub fn build_health_response(info: &ModelInfo, queued: usize) -> Value {
+/// Build `GET /health` JSON response. `failure` says why the engine stopped.
+pub fn build_health_response(info: &ModelInfo, queued: usize, failure: Option<&str>) -> Value {
     json!({
-        "status": "ok",
+        "status": if failure.is_some() { "error" } else { "ok" },
+        "error": failure,
         "model": info.id,
         "context_length": info.context_length,
         "queued": queued

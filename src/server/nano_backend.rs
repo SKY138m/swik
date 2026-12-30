@@ -18,6 +18,7 @@ use crate::sampling::{argmax_logits, SamplingParams, TokenSampler};
 use crate::server::engine::{
     BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
 };
+use crate::server::parser::ControlTokenIds;
 use crate::server::template::ReasoningEffort;
 use crate::tokenizer::Tokenizer;
 use crate::warehouse::{
@@ -183,6 +184,10 @@ impl ChatBackend for NanoChatBackend {
 
     fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String> {
         Ok(self.tokenizer.encode(prompt, Some(add_bos)))
+    }
+
+    fn control_token_ids(&self) -> ControlTokenIds {
+        ControlTokenIds::from_tokenizer(&self.tokenizer)
     }
 
     fn generate(

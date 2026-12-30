@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::server::engine::{EngineHandle, GenerationEvent, ModelInfo};
+use crate::server::engine::{EngineError, EngineHandle, ErrorKind, GenerationEvent, ModelInfo};
 use crate::server::openai::{
     build_completion_response, build_error_response, build_health_response, build_models_response,
     build_sse_delta_chunk, build_sse_finish_chunk, build_sse_role_chunk, build_sse_usage_chunk,
@@ -184,8 +184,14 @@ fn handle_connection(stream: TcpStream, engine: EngineHandle) {
         }
         ("GET", "/health") => {
             let info = engine.model_info();
-            let body = build_health_response(&info, engine.queue_depth());
-            let _ = write_json_response(&mut write_stream, 200, "OK", &body);
+            let failure = engine.failure();
+            let body = build_health_response(&info, engine.queue_depth(), failure.as_deref());
+            let (status, reason) = if failure.is_some() {
+                (503, "Service Unavailable")
+            } else {
+                (200, "OK")
+            };
+            let _ = write_json_response(&mut write_stream, status, reason, &body);
         }
         ("GET", "/v1/models") | ("GET", "/models") => {
             let info = engine.model_info();
@@ -365,13 +371,8 @@ fn handle_chat_completions(
 
     let submitted = match engine.submit(chat_req) {
         Ok(job) => job,
-        Err(msg) => {
-            let _ = write_json_response(
-                write_stream,
-                400,
-                "Bad Request",
-                &build_error_response(&msg, "invalid_request_error"),
-            );
+        Err(err) => {
+            let _ = write_engine_error(write_stream, &err);
             return;
         }
     };
@@ -414,13 +415,8 @@ fn handle_non_streaming_response(
                 let _ = write_json_response(write_stream, 200, "OK", &resp);
                 return;
             }
-            Ok(GenerationEvent::Error(msg)) => {
-                let _ = write_json_response(
-                    write_stream,
-                    400,
-                    "Bad Request",
-                    &build_error_response(&msg, "invalid_request_error"),
-                );
+            Ok(GenerationEvent::Error(err)) => {
+                let _ = write_engine_error(write_stream, &err);
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -431,12 +427,7 @@ fn handle_non_streaming_response(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 job.cancel.store(true, Ordering::Relaxed);
-                let _ = write_json_response(
-                    write_stream,
-                    500,
-                    "Internal Server Error",
-                    &build_error_response("inference worker disconnected", "server_error"),
-                );
+                let _ = write_engine_error(write_stream, &worker_gone());
                 return;
             }
         }
@@ -505,10 +496,8 @@ fn handle_streaming_response(
                 let _ = write_sse_bytes(write_stream, SSE_DONE.as_bytes());
                 return;
             }
-            Ok(GenerationEvent::Error(msg)) => {
-                let err_json = build_error_response(&msg, "server_error");
-                let _ = write_sse_bytes(write_stream, format_sse_data(&err_json).as_bytes());
-                let _ = write_sse_bytes(write_stream, SSE_DONE.as_bytes());
+            Ok(GenerationEvent::Error(err)) => {
+                let _ = write_sse_error(write_stream, &err);
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -526,10 +515,39 @@ fn handle_streaming_response(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 job.cancel.store(true, Ordering::Relaxed);
+                let _ = write_sse_error(write_stream, &worker_gone());
                 return;
             }
         }
     }
+}
+
+fn worker_gone() -> EngineError {
+    EngineError::unavailable("inference worker disconnected")
+}
+
+fn error_type(err: &EngineError) -> &'static str {
+    match err.kind {
+        ErrorKind::InvalidRequest => "invalid_request_error",
+        ErrorKind::Internal | ErrorKind::Unavailable => "server_error",
+    }
+}
+
+fn write_engine_error(stream: &mut TcpStream, err: &EngineError) -> io::Result<()> {
+    let (status, reason) = match err.kind {
+        ErrorKind::InvalidRequest => (400, "Bad Request"),
+        ErrorKind::Internal => (500, "Internal Server Error"),
+        ErrorKind::Unavailable => (503, "Service Unavailable"),
+    };
+    let body = build_error_response(&err.message, error_type(err));
+    write_json_response(stream, status, reason, &body)
+}
+
+/// End a stream whose 200 headers are already out with an error chunk.
+fn write_sse_error(stream: &mut TcpStream, err: &EngineError) -> io::Result<()> {
+    let body = build_error_response(&err.message, error_type(err));
+    write_sse_bytes(stream, format_sse_data(&body).as_bytes())?;
+    write_sse_bytes(stream, SSE_DONE.as_bytes())
 }
 
 /// Non-blocking check for whether the remote HTTP peer has closed its socket.
