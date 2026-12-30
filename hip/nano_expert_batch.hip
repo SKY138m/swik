@@ -157,7 +157,25 @@ struct PlannedBatch {
     int32_t           n;
     int32_t           n_blocks;
     int32_t           rows_per_wave;
+    // Set while a launch on another stream copies the missed experts: their
+    // matrices are there once `copied` has reached `want`.
+    const uint32_t*   copied;
+    uint32_t*         late;  // host-visible, gets 1 when they never came
+    uint32_t          want;
 };
+
+// Address of a matrix of the plan.  The first thread waits for a missed one;
+// call matrix_there() after the next barrier.
+__device__ __forceinline__ const uint8_t* matrix_of(const PlannedBatch& a, uint64_t home) {
+    if ((home & 1) && a.copied != nullptr && threadIdx.x == 0 &&
+        !board_wait(a.copied, a.want, kBoardPolls)) {
+        __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    return reinterpret_cast<const uint8_t*>(home & ~static_cast<uint64_t>(1));
+}
+__device__ __forceinline__ void matrix_there(const PlannedBatch& a) {
+    if (a.copied != nullptr) board_acquire();
+}
 
 // Up projections: item i of the plan reads latent row row[i], writes slot i.
 struct UpItems {
@@ -176,10 +194,12 @@ __global__ void __launch_bounds__(256) nano_expert_up_planned_kernel(const Plann
     __shared__ float4 s_val[kTokens][kBlockRows / 4];
     const int group = blockIdx.y;
     if (group >= a.plan->n_groups) return;
+    const uint8_t* matrix = matrix_of(a, a.plan->up[group]);
     fill_lut(QT, s_lut);
     expert_barrier();
+    matrix_there(a);
     const UpItems items = {a.plan->row, {}};
-    up_act_block<QT>(a, items, reinterpret_cast<const uint8_t*>(a.plan->up[group]),
+    up_act_block<QT>(a, items, matrix,
                      a.plan->first[group], a.plan->first[group + 1], blockIdx.x, s_lut, s_val);
 }
 
@@ -188,13 +208,15 @@ __global__ void __launch_bounds__(256) nano_expert_down_planned_kernel(const Pla
     __shared__ uint64_t s_lut[lut_bytes(QT) / 8];
     const int group = blockIdx.y;
     if (group >= a.plan->n_groups) return;
+    const uint8_t* matrix = matrix_of(a, a.plan->down[group]);
     fill_lut(QT, s_lut);
     expert_barrier();
+    matrix_there(a);
 
     const int row0 = (static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * a.rows_per_wave;
     if (row0 >= a.n) return;
     const DownItems items = {{}, a.plan->slot};
-    down_rows<QT>(a, items, reinterpret_cast<const uint8_t*>(a.plan->down[group]),
+    down_rows<QT>(a, items, matrix,
                   a.plan->first[group], a.plan->first[group + 1], row0, s_lut);
 }
 
@@ -284,6 +306,9 @@ int32_t my_hip_nano_expert_planned(
     int32_t        weight_type,
     int32_t        block_bytes_arg,
     int32_t        up_act,
+    const uint32_t* copied,
+    uint32_t*      late,
+    uint32_t       want,
     void*          stream
 ) {
     if (q8_blocks == nullptr || out == nullptr || plan == nullptr || max_groups <= 0 ||
@@ -293,7 +318,8 @@ int32_t my_hip_nano_expert_planned(
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     const PlannedBatch a = {q8_blocks, out, static_cast<const ExpertPlan*>(plan), rows, n_blocks,
-                            pick_rows_per_wave(static_cast<int64_t>(rows) * max_groups)};
+                            pick_rows_per_wave(static_cast<int64_t>(rows) * max_groups),
+                            copied, late, want};
     const int wg_rows = up_act ? kBlockRows : 8 * a.rows_per_wave;
     const dim3 grid((rows + wg_rows - 1) / wg_rows, max_groups);
     const dim3 block(256);

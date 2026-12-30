@@ -1681,6 +1681,8 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    host_ids,
     uint32_t*    host_flag,
     uint32_t     flag_value,
+    uint32_t*    picked,
+    uint32_t     pass,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
@@ -1737,11 +1739,27 @@ int32_t my_hip_nano_expert_fetch(
 );
 
 /// my_hip_nano_expert_batch for the experts of a plan.  `up_act` 1 writes the
-/// activations of item i to slot i, 0 reads them there.
+/// activations of item i to slot i, 0 reads them there.  With `copied`, missed
+/// experts are there once that word has reached `want`; `late` gets 1 if never.
 int32_t my_hip_nano_expert_planned(
     const uint8_t* q8_blocks, void* out, const void* plan, int32_t max_groups, int32_t rows,
-    int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act, void* stream
+    int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act,
+    const uint32_t* copied, uint32_t* late, uint32_t want, void* stream
 );
+
+/// Copy the missed experts of all layers of a pass, on a stream of its own.  A
+/// layer starts when the router has raised its word of `board` to `pass`.
+/// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
+/// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
+int32_t my_hip_nano_pass_fetch(
+    void* board, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
+    int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes, void* stream
+);
+
+/// With `seen`: wait for the first word of `board`, then set `seen`.  Without:
+/// write that word.
+int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream);
 
 /// Copy `n` floats into host-visible memory, then store `flag_value` there.
 int32_t my_hip_nano_publish_f32(

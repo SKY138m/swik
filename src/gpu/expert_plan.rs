@@ -1,7 +1,11 @@
 //! Routed experts that the GPU groups and fetches itself, without the host.
 
-use super::{DeviceBuf, ExpertMatrix, GpuStream, NANO_MOE_Q8K_BLOCK_BYTES, check_hip, ffi};
+use super::{
+    DeviceBuf, ExpertMatrix, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip, ffi,
+};
 use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// `struct ExpertPlan` of `hip/nano_expert_plan.h`.
 const PLAN_BYTES: usize = 8192;
@@ -31,6 +35,132 @@ pub struct ScratchSlots {
     pub count: usize,
 }
 
+/// `struct FetchBoard` of `hip/nano_expert_plan.h`.
+const BOARD_BYTES: usize = 1024;
+const BOARD_LAYERS: usize = 64;
+const FETCH_GROUPS: u32 = 16;
+/// Most picks per layer that [`PassFetch`] handles.
+const FETCH_ITEMS: usize = 256;
+
+/// Copies the missed experts of a whole pass with one launch on its own stream.
+/// The copies of a layer start with the router's picks, and the other kernels of
+/// the layer run beside them.
+pub struct PassFetch {
+    stream: GpuStream,
+    board: DeviceBuf<u8>,
+    late: HostPinnedBuf,
+    pass: u32,
+}
+
+/// How the kernels of one layer talk to [`PassFetch`].
+#[derive(Clone, Copy)]
+pub struct FetchMarks {
+    /// The router raises this word to `pass`.
+    pub picked: *mut u32,
+    pub pass: u32,
+    /// Counts for the up and the down matrices.
+    copied: [*const u32; 2],
+    late: *mut u32,
+}
+
+impl PassFetch {
+    /// None where launches of two streams do not run at the same time.
+    pub fn new(stream: &GpuStream) -> Result<Option<Self>, String> {
+        let mut late = HostPinnedBuf::alloc(64, true)?;
+        late.as_mut_slice().fill(0);
+        let Ok(seen) = late.device_ptr() else {
+            return Ok(None);
+        };
+        let mut new = Self {
+            stream: GpuStream::new()?,
+            board: DeviceBuf::alloc(BOARD_BYTES)?,
+            late,
+            pass: 0,
+        };
+        new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
+        let board = new.board.device_ptr_mut();
+        for (seen, stream) in [(seen as *mut u32, &new.stream), (ptr::null_mut(), stream)] {
+            check_hip(
+                unsafe { ffi::my_hip_nano_fetch_probe(board, seen, stream.as_ptr()) },
+                "nano_fetch_probe",
+            )?;
+        }
+        stream.sync()?;
+        new.stream.sync()?;
+        let together = new.take_late();
+        new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
+        Ok(together.then_some(new))
+    }
+
+    fn take_late(&self) -> bool {
+        let late = unsafe { AtomicU32::from_ptr(self.late.as_ptr() as *mut u32) };
+        late.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Launch the copies of the next pass, before the pass itself.  `ids` is
+    /// where the router leaves the picks of the layer that runs.  False if the
+    /// pass does not fit.
+    pub fn launch(
+        &mut self,
+        ids: &DeviceBuf<u32>,
+        items: usize,
+        homes: &[Option<ExpertHomes>],
+        scratch: ScratchSlots,
+    ) -> Result<bool, String> {
+        if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.count == 0 {
+            return Ok(false);
+        }
+        self.pass += 1;
+        let tables: Vec<*const u64> = homes.iter().map(|h| h.map_or(ptr::null(), |h| h.table)).collect();
+        let mut shapes = vec![0u32; 4 * homes.len()];
+        for (shape, h) in shapes.chunks_mut(4).zip(homes) {
+            let Some(h) = h else { continue };
+            for (to, from) in shape.iter_mut().zip([h.up_bytes, h.down_bytes, h.down_offset, h.host_down_offset]) {
+                *to = small(from, "expert bytes")? as u32;
+            }
+        }
+        check_hip(
+            unsafe {
+                ffi::my_hip_nano_pass_fetch(
+                    self.board.device_ptr_mut(),
+                    ids.as_ptr(),
+                    scratch.base,
+                    scratch.stride as u64,
+                    small(scratch.count.min(PLAN_COPIES), "scratch slots")?,
+                    small(items, "items")?,
+                    self.pass,
+                    small(homes.len(), "layers")?,
+                    tables.as_ptr(),
+                    shapes.as_ptr(),
+                    self.stream.as_ptr(),
+                )
+            },
+            "nano_pass_fetch",
+        )?;
+        Ok(true)
+    }
+
+    pub fn marks(&mut self, layer: usize) -> Result<FetchMarks, String> {
+        let board = self.board.device_ptr_mut() as *mut u32;
+        assert!(layer < BOARD_LAYERS);
+        let word = |row: usize| unsafe { board.add(row * BOARD_LAYERS + layer) };
+        Ok(FetchMarks {
+            picked: word(0),
+            pass: self.pass,
+            copied: [word(1), word(2)],
+            late: self.late.device_ptr()? as *mut u32,
+        })
+    }
+
+    /// After the pass has ended: did every expert arrive?
+    pub fn check(&self) -> Result<(), String> {
+        if self.take_late() {
+            return Err("the copies of missed experts did not run beside the pass".into());
+        }
+        Ok(())
+    }
+}
+
 /// The picks of one layer, grouped by expert, in VRAM.
 pub struct ExpertPlan {
     buf: DeviceBuf<u8>,
@@ -38,6 +168,8 @@ pub struct ExpertPlan {
     pub weights: DeviceBuf<f32>,
     items: usize,
     homes: ExpertHomes,
+    /// Set while [`PassFetch`] copies the missed experts.
+    marks: Option<FetchMarks>,
 }
 
 fn small(value: usize, name: &str) -> Result<i32, String> {
@@ -57,6 +189,7 @@ impl ExpertPlan {
         used: usize,
         norm: bool,
         scale: f32,
+        marks: Option<FetchMarks>,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let items = tokens * used;
@@ -87,7 +220,12 @@ impl ExpertPlan {
             },
             "nano_expert_plan",
         )?;
-        Ok(Self { buf, weights, items, homes })
+        Ok(Self { buf, weights, items, homes, marks })
+    }
+
+    /// Does [`PassFetch`] copy the missed experts?
+    pub fn fetches_itself(&self) -> bool {
+        self.marks.is_some()
     }
 
     /// Copy one matrix of the missed experts from host memory into the scratch
@@ -149,6 +287,9 @@ impl ExpertPlan {
         up_act: bool,
         stream: &GpuStream,
     ) -> Result<(), String> {
+        let (copied, late, want) = self.marks.map_or((ptr::null(), ptr::null_mut(), 0), |m| {
+            (m.copied[usize::from(!up_act)], m.late, m.pass.wrapping_mul(FETCH_GROUPS))
+        });
         check_hip(
             unsafe {
                 ffi::my_hip_nano_expert_planned(
@@ -161,6 +302,9 @@ impl ExpertPlan {
                     small(w.ggml_type as usize, "type")?,
                     small(w.block_bytes, "block bytes")?,
                     up_act as i32,
+                    copied,
+                    late,
+                    want,
                     stream.as_ptr(),
                 )
             },

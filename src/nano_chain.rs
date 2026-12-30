@@ -99,7 +99,6 @@ impl Chain<'_> {
                 own = Some(out);
             }
             if gpu_pass {
-                gpu::beside_next(stream);
                 self.moe.fetch_planned(&run, stream)?;
             } else {
                 self.moe.take_picks(&mut run, stream)?;
@@ -136,8 +135,8 @@ impl Chain<'_> {
         let write = Some(NanoWrite::attn(il, update));
         let mut ffn = self.gpu.step(streams, write, &after_attention(self.cfg, il), tokens, stream)?;
         if gpu_pass {
-            gpu::beside_next(stream);
             if self.cfg.is_gdp(il) {
+                gpu::beside_next(stream);
                 self.moe.planned_up(&mut run, stream)?;
             } else {
                 self.moe.fetch_planned(&run, stream)?;

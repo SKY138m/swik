@@ -1555,6 +1555,8 @@ unsafe extern "C" {
         host_ids: *mut u32,
         host_flag: *mut u32,
         flag_value: u32,
+        picked: *mut u32,
+        pass: u32,
         tokens: i32,
         n_embd: i32,
         n_expert: i32,
@@ -1650,6 +1652,22 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_pass_fetch(
+        board: *mut c_void,
+        ids: *const u32,
+        scratch: u64,
+        scratch_stride: u64,
+        scratch_slots: i32,
+        items: i32,
+        pass: u32,
+        n_layers: i32,
+        tables: *const *const u64,
+        shapes: *const u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_fetch_probe(board: *mut c_void, seen: *mut u32, stream: *mut c_void) -> i32;
+
     pub fn my_hip_nano_expert_planned(
         q8_blocks: *const u8,
         out: *mut c_void,
@@ -1660,6 +1678,9 @@ unsafe extern "C" {
         weight_type: i32,
         block_bytes: i32,
         up_act: i32,
+        copied: *const u32,
+        late: *mut u32,
+        want: u32,
         stream: *mut c_void,
     ) -> i32;
 

@@ -1393,6 +1393,8 @@ impl NanoMoeModel {
             probs: pf.mail.device_at(used * 4) as *mut f32,
             flag,
             value,
+            picked: std::ptr::null_mut(),
+            pass: 0,
         };
         gpu::nano_router_flagged_f32(
             routed,

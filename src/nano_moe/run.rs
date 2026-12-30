@@ -61,6 +61,11 @@ pub(super) struct GpuPass {
     /// Room of each mail, and one mail per layer: expert ids, probabilities.
     mail_tokens: usize,
     mails: Vec<HostMail>,
+    /// Copies missed experts beside the pass; the inner None: the system runs
+    /// one stream at a time.
+    fetch: Option<Option<gpu::PassFetch>>,
+    /// This pass uses it.
+    fetching: bool,
 }
 
 /// One MoE layer in flight.
@@ -162,11 +167,17 @@ impl NanoMoeModel {
             (&mut p.mail, p.tokens)
         };
         let (flag, value) = mail.next();
+        let marks = match pass.fetch.as_mut() {
+            Some(Some(f)) if pass.on && pass.fetching => Some(f.marks(layer)?),
+            _ => None,
+        };
         let host = HostPicks {
             ids: mail.device_at(0) as *mut u32,
             probs: mail.device_at(room * p.used * 4) as *mut f32,
             flag,
             value,
+            picked: marks.map_or(std::ptr::null_mut(), |m| m.picked),
+            pass: marks.map_or(0, |m| m.pass),
         };
         gpu::nano_router_flagged_f32(
             shortcut.f32()?,
@@ -611,7 +622,36 @@ impl NanoMoeModel {
                 .collect::<Result<_, _>>()?;
         }
         (pass.on, pass.verify, pass.tokens) = (true, verify, tokens);
+        pass.fetching = false;
+        if pass.fetch.is_none() {
+            pass.fetch = Some(gpu::PassFetch::new(stream)?);
+        }
+        if self.gpu_pass.fetch.as_ref().is_some_and(|f| f.is_some()) {
+            let homes = (0..layers)
+                .map(|il| {
+                    let moe = self.layers[il].is_some();
+                    moe.then(|| self.warehouse.expert_homes(il as u32)).transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let scratch = self.plan_scratch()?;
+            let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
+            let p = if verify { &v.picks } else { &self.decode_picks };
+            if let Some(Some(fetch)) = self.gpu_pass.fetch.as_mut() {
+                self.gpu_pass.fetching = fetch.launch(&p.ids_dev, tokens * used, &homes, scratch)?;
+            }
+        }
         Ok(true)
+    }
+
+    /// VRAM slots for the missed experts of the layer that runs.
+    fn plan_scratch(&self) -> Result<gpu::ScratchSlots, String> {
+        let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
+        let slots = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?;
+        Ok(gpu::ScratchSlots {
+            base: slots.device_ptr() as u64,
+            stride: v.scratch_stride,
+            count: v.scratch_cap,
+        })
     }
 
     pub(crate) fn gpu_pass_on(&self) -> bool {
@@ -620,13 +660,12 @@ impl NanoMoeModel {
 
     /// Group the picks on the GPU.  May run beside anything but the router.
     pub(crate) fn plan_experts(&mut self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
-        let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
-        let slots = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?;
-        let scratch = gpu::ScratchSlots {
-            base: slots.device_ptr() as u64,
-            stride: v.scratch_stride,
-            count: v.scratch_cap,
+        let scratch = self.plan_scratch()?;
+        let marks = match self.gpu_pass.fetch.as_mut() {
+            Some(Some(f)) if self.gpu_pass.fetching => Some(f.marks(run.layer)?),
+            _ => None,
         };
+        let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
         let p = if run.verify { &v.picks } else { &self.decode_picks };
         run.plan = Some(gpu::ExpertPlan::launch(
             &p.ids_dev,
@@ -637,19 +676,26 @@ impl NanoMoeModel {
             self.cfg.n_expert_used,
             self.cfg.expert_weights_norm,
             self.cfg.expert_weights_scale,
+            marks,
             stream,
         )?);
         Ok(())
     }
 
-    /// Fetch the up matrices that [`Self::plan_experts`] misses.
+    /// Fetch the up matrices that [`Self::plan_experts`] misses, beside the
+    /// launch before, unless the copies of this pass run on their own.
     pub(crate) fn fetch_planned(&self, run: &MoeRun, stream: &GpuStream) -> Result<(), String> {
         self.fetch_matrices(run, false, stream)
     }
 
     fn fetch_matrices(&self, run: &MoeRun, down: bool, stream: &GpuStream) -> Result<(), String> {
+        let plan = run.plan.as_ref().ok_or("the experts have no plan")?;
+        if plan.fetches_itself() {
+            return Ok(());
+        }
+        gpu::beside_next(stream);
         nano_profile::span_begin("moe_expert_fetch", stream);
-        run.plan.as_ref().ok_or("the experts have no plan")?.fetch(down, stream)?;
+        plan.fetch(down, stream)?;
         nano_profile::span_end(stream);
         Ok(())
     }
@@ -662,7 +708,6 @@ impl NanoMoeModel {
         nano_profile::span_begin("moe_expert_up", stream);
         run.hit_act = Some(plan.up_act(&run.q8_latent, up, stream)?);
         nano_profile::span_end(stream);
-        gpu::beside_next(stream);
         self.fetch_matrices(run, true, stream)
     }
 
@@ -739,6 +784,9 @@ impl NanoMoeModel {
             return Ok(());
         }
         stream.sync()?;
+        if let Some(Some(fetch)) = &self.gpu_pass.fetch {
+            fetch.check()?;
+        }
         let t = Instant::now();
         let used = self.cfg.n_expert_used;
         let (tokens, room) = (self.gpu_pass.tokens, self.gpu_pass.mail_tokens);
