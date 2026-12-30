@@ -1327,7 +1327,9 @@ by a RAM prefetch, both before the first token was emitted.  In the baseline
 runs that VRAM part took 1.771 s (1K prompt, 5,500 slots) and 1.154 s (32K
 prompt, 1,000 slots), and the RAM prefetch took 5.413 s and 3.739 s.
 
-The non-MTP GPU-only `generate` path now does three things:
+With `--defer-prompt-refill`, the non-MTP GPU-only `generate` path does three
+things (the option is off by default; the "after" rows below were measured
+with this path active):
 
 - It emits the first token immediately after the prompt read, before the
   post-prompt plan and before any copy.
@@ -1418,9 +1420,9 @@ throughput and the 256-token post-prompt total worsen (next section).  At 1K
 the post-prompt total goes 15.4 -> 15.6 s and decode 31.59 -> 26.38 tok/s; at
 32K it goes 22.6 -> 28.8 s and 14.68 -> 11.86 tok/s.  This is a
 responsiveness change paid for with throughput and total time, not an
-all-round speedup.  `--sync-prompt-boundary` keeps the previous synchronous
-VRAM/RAM boundary on the GPU-only non-MTP path when throughput matters more
-than the first-token delay.
+all-round speedup.  The previous synchronous VRAM/RAM boundary is therefore
+the default, and `--defer-prompt-refill` opts in when the first-token delay
+matters more than throughput.
 
 The baseline boundary split was 1.771 s VRAM + 5.413 s RAM for 1K and 1.154 s
 VRAM + 3.739 s RAM for 32K.  The 256-token runs (three before and three after
