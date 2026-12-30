@@ -75,6 +75,7 @@ int32_t my_hip_memcpy_h2d(void*d,const void*s,size_t b,void*){return copy(d,s,b)
 int32_t my_hip_memcpy_d2h(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
 int32_t my_hip_memcpy_d2d(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
 int32_t my_hip_stream_create(void**s){*s=malloc(8);return 0;}
+int32_t my_hip_stream_create_apart(void**s){*s=malloc(8);return 0;}
 int32_t my_hip_stream_destroy(void*s){free(s);return 0;}
 int32_t my_hip_stream_sync(void*s){emu::counts[emu::HOST_WAIT]++;emu::flush();if(s==emu::apart_stream)emu::join_apart();return 0;}
 int32_t my_hip_event_create(void**e){*e=malloc(8);return 0;}

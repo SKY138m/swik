@@ -47,6 +47,8 @@ int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void
 int32_t my_hip_wmma_gfx12_supported();
 
 int32_t my_hip_stream_create(void** stream_out);
+/// A stream that never shares a hardware queue with the ones above.
+int32_t my_hip_stream_create_apart(void** stream_out);
 int32_t my_hip_stream_destroy(void* stream);
 int32_t my_hip_stream_sync(void* stream);
 /// 0 when `stream` is idle, 1 when it still works, negative on an error.

@@ -71,8 +71,11 @@ impl PassFetch {
         let Ok(seen) = late.device_ptr() else {
             return Ok(None);
         };
+        let Some(apart) = GpuStream::apart() else {
+            return Ok(None);
+        };
         let mut new = Self {
-            stream: GpuStream::new()?,
+            stream: apart,
             board: DeviceBuf::alloc(BOARD_BYTES)?,
             late,
             pass: 0,

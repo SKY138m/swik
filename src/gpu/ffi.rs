@@ -49,6 +49,7 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
+    pub fn my_hip_stream_create_apart(stream_out: *mut *mut c_void) -> i32;
     pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_query(stream: *mut c_void) -> i32;
