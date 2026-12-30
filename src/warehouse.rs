@@ -890,6 +890,10 @@ pub struct ExpertWarehouse {
     /// Experts the running load has marked resident before their bytes were
     /// read.  A failed load takes these marks back.
     loading: Vec<usize>,
+    /// Set when a queued GPU copy cannot be trusted after a synchronization
+    /// error.  The model must be reloaded before another request uses it;
+    /// owner, RAM and table state may already include the failed copy.
+    copy_failed: Option<String>,
     /// Capacity of each layer at load, before any online slot lending.
     slot_initial: Vec<usize>,
     /// Desired capacity per layer, updated from answer-token observations.
@@ -1591,6 +1595,7 @@ impl ExpertWarehouse {
             verify_ssd: None,
             ahead: None,
             loading: Vec::new(),
+            copy_failed: None,
             slot_initial: Vec::new(),
             slot_target: Vec::new(),
             layer_states: layer_specs,
@@ -1690,6 +1695,7 @@ impl ExpertWarehouse {
         &mut self,
         stream: Option<&GpuStream>,
     ) -> Result<usize, String> {
+        self.ensure_copy_ok()?;
         if !self.slot_rebalance_active() {
             self.reset_slot_rebalance_session();
             return Ok(0);
@@ -1699,7 +1705,7 @@ impl ExpertWarehouse {
         }
         if !self.cfg.dry_run {
             if let Some(stream) = stream {
-                stream.sync()?;
+                self.sync_copies(stream, "pre-restore GPU sync failed")?;
             }
         }
         // A failed pass may have left deferred picks that were never applied.
@@ -1764,7 +1770,7 @@ impl ExpertWarehouse {
         if !self.cfg.dry_run {
             if let Some(stream) = stream {
                 self.rebuild_layer_tables_from_state(stream)?;
-                stream.sync()?;
+                self.sync_copies(stream, "slot restore table sync failed")?;
             }
         }
         let surplus: usize = self
@@ -3913,6 +3919,11 @@ impl ExpertWarehouse {
             // The first half may still be running into the range.
             if Self::drain(stream) {
                 self.ram.free(range);
+            } else {
+                self.fail_closed(
+                    "failed to confirm a D2H copy after an enqueue error",
+                    "stream synchronization failed",
+                );
             }
             return Err(e);
         }
@@ -3981,6 +3992,44 @@ impl ExpertWarehouse {
         stream.is_none_or(|s| s.sync().is_ok() || s.sync().is_ok())
     }
 
+    /// Record a synchronization failure that leaves queued expert copies in
+    /// an unknown state.  Only the first cause is kept for the error message.
+    pub(crate) fn fail_closed(&mut self, context: &str, error: &str) {
+        if self.copy_failed.is_none() {
+            self.copy_failed = Some(format!("{context}: {error}"));
+        }
+    }
+
+    /// A model whose queued copy could not be confirmed must not serve more
+    /// work.  Reloading constructs a fresh warehouse and clears this state.
+    pub(crate) fn ensure_copy_ok(&self) -> Result<(), String> {
+        if let Some(reason) = &self.copy_failed {
+            return Err(format!(
+                "GPU copy state is invalid ({reason}); restart the process before another request"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Synchronize a stream that may still have expert or table copies in
+    /// flight, and fail closed if the copies cannot be confirmed.
+    pub(crate) fn sync_copies(&mut self, stream: &GpuStream, context: &str) -> Result<(), String> {
+        self.confirm_copies(context, || stream.sync())
+    }
+
+    /// Run one copy-completion check and retain the first failure.  Split out
+    /// so tests can inject a failed synchronization without a GPU.
+    fn confirm_copies<F>(&mut self, context: &str, sync: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        if let Err(error) = sync() {
+            self.fail_closed(context, &error);
+            return self.ensure_copy_ok();
+        }
+        Ok(())
+    }
+
     /// Bring `layer` back to a usable state after a load returned an error
     /// part-way: experts in `loading` lose their marks, slots and RAM, and the
     /// whole GPU pointer table is sent again from the CPU state.
@@ -3994,6 +4043,12 @@ impl ExpertWarehouse {
         }
         // Queued copies may still use the ranges and slots released below.
         let drained = Self::drain(stream);
+        if !drained {
+            self.fail_closed(
+                "failed to confirm copies after a load error",
+                "stream synchronization failed",
+            );
+        }
         if drained {
             self.staging_busy = false;
         }
@@ -7551,5 +7606,30 @@ mod tests {
         }
         drop(wh);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn queued_copy_sync_failure_blocks_later_use_and_restore() {
+        let mut wh = small_model(0);
+        wh.ensure_copy_ok().unwrap();
+        let first = wh
+            .confirm_copies("promotion copy sync failed", || {
+                Err("injected stream error".to_string())
+            })
+            .unwrap_err();
+        assert!(first.contains("promotion copy sync failed"));
+        assert!(first.contains("injected stream error"));
+        assert!(first.contains("restart the process"));
+
+        // A later successful confirmation must not clear the initial failure.
+        wh.confirm_copies("retry", || Ok(())).unwrap();
+
+        // A later failure must not replace the first cause or clear the flag.
+        wh.fail_closed("another copy failed", "second error");
+        let again = wh.ensure_copy_ok().unwrap_err();
+        assert!(again.contains("injected stream error"));
+        assert!(!again.contains("second error"));
+        let restore = wh.restore_slot_rebalance_layout(None).unwrap_err();
+        assert!(restore.contains("GPU copy state is invalid"));
     }
 }

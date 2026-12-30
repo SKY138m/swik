@@ -620,6 +620,7 @@ impl NanoMoeModel {
     /// End what the last forward pass left running.  Everything that moves
     /// experts or starts another pass comes after this.
     pub(crate) fn start_pass(&mut self) -> Result<(), String> {
+        self.warehouse.ensure_copy_ok()?;
         self.gpu_pass.on = false;
         self.settle_copies()
     }
@@ -643,11 +644,24 @@ impl NanoMoeModel {
 
     /// Wait for promotion copies that the next pass has not awaited yet.
     pub(crate) fn wait_promotions(&mut self) -> Result<(), String> {
+        self.warehouse.ensure_copy_ok()?;
         if self.gpu_pass.promo_mask != 0 {
-            self.router_stream.sync()?;
+            self.warehouse
+                .sync_copies(&self.router_stream, "promotion or slot-move copy sync failed")?;
             self.gpu_pass.promo_mask = 0;
         }
         Ok(())
+    }
+
+    /// A pass that returns an error while copies are still pending must not
+    /// let a later successful sync make the caller trust that state.
+    pub(crate) fn note_pass_error(&mut self, context: &str) {
+        if self.gpu_pass.promo_mask != 0 || self.copies_open {
+            self.warehouse.fail_closed(
+                context,
+                "copy completion was not confirmed before the error",
+            );
+        }
     }
 
     fn try_begin_gpu_pass(
@@ -896,10 +910,20 @@ impl NanoMoeModel {
     pub(crate) fn finish_gpu_pass(&mut self, stream: &GpuStream) -> Result<(), String> {
         let result = self.finish_gpu_pass_inner(stream);
         if result.is_err() {
+            let pending_copies = self.gpu_pass.promo_mask != 0 || self.copies_open;
             // Some layers may already have raised their ready flags for this
             // epoch.  Let those copies finish, then drop the pending mask so
             // no later pass waits on a stale epoch.
-            let _ = self.router_stream.sync();
+            let _ = self.warehouse.sync_copies(
+                &self.router_stream,
+                "cleanup after failed GPU pass sync failed",
+            );
+            if pending_copies {
+                self.warehouse.fail_closed(
+                    "GPU pass failed with queued expert copies",
+                    "copy completion was not trusted after the pass error",
+                );
+            }
             self.gpu_pass.promo_mask = 0;
         }
         result
@@ -1167,7 +1191,8 @@ impl NanoMoeModel {
     /// they read or write may be given back afterwards.
     pub(crate) fn settle_copies(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.copies_open) {
-            self.router_stream.sync()?;
+            self.warehouse
+                .sync_copies(&self.router_stream, "queued expert copy sync failed")?;
         }
         Ok(())
     }

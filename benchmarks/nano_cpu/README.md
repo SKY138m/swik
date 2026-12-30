@@ -1949,34 +1949,43 @@ slots per layer changes.  The option is off by default.
 
 ### Result
 
-Same release binary, off vs on, three questions and three runs each, 5,767
+Three questions, three interleaved runs each for base, off and on, 5,767
 slots, 18.0 GiB RAM, 512 generated tokens with `--ignore-eos`, no counts warm
-start and no MTP.  Runs were interleaved and the off/on order alternated;
-times are medians of three.  Answer-window counters come from
+start and no MTP.  The base runs use the release binary at 88698a8; off and
+on use the same final release binary.  Runs were interleaved and the order
+alternated; times are medians of three.  Answer-window counters come from
 `[decode-warehouse]`, not the prompt-inclusive final warehouse totals.
 
-| Question | Decode off (s) | Decode on (s) | Change | Answer hit off/on | Answer loads off/on | Answer H2D off/on (GiB) | Answer D2H off/on (GiB) | H2D+D2H sum change (GiB, %) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Korean (ko-03) | 4.787 | 4.752 | -0.73% | 92.42% / 92.89% | 10840 / 10173 (-6.15%) | 19.529 / 18.205 | 6.280 / 6.299 | -1.305 (-5.1%) |
-| Code (code-03) | 4.208 | 4.213 | +0.12% | 95.62% / 95.65% | 6267 / 6221 (-0.73%) | 11.723 / 11.609 | 3.793 / 3.983 | +0.076 (+0.5%) |
-| English (en-03) | 4.884 | 4.820 | -1.31% | 91.78% / 92.21% | 11756 / 11140 (-5.24%) | 21.618 / 20.462 | 6.483 / 6.566 | -1.073 (-3.8%) |
+| Question | Base (s) | Off (s) | On (s) | Change on-off | Answer hit off/on | Answer loads off/on | Answer H2D off/on (GiB) | Answer D2H off/on (GiB) | H2D+D2H sum change (GiB, %) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Korean (ko-03) | 4.821 | 4.748 | 4.671 | -1.62% | 92.42% / 92.89% | 10840 / 10173 (-6.15%) | 19.529 / 18.205 | 6.280 / 6.299 | -1.305 (-5.1%) |
+| Code (code-03) | 4.183 | 4.187 | 4.207 | +0.48% | 95.62% / 95.65% | 6267 / 6221 (-0.73%) | 11.723 / 11.609 | 3.793 / 3.983 | +0.076 (+0.5%) |
+| English (en-03) | 4.854 | 4.866 | 4.797 | -1.42% | 91.78% / 92.21% | 11756 / 11140 (-5.24%) | 21.618 / 20.462 | 6.483 / 6.566 | -1.073 (-3.8%) |
 
-Individual decode times (s, same order as the runs): ko-03 off 4.775/4.787/4.791 on 4.796/4.750/4.752; code-03 off 4.207/4.208/4.702 on 4.213/4.237/4.195; en-03 off 4.889/4.884/4.860 on 5.166/4.820/4.801.  The
-median changes are small: English is slightly faster, Korean is close to run
-noise, and code has no gain.
+Individual decode times (s, same order as the runs): ko-03 base 4.821/4.973/4.758 off 4.808/4.748/4.747 on 4.675/4.671/4.671; code-03 base 4.183/4.178/4.185 off 4.178/4.187/4.191 on 4.207/4.211/4.198; en-03 base 4.960/4.854/4.854 off 4.883/4.866/4.849 on 4.796/4.797/4.800.  The
+median changes are small: Korean and English are faster, code is slightly
+slower.  Run noise is visible: the off medians differ from base by
+-1.51% / +0.10% / +0.25% even though all nine base/off runs have identical
+full warehouse statistics and identical answer-window counter lines.
 
-Decode time changed by -0.73% / +0.12% / -1.31%
+Decode time changed by -1.62% / +0.48% / -1.42%
 (Korean / code / English; positive is slower), while answer-window expert
 loads changed by
 -6.15% / -0.73% / -5.24%.
 The generated token sequences and their SHA-256 were identical for every
-off/on pair of each question (short SHA-256: `ko-03` `adbc2614956e892a`,
-`code-03` `3df101db42d3cd69`, `en-03` `63be40ee15fc9e85`).
+off/on pair and all 27 final base/off/on runs (short SHA-256: `ko-03`
+`adbc2614956e892a`, `code-03` `3df101db42d3cd69`, `en-03`
+`63be40ee15fc9e85`).
 Answer-window SSD reads were zero in both
 modes.  Online slot moves themselves add no D2H; the answer-window D2H rose
 in all three questions (see the table), which is consistent with the changed
 placement changing later promotion victims.  The sum of answer-window H2D
 and D2H changed by -1.305 (-5.1%) / +0.076 (+0.5%) / -1.073 (-3.8%) GiB (negative means less).
+
+The per-step latency numbers and checkpoint-step medians below were measured
+at 286bc87, before the fail-closed follow-up.  The final base/off/on runs
+above did not use the per-step latency flag; the follow-up adds only the
+error-path check.  Slot move counts were the same in both binaries.
 
 The option adds no wait for a copy: up to 24 whole slots move per pass and
 the moves are spread over many tokens (the on runs moved
@@ -2050,12 +2059,13 @@ for cross-stride bytes is future work.
   `--defer-prompt-refill`, `--timing`/`--timeline`, and `--mtp-model`; the
   server rejects CPU-expert, frozen-placement and MTP combinations.
 - With the flag off, the per-layer observation/promotion order and the
-  deferred-observation order are the same as the base.  In a separate
-  base/off/on check (one run each) with the release binary at commit 88698a8
-  (`off` is the same binary as `on` without the option), the off runs had the same
-  warehouse counters as base; off decode was within 0.5% of base on the three
-  single runs (ko 4.745/4.762 s, code 4.180/4.198 s, en 4.868/4.857 s for
-  base/off).
+  deferred-observation order are the same as the base.  In the final
+  base/off/on check (three interleaved runs each; base is the release binary
+  at commit 88698a8, off and on are the same final binary), all nine base/off
+  runs had identical warehouse statistics and answer-window counter lines.
+  Off medians differed from base by -1.51% / +0.10% / +0.25% (ko/code/en)
+  despite those identical counters, showing the run-to-run noise; the decode
+  comparison is in the result table.
 
 ### Measurement method
 
@@ -2065,9 +2075,9 @@ for cross-stride bytes is future work.
 - Questions: `ko-03`, `code-03` and `en-03` from
   `benchmarks/expert_usage/questions.json` (prompt lengths 37, 95 and 39
   tokens).  Each run generated 512 tokens with `--ignore-eos`.
-- Off/on use the same release binary; the runs were interleaved and the
-  order alternated.  The base/off/on check (one run each) used the release
-  binary at commit 88698a8 (the parent `fix/nano-expert-promotion` branch).
+- Off/on use the same final release binary; base uses the release binary at
+  commit 88698a8 (the parent `fix/nano-expert-promotion` branch).  All three
+  modes ran three interleaved runs each and the order alternated.
 - `--decode-latency` (new, generate only, non-MTP) measures each
   `forward_token` call, prints p50/p95/p99/max, the five slowest steps and
   steps 128/129/384/385, and does not synchronize the GPU.
@@ -2112,13 +2122,14 @@ for cross-stride bytes is future work.
   GPU kernel times.  The median max is shown; individual host or environment
   outliers can exceed it, and their cause was not identified.
 - Restore may leave capacities unequal if no free/RAM-copy victim exists and
-  RAM cannot be allocated; it logs residual counts.  Failure recovery covers
-  table/owner consistency at conversation boundaries.  A promotion copy that
-  is queued successfully but fails only at stream sync can leave the owner
-  recorded for a slot whose bytes are incomplete; the request aborts, and the
-  model should be reloaded before trusting a later request.  The same applies
-  to a queued D2H at reset.  This failure path is a merge-review item; there
-  is no in-request hot recovery of a failed copy.
+  RAM cannot be allocated; it logs residual counts.  A queued promotion, slot
+  move or D2H whose stream synchronization fails is treated as an invalid
+  model: the pass start, promotion wait and conversation restore refuse
+  further work with an explicit error, because owner, RAM and table entries
+  may include the unconfirmed copy.  A pass that returns any error while
+  copies are pending is also marked invalid even if a later cleanup sync
+  succeeds.  There is no in-request hot recovery; restart the process rather
+  than relying on a weight reload alone.
 - A temporary D2H is possible only at a conversation reset, when restore
   cannot find a free or RAM-copy victim.  It is not on the decode path.
 - Full-run SSD reads include the prompt and were identical for off/on; the
@@ -2127,21 +2138,25 @@ for cross-stride bytes is future work.
 ### Checks
 
 - `cargo check --all-targets`: pass.
-- `cargo test --lib`: 203 passed, 2 ignored.  The slot tests include
+- `cargo test --lib`: 204 passed, 2 ignored.  The slot tests include
   answer-only counters, same-stride donation, RAM-copy victim selection,
-  restore without losing experts, restore residual handling, and a live-GPU
-  restore test that rebuilds per-layer tables and copies a RAM-less victim
-  (skipped when no GPU is available).
+  restore without losing experts, restore residual handling, an injected
+  copy-sync failure that keeps the first cause and refuses restore, and a
+  live-GPU restore test that rebuilds per-layer tables and copies a RAM-less
+  victim (skipped when no GPU is available).
 - `cargo build --release --bin nano_run --bin swik`: pass.
-- 18 final runs (off/on, three questions, three repeats): answer token
-  sequences and SHA-256 identical, answer-window SSD reads zero.  The
-  base/off/on comparison also had identical warehouse counters for base and
-  off.
+- Final 27 base/off/on runs (three questions, three repeats each): answer
+  token sequences and SHA-256 identical, answer-window SSD reads zero, and
+  identical full warehouse statistics and answer-window counter lines for
+  every base/off pair.  The earlier 18 off/on runs at 286bc87 also had
+  identical answer sequences and zero answer-window SSD reads.
 - `eval-tokens` 256-token off/on runs, with all tokens as answer and with
   `--prompt-tokens 64`, produced the same SWIKLOG1 SHA-256
   `8beaa06a3802256a8963c90cea4d5200e7de5c6453cd1f337ad6a87ec36150b9` in all
   four runs.  The rebalancing runs moved slots; the prompt-token runs also
-  exercised the prompt boundary before answer counting started.
+  exercised the prompt boundary before answer counting started.  After the
+  fail-closed copy-error check was added, a final 256-token off/on pair
+  produced the same SHA again.
 - A 549-token `eval-tokens` off/on run, taken from a generated sequence and
   crossing both the 128 and 384 answer-token target updates, produced the
   same SWIKLOG1 SHA-256
@@ -2167,7 +2182,7 @@ for cross-stride bytes is future work.
 | Reallocation must not make decode wait | **Met for slot moves; following-step cost measured:** moves are spread under budget 24 and add no copy wait or extra GPU sync; the target recomputation runs on the next pass before its sync and five of six step 129/385 medians were 0.15-0.64 ms higher; p99 changed by +0.202/-0.051/-0.416 ms. |
 | Same answers | **Met:** generated token sequences and SHA-256 identical for each question's off/on runs; a 549-token eval crossing both target updates also matched; no kernel math change. |
 | Default off | **Met:** off uses the base per-layer promotion/observation order; off warehouse counters matched base 88698a8 in the base/off/on check. |
-| Measurable decode speedup | **Partially met:** median decode time changed by -0.73% / +0.12% / -1.31% (Korean / code / English; positive is slower); small and question-dependent. |
+| Measurable decode speedup | **Partially met:** median decode time changed by -1.62% / +0.48% / -1.42% (Korean / code / English; positive is slower); small and question-dependent. |
 
 ## MTP decoding
 
