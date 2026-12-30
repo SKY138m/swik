@@ -124,4 +124,15 @@ x ─┬─ 정규화 → 어텐션 → 정규화 ─(+)─┬─ 정규화 → 
 
 `--draft`와 `--suffix`를 함께 켜면 suffix를 먼저 시도하고, 맞는 곳이 없으면 DFlash-2를 씁니다.
 
-확인 단계는 `forward_verify_batch`가 합니다. 이때는 가중치를 16행씩 엮어 담은 배치(Tile16)로 올려 두고, FP16 WMMA 커널(`hip/quant_wmma16.hip`)로 곱합니다. GPU 메모리는 더 들지 않습니다.
+확인 단계는 `forward_verify_tree`가 합니다. 이때는 가중치를 16행씩 엮어 담은 배치로 올려 두고, 8비트로 바꾼 토큰 16개와 WMMA로 곱합니다. GPU 메모리는 더 들지 않습니다. 토큰이 16개보다 적으면 빈자리를 채워서 돌립니다.
+
+DFlash-2의 추측과 확인은 디코드처럼 각각 HIP Graph 하나로 녹화해 두고 재생합니다. 둘은 같은 곱셈 커널을 씁니다.
+
+| 단계 | 커널 | 파일 |
+|---|---|---|
+| 가중치 곱 전부 | `glimmer_gemm_x16` | `hip/glimmer_verify.hip`, `hip/glimmer_gemm_rows.h` |
+| 정규화, RoPE, 캐시 저장, 트리 어텐션과 게이트 | `glimmer_tree_attention` | `hip/glimmer_verify.hip` |
+| 정규화 + 더하기 + 정규화 | `glimmer_post_norm_x16` | `hip/glimmer_verify.hip` |
+| 드래프트 모델의 컨볼루션 | `glimmer_draft_conv`, `glimmer_draft_post` | `hip/glimmer_verify.hip` |
+
+이 확인 단계의 반올림은 한 토큰씩 쓸 때와 조금 다릅니다. 두 토큰의 점수가 거의 같으면 다른 쪽을 고를 수 있어서, 드래프트를 켠 답은 끈 답과 중간부터 달라질 수 있습니다.
