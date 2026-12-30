@@ -18,6 +18,8 @@
 //! sum back from VRAM and measured slower on RDNA4, which `step` does not do.
 
 #[cfg(feature = "hip")]
+use std::sync::Arc;
+
 use crate::gguf::{GgmlType, GgufFile};
 #[cfg(feature = "hip")]
 use crate::glimmer_gpu::GpuQuantMatrix;
@@ -75,17 +77,18 @@ impl NanoNormed {
 }
 
 /// A stream update, possibly still split in two addends (shared expert and
-/// routed experts); the stream write adds them.
+/// routed experts); the stream write adds them.  A captured graph lends its own
+/// output buffers until its next replay.
 #[cfg(feature = "hip")]
 pub struct NanoUpdate {
-    pub a: DeviceBuf<f32>,
-    pub b: Option<DeviceBuf<f32>>,
+    pub a: Arc<DeviceBuf<f32>>,
+    pub b: Option<Arc<DeviceBuf<f32>>>,
 }
 
 #[cfg(feature = "hip")]
 impl From<DeviceBuf<f32>> for NanoUpdate {
     fn from(a: DeviceBuf<f32>) -> Self {
-        Self { a, b: None }
+        Self { a: a.into(), b: None }
     }
 }
 
@@ -93,7 +96,15 @@ impl From<DeviceBuf<f32>> for NanoUpdate {
 impl NanoUpdate {
     /// Add the two parts into one buffer.
     pub fn merge(self, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
-        let NanoUpdate { mut a, b } = self;
+        let NanoUpdate { a, b } = self;
+        let mut a = match Arc::try_unwrap(a) {
+            Ok(a) => a,
+            Err(lent) => {
+                let mut a = DeviceBuf::<f32>::alloc(lent.len())?;
+                gpu::memcpy_d2d(&mut a, 0, &lent, 0, lent.len(), Some(stream))?;
+                a
+            }
+        };
         if let Some(b) = b {
             gpu::add_inplace_f32(&mut a, &b, Some(stream))?;
         }
@@ -117,7 +128,7 @@ impl<'a> NanoWrite<'a> {
     }
 
     pub fn ffn(layer: usize, update: &'a NanoUpdate) -> Self {
-        Self { layer, ffn: true, a: &update.a, b: update.b.as_ref() }
+        Self { layer, ffn: true, a: &update.a, b: update.b.as_deref() }
     }
 }
 
@@ -695,8 +706,16 @@ impl NanoGpuModel {
         fused_activation: bool,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let up_out = quant_matmul_from_q8(x_q8, up, m, stream)?;
-        let q8_act = self.relu_and_quant(&up_out, m * n_ff, fused_activation, stream)?;
+        let q8_act = if fused_activation {
+            let mut act = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(m * n_ff))?;
+            gpu::quant_gemv_act_q8_1(
+                x_q8, &up.data, up.exec_type, &mut act, m, up.rows, up.cols, stream,
+            )?;
+            act
+        } else {
+            let up_out = quant_matmul_from_q8(x_q8, up, m, stream)?;
+            self.relu_and_quant(&up_out, m * n_ff, false, stream)?
+        };
         quant_matmul_from_q8(&q8_act, down, m, stream)
     }
 

@@ -14,7 +14,7 @@
 #include "kernels.h"
 #include "nano_wave.h"
 
-#include <hip/hip_runtime.h>
+#include "launch.h"
 
 namespace {
 

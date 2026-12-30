@@ -13,6 +13,7 @@
 
 #include "nano_wave.h"
 
+#include "launch.h"
 
 namespace {
 

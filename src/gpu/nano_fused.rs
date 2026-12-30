@@ -341,9 +341,19 @@ impl RouterScratch {
     }
 }
 
-/// Router scores and top-k for `tokens` rows.  `host` optionally names
-/// device-visible host memory (`tokens * used` ids and probabilities) that
-/// receives a second copy, which saves the two readback copies.
+/// Device-visible host memory for a second copy of the router's picks, which
+/// saves the two readback copies.
+#[derive(Clone, Copy)]
+pub struct HostPicks {
+    pub ids: *mut u32,
+    pub probs: *mut f32,
+    /// Gets `value` once the picks are complete; null for no flag.
+    pub flag: *mut u32,
+    pub value: u32,
+}
+
+/// Router scores and top-k for `tokens` rows.  `host` optionally receives a
+/// second copy of the picks.
 #[allow(clippy::too_many_arguments)]
 pub fn nano_router_f32(
     x: &DeviceBuf<f32>,
@@ -353,6 +363,29 @@ pub fn nano_router_f32(
     topk_probs: &mut DeviceBuf<f32>,
     topk_ids: &mut DeviceBuf<u32>,
     host: Option<(*mut u32, *mut f32)>,
+    tokens: usize,
+    used: usize,
+    bias_on_logits: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let (ids, probs) = host.unwrap_or((ptr::null_mut(), ptr::null_mut()));
+    let host = HostPicks { ids, probs, flag: ptr::null_mut(), value: 0 };
+    nano_router_flagged_f32(
+        x, gate, bias, scratch, topk_probs, topk_ids, host, tokens, used, bias_on_logits, stream,
+    )
+}
+
+/// Router scores and top-k for `tokens` rows.  `host` receives a second
+/// copy of the picks and, when they are complete, their flag.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_router_flagged_f32(
+    x: &DeviceBuf<f32>,
+    gate: &RouterGate,
+    bias: &DeviceBuf<f32>,
+    scratch: &mut RouterScratch,
+    topk_probs: &mut DeviceBuf<f32>,
+    topk_ids: &mut DeviceBuf<u32>,
+    host: HostPicks,
     tokens: usize,
     used: usize,
     bias_on_logits: bool,
@@ -372,7 +405,6 @@ pub fn nano_router_f32(
             "nano_router_f32 size mismatch (tokens={tokens}, n_expert={n_expert}, used={used})"
         ));
     }
-    let (host_ids, host_probs) = host.unwrap_or((ptr::null_mut(), ptr::null_mut()));
     check_hip(
         unsafe {
             ffi::my_hip_nano_router_f32(
@@ -385,8 +417,10 @@ pub fn nano_router_f32(
                 scratch.done.as_mut_ptr(),
                 topk_probs.as_mut_ptr(),
                 topk_ids.as_mut_ptr(),
-                host_probs,
-                host_ids,
+                host.probs,
+                host.ids,
+                host.flag,
+                host.value,
                 dim(tokens, "tokens")?,
                 dim(gate.n_embd, "n_embd")?,
                 dim(n_expert, "n_expert")?,
@@ -396,6 +430,33 @@ pub fn nano_router_f32(
             )
         },
         "nano_router_f32",
+    )
+}
+
+/// Q8_K of `blocks` blocks of `x`.
+pub fn nano_q8k_f32(
+    x: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    blocks: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if blocks == 0 || x.len() < blocks * 256 || out.len() < blocks * NANO_MOE_Q8K_BLOCK_BYTES {
+        return Err(format!("nano_q8k_f32 size mismatch (blocks={blocks})"));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                dim(blocks, "blocks")?,
+                0,
+                stream_ptr(stream),
+            )
+        },
+        "nano_act_f32",
     )
 }
 
@@ -450,12 +511,31 @@ pub struct CpuChoices {
     pub status: *mut i32,
 }
 
+/// Weights of [`nano_combine_norm_q8`], `[tokens][used]`.  Host weights travel
+/// with the launch.
+pub enum CombineWeights<'a> {
+    Device(&'a DeviceBuf<f32>),
+    Host(&'a [f32]),
+}
+
+impl<'a> From<&'a DeviceBuf<f32>> for CombineWeights<'a> {
+    fn from(w: &'a DeviceBuf<f32>) -> Self {
+        Self::Device(w)
+    }
+}
+
+impl<'a> From<&'a [f32]> for CombineWeights<'a> {
+    fn from(w: &'a [f32]) -> Self {
+        Self::Host(w)
+    }
+}
+
 /// Weighted sum of the chosen experts, RMSNorm and Q8_1 for `tokens` rows.
 #[allow(clippy::too_many_arguments)]
-pub fn nano_combine_norm_q8(
+pub fn nano_combine_norm_q8<'a>(
     down: &DeviceBuf<f32>,
     cpu: Option<CpuChoices>,
-    weights: &DeviceBuf<f32>,
+    weights: impl Into<CombineWeights<'a>>,
     norm: &DeviceBuf<f32>,
     out_q8: &mut DeviceBuf<u8>,
     tokens: usize,
@@ -472,12 +552,16 @@ pub fn nano_combine_norm_q8(
             return Err(format!("nano_combine_norm_q8: gpu_mask {:#x}, used={used}", c.gpu_mask));
         }
     }
+    let (weights, host_weights, n_weights) = match weights.into() {
+        CombineWeights::Device(w) => (w.as_ptr(), ptr::null(), w.len()),
+        CombineWeights::Host(w) => (ptr::null(), w.as_ptr(), w.len()),
+    };
     let in_down = cpu
         .as_ref()
         .map_or(tokens * used, |c| c.gpu_mask.count_ones() as usize);
     if tokens == 0
         || down.len() < in_down * d
-        || weights.len() < tokens * used
+        || n_weights < tokens * used
         || norm.len() < d
         || out_q8.len() < q8_1_bytes(tokens * d)
     {
@@ -498,7 +582,8 @@ pub fn nano_combine_norm_q8(
             ffi::my_hip_nano_combine_norm_f32(
                 down.as_ptr(),
                 c.down,
-                weights.as_ptr(),
+                weights,
+                host_weights,
                 norm.as_ptr(),
                 out_q8.as_mut_ptr(),
                 dim(tokens, "tokens")?,

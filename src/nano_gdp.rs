@@ -137,6 +137,38 @@ struct GdpProjections {
     alpha_lin: DeviceBuf<f32>,
 }
 
+/// One GDP layer in flight, launched step by step.
+pub(crate) struct GdpRun {
+    layer: usize,
+    t: usize,
+    proj: GdpProjections,
+    gated: Option<DeviceBuf<u8>>,
+    /// State and conv history a verify batch wrote.
+    scratch: Option<(DeviceBuf<f32>, DeviceBuf<f32>)>,
+    state_version: u64,
+}
+
+impl GdpRun {
+    /// What a verify batch needs to commit a prefix of its tokens.
+    pub(crate) fn into_plan(self, updates: DeviceBuf<f32>) -> Result<GdpVerifyPlan, String> {
+        let (scratch_state, scratch_conv) = self.scratch.ok_or("GDP run changed the real state")?;
+        let GdpProjections { q_raw, k_raw, v_raw, gate: _, beta_lin, alpha_lin } = self.proj;
+        Ok(GdpVerifyPlan {
+            tokens: self.t,
+            updates,
+            q_raw,
+            k_raw,
+            v_raw,
+            beta_lin,
+            alpha_lin,
+            scratch_state: Some(scratch_state),
+            scratch_conv: Some(scratch_conv),
+            committed: false,
+            state_version: self.state_version,
+        })
+    }
+}
+
 impl GdpProjections {
     fn core_inputs<'a>(&'a self, w: &'a NanoGdpLayer) -> gpu::GdpCoreInputs<'a> {
         gpu::GdpCoreInputs {
@@ -388,7 +420,7 @@ impl NanoGdpModel {
         nano_profile::span_begin("gdp_q8_x", stream);
         let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
         nano_profile::span_end(stream);
-        self.project_q8(layer, &x_q8, t, stream)
+        self.project_q8(layer, &x_q8, t, None, stream)
     }
 
     fn alloc_projections(&self, t: usize) -> Result<GdpProjections, String> {
@@ -409,12 +441,13 @@ impl NanoGdpModel {
         layer: usize,
         x_q8: &DeviceBuf<u8>,
         t: usize,
+        extra: Option<gpu::QuantGemv<'_>>,
         stream: &GpuStream,
     ) -> Result<GdpProjections, String> {
         let w = self.layer(layer)?;
         let mut p = self.alloc_projections(t)?;
         nano_profile::span_begin("gdp_proj", stream);
-        let mut jobs = [
+        let jobs = [
             (&w.k, &mut p.k_raw),
             (&w.v, &mut p.v_raw),
             (&w.q, &mut p.q_raw),
@@ -430,6 +463,7 @@ impl NanoGdpModel {
             k: w.cols,
             y,
         });
+        let mut jobs: Vec<_> = jobs.into_iter().chain(extra).collect();
         gpu::quant_gemv_multi_f32(&mut jobs, t, Some(stream))?;
         nano_profile::span_end(stream);
         Ok(p)
@@ -654,37 +688,100 @@ impl NanoGdpModel {
         Ok(q8)
     }
 
-    /// Core and output projection for `t` projected tokens.
-    #[allow(clippy::too_many_arguments)]
-    fn core_and_output(
+    /// Launch the projections of `t` tokens, together with `extra`.
+    pub(crate) fn begin_run(
         &self,
         layer: usize,
-        proj: &GdpProjections,
+        x_q8: &DeviceBuf<u8>,
         t: usize,
-        conv_in: Option<&DeviceBuf<f32>>,
-        conv_out: &mut DeviceBuf<f32>,
-        state_in: Option<&DeviceBuf<f32>>,
-        state_out: &mut DeviceBuf<f32>,
+        extra: Option<gpu::QuantGemv<'_>>,
+        stream: &GpuStream,
+    ) -> Result<GdpRun, String> {
+        Ok(GdpRun {
+            layer,
+            t,
+            proj: self.project_q8(layer, x_q8, t, extra, stream)?,
+            gated: None,
+            scratch: None,
+            state_version: 0,
+        })
+    }
+
+    /// Launch the recurrence.  A verify batch leaves the state of `state`
+    /// alone and writes the new one into its scratch buffers.
+    pub(crate) fn core_run(
+        &self,
+        run: &mut GdpRun,
+        state: &mut GdpLayerState,
+        verify: bool,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let w = self.layer(run.layer)?;
+        let inputs = run.proj.core_inputs(w);
+        let gate = Some(&run.proj.gate);
+        run.state_version = state.version;
+        run.gated = if verify {
+            let mut scratch_state = match state.verify_state.take() {
+                Some(buf) => buf,
+                None => DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?,
+            };
+            let mut scratch_conv = match state.verify_conv.take() {
+                Some(buf) => buf,
+                None => DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?,
+            };
+            let gated = self.core(
+                run.layer,
+                &inputs,
+                gate,
+                run.t,
+                Some(&state.conv),
+                &mut scratch_conv,
+                Some(&state.state),
+                &mut scratch_state,
+                stream,
+            )?;
+            run.scratch = Some((scratch_state, scratch_conv));
+            gated
+        } else {
+            let gated = self.core(
+                run.layer,
+                &inputs,
+                gate,
+                run.t,
+                None,
+                &mut state.conv,
+                None,
+                &mut state.state,
+                stream,
+            )?;
+            state.version = state.version.wrapping_add(1);
+            gated
+        };
+        Ok(())
+    }
+
+    /// Launch the output projection: the stream update of the layer.
+    pub(crate) fn output_run(
+        &self,
+        run: &mut GdpRun,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
+        self.output(run.layer, run.t, run.gated.take(), stream)
+    }
+
+    fn output(
+        &self,
+        layer: usize,
+        t: usize,
+        gated: Option<DeviceBuf<u8>>,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let gated = gated.ok_or("GDP core returned no output")?;
         let w = self.layer(layer)?;
         let e = self.cfg.n_embd;
-        let gated_q8 = self
-            .core(
-                layer,
-                &proj.core_inputs(w),
-                Some(&proj.gate),
-                t,
-                conv_in,
-                conv_out,
-                state_in,
-                state_out,
-                stream,
-            )?
-            .ok_or("GDP core returned no output")?;
         let mut updates = DeviceBuf::<f32>::alloc(t * e)?;
         nano_profile::span_begin("gdp_proj_out", stream);
-        self.matmul_q8(&gated_q8, &w.output, &mut updates, t, e, self.h * self.dv, stream)?;
+        self.matmul_q8(&gated, &w.output, &mut updates, t, e, self.h * self.dv, stream)?;
         nano_profile::span_end(stream);
         Ok(updates)
     }
@@ -716,18 +813,9 @@ impl NanoGdpModel {
         state: &mut GdpLayerState,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let proj = self.project_q8(layer, x_q8, 1, stream)?;
-        let GdpLayerState {
-            state: real_state,
-            conv: real_conv,
-            ..
-        } = state;
-        let result =
-            self.core_and_output(layer, &proj, 1, None, real_conv, None, real_state, stream);
-        if result.is_ok() {
-            state.version = state.version.wrapping_add(1);
-        }
-        result
+        let mut run = self.begin_run(layer, x_q8, 1, None, stream)?;
+        self.core_run(&mut run, state, false, stream)?;
+        self.output_run(&mut run, stream)
     }
 
     /// Run projections and the conv/normalization step for one token without
@@ -873,7 +961,18 @@ impl NanoGdpModel {
                     &mut gdp_out,
                 )
             } else {
-                self.core_and_output(layer, &proj, t, None, real_conv, None, real_state, stream)
+                self.core(
+                    layer,
+                    &proj.core_inputs(self.layer(layer)?),
+                    Some(&proj.gate),
+                    t,
+                    None,
+                    real_conv,
+                    None,
+                    real_state,
+                    stream,
+                )
+                .and_then(|gated| self.output(layer, t, gated, stream))
             }
         };
         if result.is_ok() {
@@ -946,54 +1045,10 @@ impl NanoGdpModel {
                 crate::nano_full::VERIFY_LIMIT
             ));
         }
-        let state_version = state.version;
-        let proj = self.project_q8(layer, x_q8, t, stream)?;
-        let GdpLayerState {
-            state: real_state,
-            conv: real_conv,
-            verify_state,
-            verify_conv,
-            ..
-        } = state;
-        let mut scratch_state = match verify_state.take() {
-            Some(buf) => buf,
-            None => DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?,
-        };
-        let mut scratch_conv = match verify_conv.take() {
-            Some(buf) => buf,
-            None => DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?,
-        };
-        let updates = self.core_and_output(
-            layer,
-            &proj,
-            t,
-            Some(real_conv),
-            &mut scratch_conv,
-            Some(real_state),
-            &mut scratch_state,
-            stream,
-        )?;
-        let GdpProjections {
-            q_raw,
-            k_raw,
-            v_raw,
-            gate: _,
-            beta_lin,
-            alpha_lin,
-        } = proj;
-        Ok(GdpVerifyPlan {
-            tokens: t,
-            updates,
-            q_raw,
-            k_raw,
-            v_raw,
-            beta_lin,
-            alpha_lin,
-            scratch_state: Some(scratch_state),
-            scratch_conv: Some(scratch_conv),
-            committed: false,
-            state_version,
-        })
+        let mut run = self.begin_run(layer, x_q8, t, None, stream)?;
+        self.core_run(&mut run, state, true, stream)?;
+        let updates = self.output_run(&mut run, stream)?;
+        run.into_plan(updates)
     }
 
     /// Commit the accepted prefix of a verification plan to the real state.

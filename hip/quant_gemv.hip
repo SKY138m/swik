@@ -11,7 +11,9 @@
 // matrices may differ in format, size and input; each workgroup looks up which
 // matrix it belongs to.
 
-#include "quant_sb32.h"
+#include "quant_gemv.h"
+
+#include "launch.h"
 
 namespace {
 
@@ -36,26 +38,7 @@ struct GemvJobs {
     int32_t rows_per_wave;
 };
 
-// Exchange through LDS only: __syncthreads() would also wait for global loads
-// and empty the L0 cache.
-__device__ __forceinline__ void lds_barrier() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#if defined(SB32_GFX12_ASM)
-    // Some LLVM versions let the barrier pass while LDS stores are still on
-    // their way when the fence is local only.
-    asm volatile("s_wait_dscnt 0x0" : : : "memory");
-#endif
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
-}
-
-// Compute rows [row0, row0 + rows) for tokens [m0, m0 + m_rem).  R rows are
-// decoded together so that wide batches read each activation block once per R
-// rows.
+// Rows [row0, row0 + rows) of tokens [m0, m0 + m_rem) into y[m, n].
 template <int QT, int MT, int R>
 __device__ __forceinline__ void gemv_rows(
     const Q81* __restrict__     x,
@@ -64,67 +47,9 @@ __device__ __forceinline__ void gemv_rows(
     int m0, int m_rem, int n, int k, int row0, int rows,
     const uint64_t* lut
 ) {
-    constexpr int kSubs = block_subs(QT);
-    constexpr int kBytes = block_bytes(QT);
-    const int lane = threadIdx.x & 31;
-    const int subs = k >> 5;
-    const int steps = (subs + 31) >> 5;
-    const size_t row_bytes = static_cast<size_t>(subs / kSubs) * kBytes;
-    const int i = lane % kSubs;
-    const int first_block = lane / kSubs;
-
-    for (int r0 = row0; r0 < row0 + rows && r0 < n; r0 += R) {
-        const uint8_t* b[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int row = r0 + r < n ? r0 + r : n - 1;
-            b[r] = w + static_cast<size_t>(row) * row_bytes + first_block * kBytes;
-        }
-        float acc[R][MT];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-#pragma unroll
-            for (int t = 0; t < MT; ++t) acc[r][t] = 0.0f;
-        }
-        const auto step = [&](int s) __attribute__((always_inline)) {
-            Weights32 ww[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) ww[r] = decode<QT>(b[r], i, lut);
-#pragma unroll
-            for (int t = 0; t < MT; ++t) {
-                if (t < m_rem) {
-                    const Q81 xb = load_x(x + static_cast<size_t>(m0 + t) * subs + 32 * s + lane);
-#pragma unroll
-                    for (int r = 0; r < R; ++r) acc[r][t] = accumulate<QT>(ww[r], xb, acc[r][t]);
-                }
-            }
-#pragma unroll
-            for (int r = 0; r < R; ++r) b[r] += (32 / kSubs) * kBytes;
-        };
-        if constexpr (MT <= 4) {
-            // Only the last step can leave lanes idle: the others need no test.
-            const int full = subs >> 5;
-            for (int s = 0; s < full; ++s) step(s);
-            if (32 * full + lane < subs) step(full);
-        } else {
-            // One copy of the wide step keeps the kernel small.
-            for (int s = 0; s < steps; ++s) {
-                if (32 * s + lane < subs) step(s);
-            }
-        }
-#pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            if (t < m_rem) {
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const float sum = sum32(acc[r][t]);
-                    if (lane == 0 && r0 + r < n) {
-                        y[static_cast<size_t>(m0 + t) * n + r0 + r] = sum;
-                    }
-                }
-            }
-        }
-    }
+    float* out = y + static_cast<size_t>(m0) * n;
+    const auto store = [=](int t, int row, float v) { out[static_cast<size_t>(t) * n + row] = v; };
+    gemv_rows_to<QT, MT, R>(store, x, w, m0, m_rem, n, k, row0, rows, lut);
 }
 
 // Rows decoded together: wide batches are limited by activation reads.
@@ -143,7 +68,7 @@ __global__ __launch_bounds__(256) void quant_gemv_kernel(
     __shared__ uint64_t s_lut[lut_bytes(QT) ? lut_bytes(QT) / 8 : 1];
     if constexpr (lut_bytes(QT) != 0) {
         fill_lut(QT, s_lut);
-        lds_barrier();
+        gemv_barrier();
     }
     const int m0 = static_cast<int>(blockIdx.y) * MT;
     const int row0 = (static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * rows_per_wave;
@@ -161,7 +86,7 @@ __global__ __launch_bounds__(256) void quant_gemv_multi_kernel(GemvJobs jobs) {
 
     if (lut_bytes(j.qt) != 0) {
         fill_lut(j.qt, s_lut);
-        lds_barrier();
+        gemv_barrier();
     }
 
     const int m0 = static_cast<int>(blockIdx.y) * MT;

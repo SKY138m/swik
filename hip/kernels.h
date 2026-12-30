@@ -49,6 +49,14 @@ int32_t my_hip_wmma_gfx12_supported();
 int32_t my_hip_stream_create(void** stream_out);
 int32_t my_hip_stream_destroy(void* stream);
 int32_t my_hip_stream_sync(void* stream);
+/// 0 when `stream` is idle, 1 when it still works, negative on an error.
+int32_t my_hip_stream_query(void* stream);
+/// The next launch on `stream` (from a file that includes launch.h) does not
+/// wait for the launches queued since the last ordinary one.
+void my_hip_beside_next(void* stream);
+void my_hip_beside_cancel();
+/// Ordinary launches of the calling thread on `stream`.
+uint64_t my_hip_ordered_launches(void* stream);
 
 int32_t my_hip_event_create(void** event_out);
 int32_t my_hip_event_destroy(void* event);
@@ -58,10 +66,10 @@ int32_t my_hip_event_elapsed_ms(float* ms_out, void* start_event, void* end_even
 int32_t my_hip_event_synchronize(void* event);
 
 /// Pinned host memory for the PC probe. `mapped != 0` asks for
-/// host-mapped memory so the GPU can read it through a device pointer.
-int32_t my_hip_host_malloc(void** ptr_out, size_t bytes, int32_t mapped);
+/// host-mapped memory so the GPU can read it through `dev_ptr_out`, which stays
+/// null when the system grants only plain pinned memory.
+int32_t my_hip_host_malloc(void** ptr_out, void** dev_ptr_out, size_t bytes, int32_t mapped);
 int32_t my_hip_host_free(void* ptr);
-int32_t my_hip_host_get_device_pointer(void** dev_ptr_out, void* host_ptr);
 
 /// Launch the GPU -> CPU -> GPU flag round-trip probe kernel.
 int32_t my_hip_probe_roundtrip_launch(void* flags_dev, int32_t iters, void* stream);
@@ -1671,11 +1679,55 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    topk_ids,
     float*       host_probs,
     uint32_t*    host_ids,
+    uint32_t*    host_flag,
+    uint32_t     flag_value,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
     int32_t      used,
     int32_t      bias_on_logits,
+    void*        stream
+);
+
+/// y[m, n] = Q8_1(relu(16 tanh(x * w^T / 16))^2), one Q8_1 block per 32 rows.
+int32_t my_hip_quant_gemv_act_q8_1(
+    const uint8_t* x_q8_1,
+    const uint8_t* w,
+    uint8_t*       out_q8_1,
+    int32_t        ggml_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// Up to 160 experts at host-supplied addresses.  Item i of the launch reads
+/// activation row `item_row[i]` and writes slot `item_slot[i]`; the items of a
+/// group are consecutive.  `up_act` 1 writes relu-square Q8_K blocks, 0 f32.
+int32_t my_hip_nano_expert_batch(
+    const uint8_t*  q8_blocks,
+    void*           out,
+    const uint64_t* group_base,
+    const uint32_t* group_counts,
+    const uint32_t* item_row,
+    const uint32_t* item_slot,
+    int32_t         n_groups,
+    int32_t         rows,
+    int32_t         n_blocks,
+    int32_t         weight_type,
+    int32_t         block_bytes_arg,
+    int32_t         down_offset,
+    int32_t         up_act,
+    void*           stream
+);
+
+/// Copy `n` floats into host-visible memory, then store `flag_value` there.
+int32_t my_hip_nano_publish_f32(
+    const float* src,
+    float*       host_dst,
+    int32_t      n,
+    uint32_t*    host_flag,
+    uint32_t     flag_value,
     void*        stream
 );
 
@@ -1691,13 +1743,15 @@ int32_t my_hip_nano_act_f32(
     void*        stream
 );
 
-/// `cpu_down` null: every choice of every token is in `down`.  Otherwise one
+/// Exactly one of `weights` (VRAM) and `host_weights` (read during the call,
+/// at most 512) is set.  `cpu_down` null: every choice of every token is in `down`.  Otherwise one
 /// token whose choices outside `gpu_mask` come from host memory once `cpu_flag`
 /// holds `expected_flag`.
 int32_t my_hip_nano_combine_norm_f32(
     const float*   down,
     const float*   cpu_down,
     const float*   weights,
+    const float*   host_weights,
     const float*   norm,
     uint8_t*       out_q8,
     int32_t        tokens,

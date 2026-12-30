@@ -10,73 +10,13 @@
 // quantize_q8_1_f32_kernel.
 
 #include "kernels.h"
-#include "nano_wave.h"
+#include "nano_act.h"
 
-#include <hip/hip_runtime.h>
+#include "launch.h"
 
 namespace {
 
 using namespace nano_wave;
-
-__device__ __forceinline__ float relu_sqr(float x) {
-    const float y = 16.0f * tanhf(x * 0.0625f);
-    const float r = y > 0.0f ? y : 0.0f;
-    return r * r;
-}
-
-__device__ __forceinline__ float4 relu_sqr4(const float4 v) {
-    return make_float4(relu_sqr(v.x), relu_sqr(v.y), relu_sqr(v.z), relu_sqr(v.w));
-}
-
-// One Q8_K block (f32 scale, 256 signed bytes) by one wave.  A lane owns eight
-// neighboring values, so it reads two 128-bit words and writes one 64-bit word
-// instead of eight floats and eight single bytes.
-template <bool kRelu>
-__device__ __forceinline__ void store_q8k(const float* x, uint8_t* out) {
-    const int lane = threadIdx.x & 31;
-    const float4* p = reinterpret_cast<const float4*>(x) + 2 * lane;
-    float4 a = p[0], b = p[1];
-    if constexpr (kRelu) {
-        a = relu_sqr4(a);
-        b = relu_sqr4(b);
-    }
-    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    // The first value of the largest magnitude gives the scale its sign.
-    float amax = 0.0f, first = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float m = fabsf(v[i]);
-        if (m > amax) {
-            amax = m;
-            first = v[i];
-        }
-    }
-    float all = fmaxf(amax, swap16f(amax));
-    all = fmaxf(all, swap_by8f(all));
-    all = fmaxf(all, swap8f<4>(all));
-    all = fmaxf(all, swap8f<2>(all));
-    all = fmaxf(all, swap8f<1>(all));
-    const uint32_t hit = static_cast<uint32_t>(__ballot(amax == all));
-    const float max_v = sb32::lane_value(first, hit ? __builtin_ctz(hit) : 0);
-    uint2 q;
-    float d = 0.0f;
-    if (all == 0.0f) {
-        q.x = 0u;
-        q.y = 0u;
-    } else {
-        const float iscale = -127.0f / max_v;
-        d = 1.0f / iscale;
-        int32_t c[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) c[i] = q81_code(v[i], iscale);
-        q.x = pack4(c[0], c[1], c[2], c[3]);
-        q.y = pack4(c[4], c[5], c[6], c[7]);
-    }
-    uint32_t* o = reinterpret_cast<uint32_t*>(out);
-    o[1 + 2 * lane] = q.x;
-    o[2 + 2 * lane] = q.y;
-    if (lane == 0) o[0] = __float_as_uint(d);
-}
 
 template <bool kReluQ8K>
 __global__ void __launch_bounds__(256) nano_act_kernel(
@@ -105,6 +45,7 @@ constexpr int kThreads = 128;
 constexpr int kD = 768;
 constexpr int kD4 = kD / 4;       // 192: lanes 0..63 of the group take a second value
 constexpr int kMaxUsed = 16;
+constexpr int kMaxHostWeights = 512;
 
 struct CombineArgs {
     const float* down;      // [T][used][kD]; split: selected choices, packed
@@ -119,6 +60,7 @@ struct CombineArgs {
     int32_t      max_spins;
     int32_t      used;
     float        eps;
+    float        host_weights[kMaxHostWeights]; // used when `weights` is null
 };
 
 template <int kUsed, bool kSplit>
@@ -171,7 +113,8 @@ __global__ void __launch_bounds__(kThreads) nano_combine_kernel(const CombineArg
         const float4* p = reinterpret_cast<const float4*>(src) + tid;
         v0[c] = p[0];
         if (two) v1[c] = p[kThreads];
-        w[c] = a.weights[static_cast<size_t>(t) * a.used + c];
+        const int at = t * a.used + c;
+        w[c] = a.weights != nullptr ? a.weights[at] : a.host_weights[at];
     }
     const float4* nw = reinterpret_cast<const float4*>(a.norm) + tid;
     const float4 n0 = nw[0];
@@ -215,9 +158,43 @@ __global__ void __launch_bounds__(kThreads) nano_combine_kernel(const CombineArg
     }
 }
 
+constexpr int kPublishThreads = 256;
+
+__global__ void __launch_bounds__(kPublishThreads) nano_publish_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t n,
+    uint32_t* flag, uint32_t value
+) {
+    const int n4 = n / 4;
+    for (int i = threadIdx.x; i < n4; i += kPublishThreads) {
+        reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(src)[i];
+    }
+    __threadfence_system(); // every wave's stores reach the host before the flag
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = n4 * 4; i < n; ++i) dst[i] = src[i];
+        __hip_atomic_store(flag, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 } // namespace
 
 extern "C" {
+
+int32_t my_hip_nano_publish_f32(
+    const float* src,
+    float*       host_dst,
+    int32_t      n,
+    uint32_t*    host_flag,
+    uint32_t     flag_value,
+    void*        stream
+) {
+    if (src == nullptr || host_dst == nullptr || host_flag == nullptr || n <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(nano_publish_kernel, dim3(1), dim3(kPublishThreads), 0,
+                       static_cast<hipStream_t>(stream), src, host_dst, n, host_flag, flag_value);
+    return static_cast<int32_t>(hipGetLastError());
+}
 
 // Either job may be empty (`n_shared` or `q8k_blocks` 0).
 int32_t my_hip_nano_act_f32(
@@ -255,6 +232,7 @@ int32_t my_hip_nano_combine_norm_f32(
     const float*   down,
     const float*   cpu_down,
     const float*   weights,
+    const float*   host_weights,
     const float*   norm,
     uint8_t*       out_q8,
     int32_t        tokens,
@@ -269,13 +247,17 @@ int32_t my_hip_nano_combine_norm_f32(
     void*          stream
 ) {
     const bool split = cpu_down != nullptr;
-    if ((down == nullptr && (!split || gpu_mask != 0ull)) || weights == nullptr || norm == nullptr || out_q8 == nullptr ||
+    if ((down == nullptr && (!split || gpu_mask != 0ull)) ||
+        (weights == nullptr) == (host_weights == nullptr) ||
+        (host_weights != nullptr && static_cast<int64_t>(tokens) * used > kMaxHostWeights) ||
+        norm == nullptr || out_q8 == nullptr ||
         tokens <= 0 || used <= 0 || used > kMaxUsed || d != kD || (split && tokens != 1) ||
         (split && cpu_flag == nullptr && (((1ull << used) - 1ull) & ~gpu_mask) != 0ull)) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    const CombineArgs a = {down, cpu_down, weights, norm, out_q8, gpu_mask, cpu_flag, status,
-                           expected_flag, max_spins, used, eps};
+    CombineArgs a = {down, cpu_down, weights, norm, out_q8, gpu_mask, cpu_flag, status,
+                     expected_flag, max_spins, used, eps, {}};
+    for (int i = 0; host_weights != nullptr && i < tokens * used; ++i) a.host_weights[i] = host_weights[i];
     const dim3 grid(tokens), block(kThreads);
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (split) {

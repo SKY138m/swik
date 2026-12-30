@@ -2731,6 +2731,12 @@ impl ExpertWarehouse {
             .map(|&i| self.states[i].vram_slot.is_some())
     }
 
+    /// GPU address of an expert that has a VRAM slot.
+    pub fn vram_addr(&self, layer: u32, expert: u32) -> Option<u64> {
+        let slot = self.states[*self.lookup.get(&(layer, expert))?].vram_slot?;
+        Some(self.layers[*self.layer_pos.get(&layer)?].slot_addr(slot as usize))
+    }
+
     pub fn is_ram_or_vram_resident(&self, layer: u32, expert: u32) -> Option<bool> {
         self.lookup
             .get(&(layer, expert))

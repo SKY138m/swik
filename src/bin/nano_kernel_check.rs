@@ -631,6 +631,118 @@ fn check_ffn(c: &mut Check, rng: &mut Rng) -> R<()> {
     Ok(())
 }
 
+/// Kernels that do the work of two or three of the ones above in one launch.
+fn check_fused(c: &mut Check, rng: &mut Rng) -> R<()> {
+    let (n, k, tokens) = (4096usize, EMBD, 6usize);
+    let x = c.dev(&rng.f32s(tokens * k, -2.0, 2.0))?;
+    let x_q8 = q8_1(c, &x, tokens * k)?;
+    for (name, ty, size, elems, scales) in [
+        ("q8_0", 8u32, 34usize, 32usize, vec![0usize]),
+        ("q2_k", 10, 84, 256, vec![80, 82]),
+        ("q3_k", 11, 110, 256, vec![108]),
+        ("q4_k", 12, 144, 256, vec![0, 2]),
+        ("iq2_xxs", 16, 66, 256, vec![0]),
+        ("iq1_m", 29, 56, 256, vec![]),
+        ("iq4_xs", 23, 136, 256, vec![0]),
+    ] {
+        let w = c.dev(&rng.blocks(n * k / elems, size, &scales))?;
+        for m in [1, 4, tokens] {
+            let mut y = DeviceBuf::<f32>::alloc(m * n)?;
+            let mut a = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(m * n))?;
+            let mut b = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(m * n))?;
+            let s = &c.stream;
+            let t_old = c.time(|| {
+                gpu::matmul_quant_q8_1_batch_consistent_f32(
+                    &x_q8, &w, &mut y, ty, m, n, k, Some(s),
+                )?;
+                gpu::nano_relu_sqr_q8_1_f32(&y, &mut a, m * n, Some(s))
+            })?;
+            let t_new =
+                c.time(|| gpu::quant_gemv_act_q8_1(&x_q8, &w, ty, &mut b, m, n, k, s))?;
+            let (a, b) = (a.to_vec(Some(s))?, b.to_vec(Some(s))?);
+            c.bits(&format!("gemv + relu^2 + q8_1 {name} m={m}"), &a, &b);
+            c.times(t_old, t_new);
+        }
+    }
+
+    // Four experts used by 3, 1, 6 and 2 of eight activation rows.
+    let (counts, items, used, n_expert) = ([3u32, 1, 6, 2], 12usize, 8usize, 4usize);
+    let rows_in = [0u32, 2, 3, 1, 0, 1, 2, 4, 5, 7, 6, 3];
+    let slots = [7u32, 0, 1, 2, 6, 5, 3, 4, 11, 8, 10, 9];
+    for (name, ty, size) in [
+        ("iq2_xxs", 16u32, 66usize),
+        ("iq2_xs", 17, 74),
+        ("iq3_xxs", 18, 98),
+        ("iq3_s", 21, 110),
+        ("iq2_s", 22, 82),
+        ("iq1_m", 29, 56),
+    ] {
+        for (side, rows, n_blocks) in [("up", 4096usize, 3usize), ("down", 768, 16)] {
+            let expert = rows * n_blocks * size;
+            let w = c.dev(&rng.blocks(n_expert * rows * n_blocks, size, &[0]))?;
+            let base: Vec<u64> =
+                (0..n_expert).map(|e| w.device_ptr() as u64 + (e * expert) as u64).collect();
+            // Expert 1 has no weights in the second round: its rows are zero.
+            for missing in [false, true] {
+                let mut listed = base.clone();
+                if missing {
+                    listed[1] = 0;
+                }
+                let table = c.dev(&listed)?;
+                let x = c.dev(&rng.f32s(used * n_blocks * 256, -1.0, 2.0))?;
+                let mut q8 = DeviceBuf::<u8>::alloc(used * n_blocks * Q8K)?;
+                old::q8k(&x, &mut q8, used * n_blocks, false, &c.stream)?;
+                let ids = c.dev(&[0u32, 1, 2, 3])?;
+                let off = c.dev(&[0u32, 3, 4, 10])?;
+                let cnt = c.dev(&counts)?;
+                let (r, sl) = (c.dev(&rows_in)?, c.dev(&slots)?);
+                let mut y = DeviceBuf::<f32>::alloc(items * rows)?;
+                let (m, s) = (rows / 256, &c.stream);
+                let grouped = |y: &mut DeviceBuf<f32>| {
+                    gpu::nano_moe_expert_dot_grouped_f32(
+                        &q8, &table, &ids, &off, &cnt, &r, &sl, y, n_expert, items, rows,
+                        n_blocks, ty, size, 0, n_expert, Some(s),
+                    )
+                };
+                if missing {
+                    grouped(&mut y)?;
+                    let y = y.to_vec(Some(s))?;
+                    let slot = slots[3] as usize;
+                    let zero = vec![0.0f32; rows];
+                    let label = format!("expert {side} {name} without weights");
+                    c.bits(&label, &bytes(&zero), &bytes(&y[slot * rows..][..rows]));
+                    continue;
+                }
+                let matrix =
+                    gpu::ExpertMatrix { ggml_type: ty, block_bytes: size, offset: 0, rows, cols: n_blocks * 256 };
+                let list = gpu::ExpertItems { base: &base, counts: &counts, rows: &rows_in, slots: &slots };
+                if side == "up" {
+                    let mut a = DeviceBuf::<u8>::alloc(items * m * Q8K)?;
+                    let mut b = DeviceBuf::<u8>::alloc(items * m * Q8K)?;
+                    let t_old = c.time(|| {
+                        grouped(&mut y)?;
+                        gpu::nano_moe_relu_sqr_q8k_f32(&y, &mut a, items * m, Some(s))
+                    })?;
+                    let t_new =
+                        c.time(|| gpu::expert_up_act(&q8, &mut b, matrix, list, false, s))?;
+                    let (a, b) = (a.to_vec(Some(s))?, b.to_vec(Some(s))?);
+                    c.bits(&format!("expert up + relu^2 + q8_k {name}"), &a, &b);
+                    c.times(t_old, t_new);
+                } else {
+                    let mut b = DeviceBuf::<f32>::alloc(items * rows)?;
+                    let t_old = c.time(|| grouped(&mut y))?;
+                    let t_new =
+                        c.time(|| gpu::expert_down(&q8, &mut b, matrix, list, false, s))?;
+                    let (a, b) = (y.to_vec(Some(s))?, b.to_vec(Some(s))?);
+                    c.bits(&format!("expert down {name} by address"), &bytes(&a), &bytes(&b));
+                    c.times(t_old, t_new);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let runs = match std::env::args().nth(1) {
         Some(v) => v.parse().map_err(|e| format!("timing runs: {e}"))?,
@@ -642,8 +754,13 @@ fn main() -> R<()> {
         failed: 0,
     };
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    if std::env::args().nth(2).as_deref() == Some("fused") {
+        check_fused(&mut c, &mut rng)?;
+        return if c.failed > 0 { Err(format!("{} comparisons failed", c.failed)) } else { Ok(()) };
+    }
     check_gemv(&mut c, &mut rng)?;
     check_experts(&mut c, &mut rng)?;
+    check_fused(&mut c, &mut rng)?;
     check_step(&mut c, &mut rng)?;
     check_gdp(&mut c, &mut rng)?;
     check_router(&mut c, &mut rng)?;

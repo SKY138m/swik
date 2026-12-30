@@ -1,0 +1,611 @@
+//! The routed-expert half of a MoE layer in steps, so that `nano_chain.rs` can
+//! queue each step beside the attention kernels.
+//!
+//! One token and a verify batch take the same steps with the same kernels.
+//! They differ in where a missed expert goes: a decoded token's experts move
+//! into VRAM slots, those of a verify batch mostly pass through scratch slots.
+
+use super::*;
+use crate::gpu::{CombineWeights, ExpertItems, ExpertMatrix, HostMail, HostPicks};
+
+/// Router buffers and copy events for up to `tokens` tokens per batch.
+pub(super) struct PickBufs {
+    tokens: usize,
+    used: usize,
+    scratch: gpu::RouterScratch,
+    ids_dev: DeviceBuf<u32>,
+    probs_dev: DeviceBuf<f32>,
+    /// Expert ids, then probabilities, written by the router kernel.
+    mail: HostMail,
+    copied: GpuEvent,
+    copied_late: GpuEvent,
+}
+
+impl PickBufs {
+    pub(super) fn new(
+        tokens: usize,
+        used: usize,
+        n_expert: usize,
+        stream: &GpuStream,
+    ) -> Result<Self, String> {
+        let cap = tokens * used;
+        Ok(Self {
+            tokens,
+            used,
+            scratch: gpu::RouterScratch::new(tokens, n_expert, Some(stream))?,
+            ids_dev: DeviceBuf::alloc(cap)?,
+            probs_dev: DeviceBuf::alloc(cap)?,
+            mail: HostMail::new(cap * 8)?,
+            copied: GpuEvent::new()?,
+            copied_late: GpuEvent::new()?,
+        })
+    }
+}
+
+/// Missed experts of one pass whose copies from RAM are queued.
+struct RamPass {
+    ram: VerifyGroupSubset,
+    ssd: VerifyGroupSubset,
+    ptrs: Vec<u64>,
+    scratch_used: usize,
+}
+
+/// One MoE layer in flight.
+pub(crate) struct MoeRun {
+    layer: usize,
+    tokens: usize,
+    verify: bool,
+    /// Synchronize around the copies and fill `times`.
+    pub(crate) measure: bool,
+    pub(crate) times: MoeTimings,
+    latent: DeviceBuf<f32>,
+    q8_latent: DeviceBuf<u8>,
+    /// Expert outputs `[tokens * used][d]`.
+    down: DeviceBuf<f32>,
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    all_ids: Vec<u32>,
+    hit: VerifyGroupSubset,
+    hit_base: Vec<u64>,
+    hit_act: Option<DeviceBuf<u8>>,
+    miss: VerifyGroupSubset,
+    cpu_miss: VerifyGroupSubset,
+    first_pass: Option<RamPass>,
+    copies_queued: bool,
+}
+
+fn item_numbers(n: usize) -> Vec<u32> {
+    (0..n as u32).collect()
+}
+
+impl NanoMoeModel {
+    /// True when a decoded token may use [`MoeRun`]: no CPU overlap, captured
+    /// graph or diagnostic replaces the plain GPU path.
+    pub(crate) fn runs_on_gpu_only(&self, layer: usize) -> bool {
+        !self.overlap_enabled()
+            && self.cpu_experts.is_none()
+            && !self.force_resident
+            && self.expert_graphs.get(layer).is_none_or(|g| g.is_none())
+    }
+
+    fn pick_bufs(&mut self, verify: bool, stream: &GpuStream) -> Result<&mut PickBufs, String> {
+        if verify {
+            self.ensure_verify_runtime(stream)?;
+            return self.verify.as_mut().map(|v| &mut v.picks).ok_or("verify buffers are missing".into());
+        }
+        Ok(&mut self.decode_picks)
+    }
+
+    fn matrices(&self, layer: usize) -> Result<(&NanoMoeLayer, ExpertMatrix, ExpertMatrix), String> {
+        let l = self
+            .layers
+            .get(layer)
+            .and_then(|l| l.as_ref())
+            .ok_or_else(|| format!("layer {layer} is not a MoE layer"))?;
+        let (d, f) = (self.cfg.moe_latent_size, self.cfg.n_ff_exp[layer]);
+        let up = ExpertMatrix {
+            ggml_type: l.up_dtype.to_u32(),
+            block_bytes: l.up_dtype.type_size_bytes(),
+            offset: 0,
+            rows: f,
+            cols: d,
+        };
+        let down = ExpertMatrix {
+            ggml_type: l.down_dtype.to_u32(),
+            block_bytes: l.down_dtype.type_size_bytes(),
+            offset: l.down_offset,
+            rows: d,
+            cols: f,
+        };
+        Ok((l, up, down))
+    }
+
+    /// Launch the router; its picks go straight to host memory.
+    pub(crate) fn begin_run(
+        &mut self,
+        layer: usize,
+        shortcut: &NanoNormed,
+        tokens: usize,
+        verify: bool,
+        stream: &GpuStream,
+    ) -> Result<MoeRun, String> {
+        let (used, d) = (self.cfg.n_expert_used, self.cfg.moe_latent_size);
+        let bias_on_logits = self.cfg.router_bias_on_logits;
+        self.matrices(layer)?;
+        let cap = self.pick_bufs(verify, stream)?.tokens;
+        if tokens == 0 || tokens > cap {
+            return Err(format!("a MoE batch takes 1..={cap} tokens, got {tokens}"));
+        }
+        let l = self.layers[layer].as_ref().unwrap();
+        let p = match self.verify.as_mut() {
+            Some(v) if verify => &mut v.picks,
+            _ => &mut self.decode_picks,
+        };
+        let (flag, value) = p.mail.next();
+        let host = HostPicks {
+            ids: p.mail.device_at(0) as *mut u32,
+            probs: p.mail.device_at(p.tokens * p.used * 4) as *mut f32,
+            flag,
+            value,
+        };
+        gpu::nano_router_flagged_f32(
+            shortcut.f32()?,
+            &l.gate,
+            &l.bias,
+            &mut p.scratch,
+            &mut p.probs_dev,
+            &mut p.ids_dev,
+            host,
+            tokens,
+            used,
+            bias_on_logits,
+            Some(stream),
+        )?;
+        Ok(MoeRun {
+            layer,
+            tokens,
+            verify,
+            measure: false,
+            times: MoeTimings::default(),
+            latent: DeviceBuf::alloc(tokens * d)?,
+            q8_latent: DeviceBuf::alloc(tokens * d / 256 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?,
+            down: DeviceBuf::alloc(tokens * used * d)?,
+            ids: Vec::new(),
+            weights: Vec::new(),
+            all_ids: Vec::new(),
+            hit: VerifyGroupSubset::default(),
+            hit_base: Vec::new(),
+            hit_act: None,
+            miss: VerifyGroupSubset::default(),
+            cpu_miss: VerifyGroupSubset::default(),
+            first_pass: None,
+            copies_queued: false,
+        })
+    }
+
+    /// The latent projection, to be launched with other products.
+    pub(crate) fn latent_job<'a>(
+        &'a self,
+        run: &'a mut MoeRun,
+        shortcut: &'a NanoNormed,
+    ) -> Result<gpu::QuantGemv<'a>, String> {
+        let l = self.layers[run.layer].as_ref().ok_or("layer has no experts")?;
+        Ok(gemv_job((&shortcut.q8, &l.latent_down, &mut run.latent)))
+    }
+
+    /// Q8_K rows of the latent projection, and a host copy when the CPU may
+    /// compute some experts.  The first launch keeps the caller's `beside`.
+    pub(crate) fn quant_latent(&mut self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
+        let n = run.latent.len();
+        gpu::nano_q8k_f32(&run.latent, &mut run.q8_latent, n / 256, Some(stream))?;
+        if run.verify && self.verify_cpu.is_some() {
+            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+            gpu::beside_next(stream);
+            gpu::publish_f32(&run.latent, n, &mut v.cpu_latent, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the router and sort its picks into resident experts and misses.
+    pub(crate) fn take_picks(&mut self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
+        let t = Instant::now();
+        let cfg = &self.cfg;
+        let n = run.tokens * cfg.n_expert_used;
+        let p = match self.verify.as_mut() {
+            Some(v) if run.verify => &mut v.picks,
+            _ => &mut self.decode_picks,
+        };
+        p.mail.wait(stream)?;
+        let waited = t.elapsed().as_secs_f64();
+        nano_profile::note_host("router_wait", waited);
+        run.times.router_s += waited;
+        run.ids = p.mail.values::<u32>(0, n).to_vec();
+        let groups = group_verify_experts(
+            &run.ids,
+            p.mail.values::<f32>(p.tokens * p.used * 4, n),
+            run.tokens,
+            cfg.n_expert_used,
+            cfg.n_expert,
+            cfg.expert_weights_norm,
+            cfg.expert_weights_scale,
+        )?;
+        if let Some(v) = self.verify.as_mut().filter(|_| run.verify) {
+            v.prof_router_wait_s += waited;
+        }
+        let layer = run.layer as u32;
+        (run.hit, run.miss) =
+            split_verify_groups_by_residency(&groups, |id| self.warehouse.vram_addr(layer, id).is_some());
+        run.hit_base = self.addresses(layer, &run.hit)?;
+        run.weights = groups.combine_weights;
+        run.all_ids = groups.group_expert_ids;
+        Ok(())
+    }
+
+    fn addresses(&self, layer: u32, part: &VerifyGroupSubset) -> Result<Vec<u64>, String> {
+        part.group_expert_ids
+            .iter()
+            .map(|&id| {
+                self.warehouse
+                    .vram_addr(layer, id)
+                    .ok_or_else(|| format!("layer {layer} expert {id} is not in VRAM"))
+            })
+            .collect()
+    }
+
+    fn launch_up(
+        &self,
+        run: &MoeRun,
+        part: &VerifyGroupSubset,
+        base: &[u64],
+        beside: bool,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<u8>, String> {
+        let (_, up, _) = self.matrices(run.layer)?;
+        let n = part.item_token.len();
+        let mut act = DeviceBuf::alloc(n * up.rows / 256 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
+        let slots = item_numbers(n);
+        let items =
+            ExpertItems { base, counts: &part.group_counts, rows: &part.item_token, slots: &slots };
+        nano_profile::span_begin("moe_expert_up", stream);
+        gpu::expert_up_act(&run.q8_latent, &mut act, up, items, beside, stream)?;
+        nano_profile::span_end(stream);
+        Ok(act)
+    }
+
+    fn launch_down(
+        &self,
+        layer: usize,
+        act: &DeviceBuf<u8>,
+        out: &mut DeviceBuf<f32>,
+        part: &VerifyGroupSubset,
+        base: &[u64],
+        beside: bool,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let (_, _, down) = self.matrices(layer)?;
+        let rows = item_numbers(part.item_token.len());
+        let items =
+            ExpertItems { base, counts: &part.group_counts, rows: &rows, slots: &part.item_out_slot };
+        nano_profile::span_begin("moe_expert_down", stream);
+        gpu::expert_down(act, out, down, items, beside, stream)?;
+        nano_profile::span_end(stream);
+        Ok(())
+    }
+
+    /// First half of the resident experts.
+    pub(crate) fn hits_up(&self, run: &mut MoeRun, beside: bool, stream: &GpuStream) -> Result<(), String> {
+        if !run.hit_base.is_empty() {
+            run.hit_act = Some(self.launch_up(run, &run.hit, &run.hit_base, beside, stream)?);
+        }
+        Ok(())
+    }
+
+    /// Second half of the resident experts.
+    pub(crate) fn hits_down(&self, run: &mut MoeRun, beside: bool, stream: &GpuStream) -> Result<(), String> {
+        if let Some(act) = run.hit_act.take() {
+            self.launch_down(run.layer, &act, &mut run.down, &run.hit, &run.hit_base, beside, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Count the selection and queue the copies that need no SSD read.  They
+    /// run on their own stream beside the compute kernels: the picks of this
+    /// layer prove that every earlier reader of its slots has ended.
+    pub(crate) fn start_copies(&mut self, run: &mut MoeRun) -> Result<(), String> {
+        let t = Instant::now();
+        let layer = run.layer as u32;
+        if run.verify {
+            self.init_verify_scratch();
+            let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
+            let n_miss = run.miss.group_expert_ids.len();
+            if v.scratch_slots.is_some() && (n_miss <= v.scratch_cap || self.verify_tokens > 8) {
+                let miss = std::mem::take(&mut run.miss);
+                (run.cpu_miss, run.miss) = self.split_cpu_misses(run.layer, &run.all_ids, miss);
+                let first = run.miss.passes(self.verify.as_ref().unwrap().scratch_cap).swap_remove(0);
+                run.first_pass = Some(self.queue_ram_pass(run, &first, true)?);
+            }
+        } else {
+            let in_ram = |id| self.warehouse.is_ram_or_vram_resident(layer, id) == Some(true);
+            if run.miss.group_expert_ids.iter().all(|&id| in_ram(id)) {
+                self.load_slots(run)?;
+            }
+        }
+        nano_profile::note_host("ensure_experts", t.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Move the missed experts of a run into VRAM slots.
+    fn load_slots(&mut self, run: &mut MoeRun) -> Result<(), String> {
+        let layer = run.layer as u32;
+        let stream = Some(&self.router_stream);
+        if run.verify {
+            let per_token: Vec<&[u32]> = run.ids.chunks(self.cfg.n_expert_used).collect();
+            self.warehouse.ensure_experts_verify_batch(layer, &run.all_ids, &per_token, stream)?;
+        } else {
+            self.warehouse.ensure_experts_nosync(layer, &run.ids, stream)?;
+        }
+        if !run.miss.group_expert_ids.is_empty() {
+            let p = match self.verify.as_ref() {
+                Some(v) if run.verify => &v.picks,
+                _ => &self.decode_picks,
+            };
+            p.copied.record(stream)?;
+            self.copies_open = true;
+        }
+        run.copies_queued = true;
+        Ok(())
+    }
+
+    fn queue_ram_pass(
+        &mut self,
+        run: &MoeRun,
+        miss: &VerifyGroupSubset,
+        first: bool,
+    ) -> Result<RamPass, String> {
+        let t = Instant::now();
+        let layer = run.layer as u32;
+        let (ram, ssd) = split_verify_subset_by_residency(miss, |id| {
+            self.warehouse.is_ram_or_vram_resident(layer, id).unwrap_or(false)
+        });
+        let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+        let base = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?.device_ptr() as u64;
+        // Selections are recorded once per batch.
+        let per_token: Vec<&[u32]> =
+            if first { run.ids.chunks(self.cfg.n_expert_used).collect() } else { Vec::new() };
+        let (ptrs, scratch_used) = self.warehouse.ensure_experts_verify_ram(
+            layer,
+            &run.all_ids,
+            &per_token,
+            &promotable(&ram),
+            base,
+            v.scratch_stride,
+            v.scratch_cap,
+            Some(&self.router_stream),
+        )?;
+        if !ram.group_expert_ids.is_empty() {
+            v.picks.copied.record(Some(&self.router_stream))?;
+        }
+        v.prof_ensure_host_s += t.elapsed().as_secs_f64();
+        v.prof_miss_groups += miss.group_expert_ids.len() as u64;
+        v.prof_miss_items += miss.item_token.len() as u64;
+        Ok(RamPass { ram, ssd, ptrs, scratch_used })
+    }
+
+    /// Both halves of missed experts once `late` or `copied` has passed.
+    fn launch_missed(
+        &mut self,
+        run: &mut MoeRun,
+        part: &VerifyGroupSubset,
+        base: &[u64],
+        late: bool,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        if part.group_expert_ids.is_empty() {
+            return Ok(());
+        }
+        let p = match self.verify.as_ref() {
+            Some(v) if run.verify => &v.picks,
+            _ => &self.decode_picks,
+        };
+        let copied = if late { &p.copied_late } else { &p.copied };
+        if run.measure {
+            let t = Instant::now();
+            copied.synchronize()?;
+            run.times.copy_s += t.elapsed().as_secs_f64();
+        }
+        if !copied.is_complete()? {
+            copied.wait_on_stream(stream)?;
+        }
+        let act = self.launch_up(run, part, base, true, stream)?;
+        self.launch_down(run.layer, &act, &mut run.down, part, base, false, stream)
+    }
+
+    fn run_misses(&mut self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
+        let layer = run.layer as u32;
+        if run.miss.group_expert_ids.is_empty() && run.cpu_miss.group_expert_ids.is_empty() {
+            return Ok(());
+        }
+        let Some(first) = run.first_pass.take() else {
+            if !run.copies_queued {
+                // SSD reads block here, after everything independent was queued.
+                let t = Instant::now();
+                self.load_slots(run)?;
+                let host_s = t.elapsed().as_secs_f64();
+                run.times.copy_s += host_s;
+                if let Some(v) = self.verify.as_mut().filter(|_| run.verify) {
+                    v.prof_ensure_host_s += host_s;
+                    v.prof_miss_groups += run.miss.group_expert_ids.len() as u64;
+                    v.prof_miss_items += run.miss.item_token.len() as u64;
+                }
+            }
+            let miss = std::mem::take(&mut run.miss);
+            let base = self.addresses(layer, &miss)?;
+            return self.launch_missed(run, &miss, &base, false, stream);
+        };
+        let miss = std::mem::take(&mut run.miss);
+        let mut pass = first;
+        let cap = self.verify.as_ref().map_or(1, |v| v.scratch_cap);
+        let parts = miss.passes(cap);
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                // More misses than scratch slots (long batches only): the GPU
+                // finishes one pass before its slots are reused.
+                stream.sync()?;
+                pass = self.queue_ram_pass(run, part, false)?;
+            }
+            self.launch_missed(run, &pass.ram, &pass.ptrs, false, stream)?;
+            if i == 0 {
+                self.warehouse.copy_guesses(Some(layer));
+                let cpu_miss = std::mem::take(&mut run.cpu_miss);
+                if !cpu_miss.group_expert_ids.is_empty() {
+                    self.compute_cpu_misses(run.layer, &cpu_miss, run.tokens, &mut run.down, stream)?;
+                }
+            }
+            // NVMe reads while the GPU computes the experts above.
+            let t = Instant::now();
+            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+            let base = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?.device_ptr() as u64;
+            let ptrs = self.warehouse.ensure_experts_verify_ssd(
+                layer,
+                &run.all_ids,
+                &promotable(&pass.ssd),
+                base,
+                v.scratch_stride,
+                v.scratch_cap,
+                pass.scratch_used,
+                Some(&self.router_stream),
+            )?;
+            v.prof_ensure_host_s += t.elapsed().as_secs_f64();
+            if !pass.ssd.group_expert_ids.is_empty() {
+                v.picks.copied_late.record(Some(&self.router_stream))?;
+            }
+            self.launch_missed(run, &pass.ssd, &ptrs, true, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Shared expert, missed experts, combination and latent up projection.
+    pub(crate) fn finish_run(
+        &mut self,
+        gpu: &NanoGpuModel,
+        mut run: MoeRun,
+        x_shared_q8: &DeviceBuf<u8>,
+        stream: &GpuStream,
+    ) -> Result<(NanoUpdate, MoeTimings), String> {
+        let (d, used, tokens) = (self.cfg.moe_latent_size, self.cfg.n_expert_used, run.tokens);
+        let f = self.cfg.n_ff_exp[run.layer];
+        let shared = gpu.moe_weights(run.layer)?;
+        let mut shared_act = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(tokens * f))?;
+        nano_profile::span_begin("moe_shared_up", stream);
+        gpu::quant_gemv_act_q8_1(
+            x_shared_q8,
+            &shared.up_shared.data,
+            shared.up_shared.exec_type,
+            &mut shared_act,
+            tokens,
+            shared.up_shared.rows,
+            shared.up_shared.cols,
+            stream,
+        )?;
+        nano_profile::span_end(stream);
+
+        // Hits whose up projection ran beside the last stream update; the
+        // combination then waits one launch more.
+        let hits_late = run.hit_act.is_some();
+        self.hits_down(&mut run, true, stream)?;
+
+        let no_miss = run.miss.group_expert_ids.is_empty() && run.cpu_miss.group_expert_ids.is_empty();
+        let mut shared_out = None;
+        if !no_miss || hits_late {
+            shared_out = Some(quant_matmul_from_q8(&shared_act, &shared.down_shared, tokens, stream)?);
+            self.run_misses(&mut run, stream)?;
+        }
+        if no_miss {
+            gpu::beside_next(stream);
+        }
+        let l = self.layers[run.layer].as_ref().ok_or("layer has no experts")?;
+        let mut routed_q8 = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(tokens * d))?;
+        nano_profile::span_begin("moe_combine_norm", stream);
+        gpu::nano_combine_norm_q8(
+            &run.down,
+            None,
+            CombineWeights::Host(&run.weights),
+            &l.routed_norm,
+            &mut routed_q8,
+            tokens,
+            used,
+            d,
+            self.cfg.rms_eps,
+            Some(stream),
+        )?;
+        nano_profile::span_end(stream);
+        nano_profile::span_begin("moe_out", stream);
+        let (a, b) = match shared_out {
+            Some(a) => (a, quant_matmul_from_q8(&routed_q8, &l.latent_up, tokens, stream)?),
+            None => quant_matmul_pair_from_q8(
+                (&shared_act, &shared.down_shared),
+                (&routed_q8, &l.latent_up),
+                tokens,
+                stream,
+            )?,
+        };
+        nano_profile::span_end(stream);
+        if no_miss && run.verify {
+            self.warehouse.copy_guesses(Some(run.layer as u32));
+        }
+        Ok((NanoUpdate { a: a.into(), b: Some(b.into()) }, run.times))
+    }
+
+    /// A whole MoE layer with nothing beside it.
+    pub(super) fn run_layer(
+        &mut self,
+        gpu: &NanoGpuModel,
+        layer: usize,
+        x_shared_q8: &DeviceBuf<u8>,
+        shortcut: &NanoNormed,
+        tokens: usize,
+        verify: bool,
+        stream: &GpuStream,
+        timing: Option<&mut MoeTimings>,
+    ) -> Result<NanoUpdate, String> {
+        let started = Instant::now();
+        let _beside = gpu::Beside::begin(stream);
+        let mut run = self.begin_run(layer, shortcut, tokens, verify, stream)?;
+        run.measure = timing.is_some();
+        gpu::beside_next(stream);
+        gpu::quant_gemv_multi_f32(&mut [self.latent_job(&mut run, shortcut)?], tokens, Some(stream))?;
+        self.quant_latent(&mut run, stream)?;
+        self.take_picks(&mut run, stream)?;
+        self.hits_up(&mut run, false, stream)?;
+        self.start_copies(&mut run)?;
+        self.hits_down(&mut run, false, stream)?;
+        let (update, mut times) = self.finish_run(gpu, run, x_shared_q8, stream)?;
+        if let Some(sink) = timing {
+            stream.sync()?;
+            times.expert_s = (started.elapsed().as_secs_f64() - times.router_s - times.copy_s).max(0.0);
+            sink.router_s += times.router_s;
+            sink.copy_s += times.copy_s;
+            sink.expert_s += times.expert_s;
+        }
+        Ok(update)
+    }
+
+    /// Wait for copies that no finished kernel has waited for.  Host memory
+    /// they read or write may be given back afterwards.
+    pub(crate) fn settle_copies(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.copies_open) {
+            self.router_stream.sync()?;
+        }
+        Ok(())
+    }
+}
+
+/// Missed experts with the note whether they may move into a VRAM slot: those
+/// of the first verified tokens, because later tokens are often rejected.
+fn promotable(miss: &VerifyGroupSubset) -> Vec<(u32, bool)> {
+    miss.group_expert_ids
+        .iter()
+        .zip(&miss.group_offsets)
+        .map(|(&id, &at)| (id, (miss.item_token[at as usize] as usize) < VERIFY_PROMOTE_TOKENS))
+        .collect()
+}

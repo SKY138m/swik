@@ -10,6 +10,8 @@
 //!   3. Every kernel wrapper checks shapes/lengths in Rust before launching,
 //!      and converts any non-zero HIP error code into a readable `Err(String)`.
 
+mod beside;
+pub use beside::*;
 mod ffi;
 mod nano_fused;
 pub use nano_fused::*;
@@ -46,6 +48,7 @@ fn device_cache_take(bytes: usize) -> Option<*mut c_void> {
     if bytes == 0 || bytes > DEVICE_CACHE_MAX_BUFFER_BYTES {
         return None;
     }
+    beside::release_passed();
     let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
     let slot = cache.free.get_mut(&bytes)?;
     let ptr = slot.pop()?;
@@ -62,6 +65,17 @@ fn device_cache_put(ptr: *mut c_void, bytes: usize) -> bool {
     if ptr.is_null() || bytes == 0 || bytes > DEVICE_CACHE_MAX_BUFFER_BYTES {
         return false;
     }
+    beside::hold(ptr, bytes) || device_cache_store(ptr, bytes)
+}
+
+/// Return a buffer that no launch uses any more.
+fn device_cache_give(ptr: *mut c_void, bytes: usize) {
+    if !device_cache_store(ptr, bytes) {
+        let _ = unsafe { ffi::my_hip_free(ptr) };
+    }
+}
+
+fn device_cache_store(ptr: *mut c_void, bytes: usize) -> bool {
     let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cache.cached_bytes.saturating_add(bytes) > DEVICE_CACHE_MAX_BYTES {
         return false;
@@ -77,6 +91,9 @@ fn device_cache_put(ptr: *mut c_void, bytes: usize) -> bool {
 
 /// Convert a HIP status code into `Result<(), String>`.
 fn check_hip(err: i32, ctx: &str) -> Result<(), String> {
+    if ctx != "hip_malloc" {
+        beside::call_done();
+    }
     if err == 0 {
         crate::nano_profile::note_kernel(ctx);
         return Ok(());
@@ -306,20 +323,21 @@ pub fn memcpy_d2h_async(
 pub struct HostPinnedBuf {
     ptr: *mut c_void,
     bytes: usize,
-    mapped: bool,
+    /// Address for the GPU, null when the memory is not mapped.
+    device: *mut c_void,
 }
 
 impl HostPinnedBuf {
     pub fn alloc(bytes: usize, mapped: bool) -> Result<Self, String> {
-        let mut ptr = ptr::null_mut();
+        let (mut ptr, mut device) = (ptr::null_mut(), ptr::null_mut());
         check_hip(
-            unsafe { ffi::my_hip_host_malloc(&mut ptr, bytes, mapped as i32) },
+            unsafe { ffi::my_hip_host_malloc(&mut ptr, &mut device, bytes, mapped as i32) },
             "hip_host_malloc",
         )?;
         Ok(Self {
             ptr,
             bytes,
-            mapped,
+            device,
         })
     }
 
@@ -348,17 +366,13 @@ impl HostPinnedBuf {
     }
 
     /// Device pointer for host-mapped pinned memory (only valid when
-    /// allocated with `mapped = true`).
+    /// allocated with `mapped = true`).  An error means that the system granted
+    /// plain pinned memory only.
     pub fn device_ptr(&self) -> Result<*mut c_void, String> {
-        if !self.mapped {
-            return Err("HostPinnedBuf was not allocated as mapped".to_string());
+        if self.device.is_null() {
+            return Err("host memory is not mapped for the GPU".to_string());
         }
-        let mut dev = ptr::null_mut();
-        check_hip(
-            unsafe { ffi::my_hip_host_get_device_pointer(&mut dev, self.ptr) },
-            "hip_host_get_device_pointer",
-        )?;
-        Ok(dev)
+        Ok(self.device)
     }
 }
 

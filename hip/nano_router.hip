@@ -16,7 +16,7 @@
 #include "kernels.h"
 #include "nano_wave.h"
 
-#include <hip/hip_runtime.h>
+#include "launch.h"
 
 namespace {
 
@@ -43,6 +43,8 @@ struct RouterArgs {
     uint32_t*    topk_ids;   // [T][used]
     float*       host_probs; // optional second copy, host-visible
     uint32_t*    host_ids;
+    uint32_t*    host_flag;  // gets flag_value once the host copy is complete
+    uint32_t     flag_value;
     int32_t      T;
     int32_t      n_expert;
     int32_t      used;
@@ -292,15 +294,23 @@ __global__ void __launch_bounds__(kLanes * kWaves) nano_router_kernel(const Rout
         lds_barrier(); // every wave's scores are out
         if (wave == 0) s_last = count();
         lds_barrier();
-        last = s_last && scores;
+        last = s_last;
     }
     if (!last) return;
-    __threadfence();
-    top_k(a, wave);
-    if (a.host_ids != nullptr) __threadfence_system();
-    // Every workgroup has counted, so nobody reads this before the next launch.
+    if (scores) {
+        __threadfence();
+        top_k(a, wave);
+        if (a.host_ids != nullptr) __threadfence_system();
+    }
+    if constexpr (MT > 1) lds_barrier(); // every token's picks are out
     if (threadIdx.x == 0) {
+        // Every workgroup has counted, so nobody reads this before the next launch.
         __hip_atomic_store(a.done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (a.host_flag != nullptr) {
+            // The host polls this word, so the picks must be visible first.
+            __hip_atomic_store(a.host_flag, a.flag_value, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
 }
 
@@ -320,6 +330,8 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    topk_ids,
     float*       host_probs,
     uint32_t*    host_ids,
+    uint32_t*    host_flag,
+    uint32_t     flag_value,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
@@ -330,6 +342,7 @@ int32_t my_hip_nano_router_f32(
     if (x == nullptr || gate == nullptr || bias == nullptr || scratch_sel == nullptr ||
         scratch_prob == nullptr || scratch_done == nullptr || topk_probs == nullptr ||
         topk_ids == nullptr || (host_probs == nullptr) != (host_ids == nullptr) ||
+        (host_flag != nullptr && host_ids == nullptr) ||
         tokens <= 0 || n_embd != kDim || n_expert <= 0 || n_expert > kMaxExperts ||
         used <= 0 || used > n_expert) {
         return static_cast<int32_t>(hipErrorInvalidValue);
@@ -348,6 +361,7 @@ int32_t my_hip_nano_router_f32(
             topk_probs + picks, topk_ids + picks,
             host_probs ? host_probs + picks : nullptr,
             host_ids ? host_ids + picks : nullptr,
+            first + part == tokens ? host_flag : nullptr, flag_value,
             part, n_expert, used, bias_on_logits};
 #define SWIK_ROUTER(MT) \
         if (gate_bf16) hipLaunchKernelGGL((nano_router_kernel<true, MT>), grid, block, 0, s, a); \
