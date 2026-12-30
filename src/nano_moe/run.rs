@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::gpu::{CombineWeights, ExpertItems, ExpertMatrix, HostMail, HostPicks};
+use crate::warehouse::GpuPromotion;
 
 /// Router buffers and copy events for up to `tokens` tokens per batch.
 pub(super) struct PickBufs {
@@ -66,6 +67,27 @@ pub(super) struct GpuPass {
     fetch: Option<Option<gpu::PassFetch>>,
     /// This pass uses it.
     fetching: bool,
+    /// Each MoE layer has its own scratch region, so promotions can read the
+    /// missed experts back from VRAM after the pass.
+    per_layer_scratch: bool,
+    /// Per-layer promotion completion flags, the epoch the next pass waits
+    /// for, and the layers whose promotions are still pending.
+    promo_ready: Option<DeviceBuf<u32>>,
+    promo_epoch: u32,
+    pub(super) promo_mask: u64,
+}
+
+impl GpuPass {
+    fn promo_order(&self) -> Result<gpu::PromoOrder, String> {
+        let ready = self
+            .promo_ready
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.device_ptr() as *const u32);
+        if self.promo_mask != 0 && ready.is_null() {
+            return Err("pending promotions have no ready flags".into());
+        }
+        Ok(gpu::PromoOrder { ready, epoch: self.promo_epoch, mask: self.promo_mask })
+    }
 }
 
 /// One MoE layer in flight.
@@ -599,6 +621,30 @@ impl NanoMoeModel {
         verify: bool,
         stream: &GpuStream,
     ) -> Result<bool, String> {
+        let pass = self.try_begin_gpu_pass(tokens, verify, stream);
+        if !matches!(pass, Ok(true)) {
+            // The ordinary path is about to use the slots and tables.  Let any
+            // previous token's promotion copies finish first.
+            self.wait_promotions()?;
+        }
+        pass
+    }
+
+    /// Wait for promotion copies that the next pass has not awaited yet.
+    pub(crate) fn wait_promotions(&mut self) -> Result<(), String> {
+        if self.gpu_pass.promo_mask != 0 {
+            self.router_stream.sync()?;
+            self.gpu_pass.promo_mask = 0;
+        }
+        Ok(())
+    }
+
+    fn try_begin_gpu_pass(
+        &mut self,
+        tokens: usize,
+        verify: bool,
+        stream: &GpuStream,
+    ) -> Result<bool, String> {
         let layers = self.layers.len();
         let plain = self.verify_cpu.is_none()
             && (0..layers).all(|il| self.runs_on_gpu_only(il));
@@ -611,9 +657,21 @@ impl NanoMoeModel {
         if self.verify.as_ref().is_none_or(|v| v.scratch_slots.is_none()) {
             return Ok(false);
         }
-        if !self.warehouse.refresh_gpu_table()? {
+        if self.gpu_pass.promo_ready.is_none() {
+            let mut ready = DeviceBuf::<u32>::alloc(gpu::PROMO_LAYERS)?;
+            let zeros = [0u32; gpu::PROMO_LAYERS];
+            ready.copy_from_host(&zeros, Some(stream))?;
+            stream.sync()?;
+            self.gpu_pass.promo_ready = Some(ready);
+        }
+        let pending = self.gpu_pass.promo_mask != 0;
+        if !self.warehouse.refresh_gpu_table(!pending)? {
             return Ok(false);
         }
+        let per_layer_scratch = !verify
+            && tokens == 1
+            && used <= gpu::PLAN_COPIES
+            && self.verify.as_ref().is_some_and(|v| v.scratch_per_layer);
         let pass = &mut self.gpu_pass;
         if pass.mails.len() != layers || pass.mail_tokens < self.verify_tokens {
             pass.mail_tokens = self.verify_tokens;
@@ -623,6 +681,7 @@ impl NanoMoeModel {
         }
         (pass.on, pass.verify, pass.tokens) = (true, verify, tokens);
         pass.fetching = false;
+        pass.per_layer_scratch = per_layer_scratch;
         if pass.fetch.is_none() {
             pass.fetch = Some(gpu::PassFetch::new(stream)?);
         }
@@ -633,24 +692,58 @@ impl NanoMoeModel {
                     moe.then(|| self.warehouse.expert_homes(il as u32)).transpose()
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let scratch = self.plan_scratch()?;
+            let scratch = (0..layers)
+                .map(|il| {
+                    if self.layers[il].is_some() {
+                        self.plan_scratch(il, per_layer_scratch)
+                    } else {
+                        Ok(gpu::ScratchSlots { base: 0, stride: 0, count: 0 })
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
             let p = if verify { &v.picks } else { &self.decode_picks };
+            let promo = self.gpu_pass.promo_order()?;
             if let Some(Some(fetch)) = self.gpu_pass.fetch.as_mut() {
-                self.gpu_pass.fetching = fetch.launch(&p.ids_dev, tokens * used, &homes, scratch)?;
+                self.gpu_pass.fetching =
+                    fetch.launch(&p.ids_dev, tokens * used, &homes, &scratch, promo)?;
+                if !self.gpu_pass.fetching {
+                    self.gpu_pass.per_layer_scratch = false;
+                }
             }
+        } else {
+            self.gpu_pass.per_layer_scratch = false;
         }
         Ok(true)
     }
 
-    /// VRAM slots for the missed experts of the layer that runs.
-    fn plan_scratch(&self) -> Result<gpu::ScratchSlots, String> {
+    /// VRAM slots for the missed experts of the layer that runs.  With
+    /// `per_layer`, every MoE layer owns one region large enough for the
+    /// misses of a single token.
+    fn plan_scratch(&self, layer: usize, per_layer: bool) -> Result<gpu::ScratchSlots, String> {
         let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
         let slots = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?;
+        let base = slots.device_ptr() as u64;
+        if !per_layer {
+            return Ok(gpu::ScratchSlots {
+                base,
+                stride: v.scratch_stride,
+                count: v.scratch_cap,
+            });
+        }
+        if !v.scratch_per_layer || layer >= self.layers.len() || self.layers[layer].is_none() {
+            return Err("expert scratch region is not available".into());
+        }
+        let region = self.layers.iter().take(layer).filter(|l| l.is_some()).count();
+        let count = self.cfg.n_expert_used.min(gpu::PLAN_COPIES);
+        let offset = region
+            .checked_mul(count)
+            .and_then(|n| n.checked_mul(v.scratch_stride))
+            .ok_or("expert scratch offset overflow")?;
         Ok(gpu::ScratchSlots {
-            base: slots.device_ptr() as u64,
+            base: base + offset as u64,
             stride: v.scratch_stride,
-            count: v.scratch_cap,
+            count,
         })
     }
 
@@ -660,13 +753,18 @@ impl NanoMoeModel {
 
     /// Group the picks on the GPU.  May run beside anything but the router.
     pub(crate) fn plan_experts(&mut self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
-        let scratch = self.plan_scratch()?;
+        let scratch = if self.gpu_pass.fetching {
+            self.plan_scratch(run.layer, self.gpu_pass.per_layer_scratch)?
+        } else {
+            gpu::ScratchSlots { base: 0, stride: 0, count: 0 }
+        };
         let marks = match self.gpu_pass.fetch.as_mut() {
             Some(Some(f)) if self.gpu_pass.fetching => Some(f.marks(run.layer)?),
             _ => None,
         };
         let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
         let p = if run.verify { &v.picks } else { &self.decode_picks };
+        let promo = self.gpu_pass.promo_order()?;
         run.plan = Some(gpu::ExpertPlan::launch(
             &p.ids_dev,
             &p.probs_dev,
@@ -677,6 +775,8 @@ impl NanoMoeModel {
             self.cfg.expert_weights_norm,
             self.cfg.expert_weights_scale,
             marks,
+            promo,
+            run.layer,
             stream,
         )?);
         Ok(())
@@ -784,15 +884,43 @@ impl NanoMoeModel {
             return Ok(());
         }
         stream.sync()?;
-        if std::mem::take(&mut self.gpu_pass.fetching)
-            && let Some(Some(fetch)) = &mut self.gpu_pass.fetch
-            && !fetch.end_pass()?
-        {
-            self.gpu_pass.fetch = Some(None);
+        let per_layer_scratch = self.gpu_pass.per_layer_scratch;
+        self.gpu_pass.per_layer_scratch = false;
+        let mut scratch_valid = false;
+        if std::mem::take(&mut self.gpu_pass.fetching) {
+            if let Some(Some(fetch)) = &mut self.gpu_pass.fetch {
+                let keep = fetch.end_pass()?;
+                scratch_valid = per_layer_scratch && !fetch.lost_this_pass();
+                if !keep {
+                    self.gpu_pass.fetch = Some(None);
+                }
+            }
         }
+        let scratch_regions: Vec<Option<gpu::ScratchSlots>> = if scratch_valid {
+            (0..self.layers.len())
+                .map(|il| {
+                    if self.layers[il].is_some() {
+                        self.plan_scratch(il, true).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<Result<_, String>>()?
+        } else {
+            vec![None; self.layers.len()]
+        };
         let t = Instant::now();
         let used = self.cfg.n_expert_used;
         let (tokens, room) = (self.gpu_pass.tokens, self.gpu_pass.mail_tokens);
+        let new_epoch = self.gpu_pass.promo_epoch.wrapping_add(1);
+        let flags = self
+            .gpu_pass
+            .promo_ready
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |b| b.device_ptr() as *mut u32);
+        let mut moved_mask = 0u64;
+        const PROMO_BUDGET: usize = 24;
+        let mut promo_left = PROMO_BUDGET;
         if !self.gpu_pass.verify {
             self.warehouse.begin_deferred_observe();
         }
@@ -818,20 +946,62 @@ impl NanoMoeModel {
             let (_, miss) =
                 split_verify_groups_by_residency(&groups, |id| self.warehouse.vram_addr(layer, id).is_some());
             let per_token: Vec<&[u32]> = ids.chunks(used).collect();
+            let mut scratch_by_expert: Vec<(u32, u64)> = Vec::new();
+            if let Some(scratch) = scratch_regions[il] {
+                let mut seen: Vec<u32> = Vec::new();
+                let mut copy = 0usize;
+                for &id in ids {
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    seen.push(id);
+                    if self.warehouse.vram_addr(layer, id).is_none() {
+                        if copy < scratch.count {
+                            scratch_by_expert.push((
+                                id,
+                                scratch.base + copy as u64 * scratch.stride as u64,
+                            ));
+                        }
+                        copy += 1;
+                    }
+                }
+            }
+            let promotions: Vec<GpuPromotion> = promotable(&miss)
+                .into_iter()
+                .map(|(expert, may_move)| GpuPromotion {
+                    expert,
+                    may_move,
+                    scratch: scratch_by_expert
+                        .iter()
+                        .find_map(|&(id, addr)| (id == expert).then_some(addr)),
+                })
+                .collect();
             let moved = self.warehouse.settle_gpu_layer(
                 layer,
                 &groups.group_expert_ids,
                 &per_token,
-                &promotable(&miss),
+                &promotions,
                 Some(&self.router_stream),
+                promo_left,
             )?;
-            self.copies_open |= moved > 0;
+            promo_left = promo_left.saturating_sub(moved);
+            if moved > 0 {
+                let mask = 1u64 << il;
+                gpu::set_promo_ready(flags, mask, new_epoch, &self.router_stream)?;
+                moved_mask |= mask;
+            }
             let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
             v.prof_miss_groups += miss.group_expert_ids.len() as u64;
             v.prof_miss_items += miss.item_token.len() as u64;
         }
         if !self.gpu_pass.verify {
             self.warehouse.apply_deferred_observe_tokens(1, moe_layers)?;
+        }
+        if moved_mask != 0 {
+            self.gpu_pass.promo_epoch = new_epoch;
+            self.gpu_pass.promo_mask = moved_mask;
+        } else {
+            self.gpu_pass.promo_mask = 0;
         }
         let host_s = t.elapsed().as_secs_f64();
         nano_profile::note_host("ensure_experts", host_s);

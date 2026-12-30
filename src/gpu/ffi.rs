@@ -1642,6 +1642,10 @@ unsafe extern "C" {
         used: i32,
         norm: i32,
         scale: f32,
+        promo_ready: *const u32,
+        promo_mask: u64,
+        promo_epoch: u32,
+        layer: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1657,14 +1661,24 @@ unsafe extern "C" {
         board: *mut c_void,
         late: *mut u32,
         ids: *const u32,
-        scratch: u64,
         scratch_stride: u64,
-        scratch_slots: i32,
         items: i32,
         pass: u32,
         n_layers: i32,
         tables: *const *const u64,
         shapes: *const u32,
+        scratch_bases: *const u64,
+        scratch_slots: *const i32,
+        promo_ready: *const u32,
+        promo_mask: u64,
+        promo_epoch: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_promo_ready(
+        ready: *mut u32,
+        mask: u64,
+        epoch: u32,
         stream: *mut c_void,
     ) -> i32;
 

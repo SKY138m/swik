@@ -445,6 +445,9 @@ struct VerifyRuntime {
     scratch_slots: Option<DeviceBuf<u8>>,
     scratch_stride: usize,
     scratch_cap: usize,
+    /// The scratch holds one region per MoE layer, large enough for the misses
+    /// of a single decoded token.  Its data can be promoted after the pass.
+    scratch_per_layer: bool,
     scratch_init: bool,
     /// Latent rows for the CPU and the CPU's expert outputs per output slot.
     cpu_latent: gpu::HostMail,
@@ -470,6 +473,7 @@ impl VerifyRuntime {
             scratch_slots: None,
             scratch_stride,
             scratch_cap: 0,
+            scratch_per_layer: false,
             scratch_init: false,
             cpu_latent: gpu::HostMail::new(tokens * d * 4)?,
             cpu_down_pinned: HostPinnedBuf::alloc(tokens * used * d * 4, false)?,
@@ -1005,6 +1009,7 @@ impl NanoMoeModel {
     /// After reading a prompt, replan VRAM/RAM once from the counts
     /// observed so far and save them.  No-op when placement is frozen.
     pub fn prompt_boundary(&mut self, stream: &GpuStream) -> Result<usize, String> {
+        self.wait_promotions()?;
         self.start_pass()?;
         let changed = self.warehouse.replan_after_prompt(Some(stream))?;
         self.warehouse.save_counts()?;
@@ -1017,6 +1022,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillPlan, String> {
+        self.wait_promotions()?;
         self.start_pass()?;
         self.warehouse.begin_prompt_refill(Some(stream))
     }
@@ -1029,6 +1035,7 @@ impl NanoMoeModel {
         max_ram: usize,
         budget: Duration,
     ) -> Result<PromptRefillProgress, String> {
+        self.wait_promotions()?;
         self.start_pass()?;
         self.warehouse
             .prompt_refill_step(Some(stream), max_vram, max_ram, Some(budget))
@@ -1039,6 +1046,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillProgress, String> {
+        self.wait_promotions()?;
         self.start_pass()?;
         self.warehouse.finish_prompt_refill(Some(stream))
     }
@@ -2550,6 +2558,7 @@ impl NanoMoeModel {
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
         self.copies_open = false;
         self.gpu_pass.on = false;
+        self.gpu_pass.promo_mask = 0;
         self.router_stream.sync()
     }
 
@@ -2568,9 +2577,10 @@ impl NanoMoeModel {
         Ok(())
     }
 
-    /// Lazily allocate a small shared VRAM scratch pool (40 slots, ~77 MiB,
-    /// reused layer-by-layer) so cold/draft-only misses stream cleanly without
-    /// evicting hot experts or issuing D2H.
+    /// Lazily allocate the VRAM scratch pool.  Single-token decode gets one
+    /// region per MoE layer, wide enough for all of that token's misses, so a
+    /// promotion can move the already-fetched expert inside VRAM after the
+    /// pass.  Wider verify batches keep the layer-by-layer 40-slot pool.
     fn init_verify_scratch(&mut self) {
         const WANT_SCRATCH_SLOTS: usize = 40;
         const MIN_HEADROOM: usize = 128 * 1024 * 1024;
@@ -2581,17 +2591,31 @@ impl NanoMoeModel {
             return;
         }
         v.scratch_init = true;
-        if v.scratch_stride > 0 {
-            let need = WANT_SCRATCH_SLOTS * v.scratch_stride;
-            let can_alloc = gpu::free_mem_bytes(0)
+        let stride = v.scratch_stride;
+        if stride == 0 {
+            return;
+        }
+        let used = self.cfg.n_expert_used;
+        let moe_layers = self.layers.iter().filter(|l| l.is_some()).count();
+        let retain = used <= gpu::PLAN_COPIES && moe_layers > 0;
+        let per_layer_slots = if retain { moe_layers.saturating_mul(used) } else { 0 };
+        let fits = |slots: usize| {
+            let need = slots.saturating_mul(stride);
+            gpu::free_mem_bytes(0)
                 .map(|free| free >= need + MIN_HEADROOM)
-                .unwrap_or(false);
-            if can_alloc {
-                if let Ok(buf) = DeviceBuf::<u8>::alloc(need) {
-                    v.scratch_slots = Some(buf);
-                    v.scratch_cap = WANT_SCRATCH_SLOTS;
-                }
-            }
+                .unwrap_or(false)
+        };
+        let mut chosen = per_layer_slots.max(WANT_SCRATCH_SLOTS);
+        if retain && !fits(chosen) {
+            chosen = WANT_SCRATCH_SLOTS;
+        }
+        if !fits(chosen) {
+            return;
+        }
+        if let Ok(buf) = DeviceBuf::<u8>::alloc(chosen * stride) {
+            v.scratch_slots = Some(buf);
+            v.scratch_cap = WANT_SCRATCH_SLOTS;
+            v.scratch_per_layer = retain && chosen >= per_layer_slots;
         }
     }
 
@@ -2620,6 +2644,7 @@ impl NanoMoeModel {
         let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
         v.scratch_slots = old.scratch_slots;
         v.scratch_cap = old.scratch_cap;
+        v.scratch_per_layer = old.scratch_per_layer;
         v.scratch_init = true;
         v.prof_launch_s = old.prof_launch_s;
         v.prof_router_wait_s = old.prof_router_wait_s;
@@ -3357,5 +3382,14 @@ mod verify_group_tests {
         assert_eq!(&g.item_out_slot[2..4], &[0, 5]);
         assert!((g.combine_weights[0] - 1.2).abs() < 1e-6);
         assert!((g.combine_weights[1] - 0.8).abs() < 1e-6);
+    }
+}
+
+
+impl Drop for NanoMoeModel {
+    fn drop(&mut self) {
+        // Promotion copies run on their own stream.  Do not free the slots or
+        // RAM ranges they read and write before the copies have finished.
+        let _ = self.router_stream.sync();
     }
 }

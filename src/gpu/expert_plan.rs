@@ -13,6 +13,42 @@ const PLAN_BYTES: usize = 8192;
 pub const PLAN_ITEMS: usize = 320;
 /// Most scratch slots of one plan.
 pub const PLAN_COPIES: usize = 64;
+/// Promotion flags, one per model layer.
+pub const PROMO_LAYERS: usize = 64;
+
+/// Promotion copies that the pass must wait for, per layer.  `ready[l]` reaches
+/// `epoch` after layer `l`'s copies and table updates finish; `mask` selects
+/// the layers that have such copies.
+#[derive(Clone, Copy)]
+pub struct PromoOrder {
+    pub ready: *const u32,
+    pub epoch: u32,
+    pub mask: u64,
+}
+
+impl PromoOrder {
+    /// No layer has pending promotions.
+    pub const fn none() -> Self {
+        Self { ready: ptr::null(), epoch: 0, mask: 0 }
+    }
+}
+
+/// Signal that the promotion copies of the layers in `mask` are complete.  The
+/// caller queues this on the stream that issued those copies.
+pub fn set_promo_ready(
+    ready: *mut u32,
+    mask: u64,
+    epoch: u32,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    if ready.is_null() || mask == 0 {
+        return Err("promotion flags are missing".into());
+    }
+    check_hip(
+        unsafe { ffi::my_hip_nano_promo_ready(ready, mask, epoch, stream.as_ptr()) },
+        "nano_promo_ready",
+    )
+}
 
 /// Where the experts of a layer are.
 #[derive(Clone, Copy)]
@@ -58,6 +94,8 @@ pub struct PassFetch {
     /// the copies did not run.
     passes: u32,
     lost: u32,
+    /// Whether the last pass set `late`, leaving its scratch incomplete.
+    last_lost: bool,
 }
 
 /// How the kernels of one layer talk to [`PassFetch`].
@@ -90,6 +128,7 @@ impl PassFetch {
             pass: 0,
             passes: 0,
             lost: 0,
+            last_lost: false,
         };
         new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
         let board = new.board.device_ptr_mut();
@@ -119,9 +158,39 @@ impl PassFetch {
         ids: &DeviceBuf<u32>,
         items: usize,
         homes: &[Option<ExpertHomes>],
-        scratch: ScratchSlots,
+        scratch: &[ScratchSlots],
+        promo: PromoOrder,
     ) -> Result<bool, String> {
-        if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.count == 0 {
+        if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.len() != homes.len() {
+            return Ok(false);
+        }
+        if promo.mask != 0 && promo.ready.is_null() {
+            return Err("expert fetch: pending promotions have no ready flags".into());
+        }
+        let mut stride = 0usize;
+        let mut bases = Vec::with_capacity(homes.len());
+        let mut counts = Vec::with_capacity(homes.len());
+        for (home, slots) in homes.iter().zip(scratch) {
+            if home.is_some() {
+                if slots.count == 0 || slots.base == 0 {
+                    return Ok(false);
+                }
+                if slots.count > PLAN_COPIES {
+                    return Err("expert fetch: too many scratch slots".into());
+                }
+                if stride == 0 {
+                    stride = slots.stride;
+                } else if slots.stride != stride {
+                    return Err("expert fetch: scratch strides differ between layers".into());
+                }
+                bases.push(slots.base);
+                counts.push(small(slots.count, "scratch slots")?);
+            } else {
+                bases.push(0);
+                counts.push(0);
+            }
+        }
+        if stride == 0 {
             return Ok(false);
         }
         let late = self.late.device_ptr()? as *mut u32;
@@ -140,14 +209,17 @@ impl PassFetch {
                     self.board.device_ptr_mut(),
                     late,
                     ids.as_ptr(),
-                    scratch.base,
-                    scratch.stride as u64,
-                    small(scratch.count.min(PLAN_COPIES), "scratch slots")?,
+                    stride as u64,
                     small(items, "items")?,
                     self.pass,
                     small(homes.len(), "layers")?,
                     tables.as_ptr(),
                     shapes.as_ptr(),
+                    bases.as_ptr(),
+                    counts.as_ptr(),
+                    promo.ready,
+                    promo.mask,
+                    promo.epoch,
                     self.stream.as_ptr(),
                 )
             },
@@ -174,6 +246,7 @@ impl PassFetch {
     pub fn end_pass(&mut self) -> Result<bool, String> {
         self.passes += 1;
         let lost = self.take_late();
+        self.last_lost = lost;
         if lost || self.pass % FETCH_SYNC == 0 {
             self.stream.sync()?;
         }
@@ -185,6 +258,11 @@ impl PassFetch {
             self.lost += 1;
         }
         Ok(self.lost < 8 || self.lost * 16 < self.passes)
+    }
+
+    /// Did the last pass set `late`, leaving its scratch incomplete?
+    pub fn lost_this_pass(&self) -> bool {
+        self.last_lost
     }
 }
 
@@ -217,11 +295,16 @@ impl ExpertPlan {
         norm: bool,
         scale: f32,
         marks: Option<FetchMarks>,
+        promo: PromoOrder,
+        layer: usize,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let items = tokens * used;
         if items == 0 || items > PLAN_ITEMS || ids.len() < items || probs.len() < items {
             return Err(format!("expert plan: {tokens} tokens with {used} experts"));
+        }
+        if layer >= PROMO_LAYERS || (promo.mask != 0 && promo.ready.is_null()) {
+            return Err("expert plan: invalid promotion wait".into());
         }
         let mut buf = DeviceBuf::<u8>::alloc(PLAN_BYTES)?;
         let mut weights = DeviceBuf::<f32>::alloc(items)?;
@@ -242,6 +325,10 @@ impl ExpertPlan {
                     small(used, "used")?,
                     norm as i32,
                     scale,
+                    promo.ready,
+                    promo.mask,
+                    promo.epoch,
+                    layer as i32,
                     stream.as_ptr(),
                 )
             },

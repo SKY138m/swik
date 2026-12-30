@@ -1291,6 +1291,16 @@ struct DeferredObservation {
     resident: Vec<bool>,
 }
 
+/// One missed expert of a GPU pass that may move into a VRAM slot.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuPromotion {
+    pub expert: u32,
+    pub may_move: bool,
+    /// Address of the expert in the pass scratch.  When set, the promotion
+    /// copies it inside VRAM instead of sending it from RAM again.
+    pub scratch: Option<u64>,
+}
+
 impl ExpertWarehouse {
     pub fn new(
         model_path: Option<&Path>,
@@ -2030,8 +2040,6 @@ impl ExpertWarehouse {
         self.deferred_observe = None;
     }
 
-    /// Read-only usage counters for tests that compare verify commits with
-    /// ordinary token decode.
     pub fn usage_snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {
             token_clock: self.token_clock,
@@ -2886,11 +2894,11 @@ impl ExpertWarehouse {
 
     /// Rewrite the table of [`Self::expert_homes`].  False when a kernel could
     /// not reach every expert.  No kernel may be reading the table.
-    pub fn refresh_gpu_table(&mut self) -> Result<bool, String> {
+    pub fn refresh_gpu_table(&mut self, restore_missing: bool) -> Result<bool, String> {
         if self.cfg.dry_run {
             return Ok(false);
         }
-        if !self.restore_missing_experts()? {
+        if restore_missing && !self.restore_missing_experts()? {
             return Ok(false);
         }
         if self.gpu_table.is_none() {
@@ -4004,19 +4012,22 @@ impl ExpertWarehouse {
 
     /// Record the picks of one layer of a pass that the GPU ran alone, and
     /// queue the exchange of missed experts that are worth a VRAM slot with the
-    /// least used ones there.  `misses` says for each whether it may move.  An
-    /// expert that moves up keeps its RAM copy, and one that moves down gets
-    /// the RAM of some other VRAM expert's copy, so all experts stay in reach
-    /// of the GPU.  Returns the number of exchanges.
+    /// least used ones there.  Each entry says whether the miss may move and
+    /// where its data is in the pass scratch, if anywhere.  An expert that
+    /// moves up keeps its RAM copy, and one that moves down gets the RAM of
+    /// some other VRAM expert's copy, so all experts stay in reach of the GPU.
+    /// Returns the number of exchanges.
     pub fn settle_gpu_layer(
         &mut self,
         layer: u32,
         unique_ids: &[u32],
         per_token_ids: &[&[u32]],
-        misses: &[(u32, bool)],
+        misses: &[GpuPromotion],
         stream: Option<&GpuStream>,
+        limit: usize,
     ) -> Result<usize, String> {
-        let done = self.try_settle_gpu_layer(layer, unique_ids, per_token_ids, misses, stream);
+        let done =
+            self.try_settle_gpu_layer(layer, unique_ids, per_token_ids, misses, stream, limit);
         if done.is_err() {
             self.recover_failed_load(layer, stream);
         }
@@ -4028,8 +4039,9 @@ impl ExpertWarehouse {
         layer: u32,
         unique_ids: &[u32],
         per_token_ids: &[&[u32]],
-        misses: &[(u32, bool)],
+        misses: &[GpuPromotion],
         stream: Option<&GpuStream>,
+        limit: usize,
     ) -> Result<usize, String> {
         let pos = *self.layer_pos.get(&layer).ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
         let find = |lookup: &HashMap<(u32, u32), usize>, id: u32| {
@@ -4057,7 +4069,11 @@ impl ExpertWarehouse {
         let mut victims: Option<Vec<(f64, u64, usize)>> = None;
         let mut changes = Vec::new();
         let mut moved = 0;
-        for &(id, may_move) in misses {
+        for cand in misses {
+            if moved >= limit {
+                break;
+            }
+            let (id, may_move) = (cand.expert, cand.may_move);
             let idx = find(&self.lookup, id)?;
             let st = &self.states[idx];
             if !may_move || st.vram_slot.is_some() || st.ram.is_none() {
@@ -4121,14 +4137,29 @@ impl ExpertWarehouse {
                 self.states[victim].vram_slot = None;
                 changes.push((self.specs[victim].expert, 0));
             }
-            if self.cfg.dry_run {
+            let dst_addr = self.layers[pos].slot_addr(slot);
+            if let Some(src) = cand.scratch {
+                if !self.cfg.dry_run {
+                    if src == 0 {
+                        return Err("empty scratch promotion source".into());
+                    }
+                    let stream = stream.ok_or("scratch promotion requires a GPU stream")?;
+                    let bytes = self.layers[pos].geometry.slot_bytes;
+                    gpu::memcpy_d2d_async(
+                        dst_addr as *mut c_void,
+                        src as *const c_void,
+                        bytes,
+                        Some(stream),
+                    )?;
+                }
+            } else if self.cfg.dry_run {
                 self.stats.h2d_bytes += self.specs[idx].total_bytes() as u64;
             } else {
                 self.enqueue_h2d_from_ram(idx, pos, slot, stream)?;
             }
             self.layers[pos].owner[slot] = Some(idx);
             self.states[idx].vram_slot = Some(slot as u32);
-            changes.push((id, self.layers[pos].slot_addr(slot)));
+            changes.push((id, dst_addr));
             moved += 1;
         }
         if moved > 0 {
@@ -6303,12 +6334,12 @@ mod tests {
                 let mut unique = ids.to_vec();
                 unique.sort_unstable();
                 unique.dedup();
-                let misses: Vec<(u32, bool)> = unique
+                let misses: Vec<GpuPromotion> = unique
                     .iter()
                     .filter(|&&id| wh.vram_addr(layer, id).is_none())
-                    .map(|&id| (id, true))
+                    .map(|&id| GpuPromotion { expert: id, may_move: true, scratch: None })
                     .collect();
-                moved += wh.settle_gpu_layer(layer, &unique, &[&ids], &misses, None).unwrap();
+                moved += wh.settle_gpu_layer(layer, &unique, &[&ids], &misses, None, usize::MAX).unwrap();
             }
             wh.apply_deferred_observe_tokens(1, 2).unwrap();
             assert_eq!(lost(&wh), 0, "round {round}");

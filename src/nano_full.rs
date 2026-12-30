@@ -417,6 +417,7 @@ impl NanoFullModel {
 
     /// Reset the GDP and KV state for a new sequence without reloading weights.
     pub fn reset_state(&mut self, stream: &GpuStream) -> Result<(), String> {
+        self.moe.wait_promotions()?;
         if self.kv_shared {
             let released = self.moe.warehouse.release_kv_chunks(Some(stream))?;
             self.moe.slot_total = self.moe.warehouse.slot_total();
