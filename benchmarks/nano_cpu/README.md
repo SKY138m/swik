@@ -1975,7 +1975,7 @@ but **neither speed nor GPU output has been measured yet**.
 
 ## Decode kernel hillclimb
 
-Five kernel-only attempts to raise Nano non-MTP single-token decode from
+The kernel-only attempts to raise Nano non-MTP single-token decode from
 10.949 ms/token (91.3 tok/s) toward 5.000 ms/token (200 tok/s) were measured on
 an RX 9070 (gfx1201, 56 CU) and none moved the median beyond noise.  The
 measurements are kept here so the same ideas are not tried again.
@@ -1987,7 +1987,9 @@ runs was 10.949 ms/token (range 10.945-11.055); `--force-resident` was
 The desktop load later drifted the same binary to about 13.0 ms/token, so
 kernel comparisons used alternating A/B runs in one `pclock bench` job with
 `benchmarks/nano_cpu/decode_ab.py`; the same binary against itself gave a
-median delta of -0.004 ms/token (range -0.023 to +0.223).
+median delta of -0.004 ms/token (range -0.023 to +0.223).  After the desktop
+load subsided the same binary measured 10.84-10.90 ms/token again, so the
+second round compared against a 10.85 ms/token reference.
 
 | Attempt | Change | Result |
 | --- | --- | --- |
@@ -1996,11 +1998,23 @@ median delta of -0.004 ms/token (range -0.023 to +0.223).
 | H3 | `quant_gemv_act` R=2->4, 512 threads / 16 waves, R=2->1 | 10.961, 11.016, 13.176 (contended); profile shared_up 0.663 -> 0.609 |
 | H4 | `gdp_core` state rows split over 2 blocks per head + separate readout kernel, bit-identical | 13.211 ms/token; profile gdp_core 0.511 -> 0.667 |
 | near-miss combination | H3 R=1 + H2 down rpw2/R=2 | alternating A/B delta -0.066 ms/token (range -0.270 to +0.008); not kept |
+| H5 | `nano_expert_batch` up count=1 K 2->4, then K 2->1 | A/B delta +0.082 (range +0.023 to +0.152) and +0.074 (range -0.496 to +0.102); K=2 stays |
+| H6 | `quant_gemv_multi` rows-per-wave 2->4 for the seven GDP projections (19,296 rows, one launch) | A/B delta +0.115 (range +0.055 to +0.125); rpw=2 stays |
+| H7 | `nano_expert_batch` down count=1 R=1->2 alone (rows-per-wave 1) | A/B delta +0.268 (range +0.242 to +0.281) |
+| clean-baseline retest | H3 `quant_gemv_act` R=1 binary; H2 down rpw2/R=2 binary | A/B delta +0.033 (range -0.176 to +0.117) and +0.027 (range +0.012 to +0.039); both slower than the reference |
 
 All candidates passed `nano_kernel_check 5` and kept the 256-token logits SHA;
 the rejected trees are clean at the base commit.  `SWIK_ORDERED_LAUNCHES=1`
 (no any-order `Beside` launches) measured 13.422 versus 10.949 ms/token, so
 the existing overlap already saves 2.47 ms/token.
+
+A microbenchmark of the expert batch kernel with the decode shapes (ten
+single-token experts, 10.1 MB of `IQ2_S` weights) measured about 0.025-0.026
+ms per launch, or 390-410 GB/s, when launched back to back and about 0.072 ms
+(138-140 GB/s) after a 256 MB cache flush.  The per-layer expert matrices are
+only about 10-16 MB, so the kernel is bounded by the small-transfer behavior
+rather than by a format decode ceiling; changing the row loop did not change
+that.
 
 Top-only `--gpu-profile` groups for the normal path (ms/token, sum 8.838):
 `moe_expert_up` 1.274, `moe_expert_down` 1.173, `gdp_proj` 1.139,
@@ -2023,5 +2037,8 @@ bandwidth with no accounting loss.  Cold 5-86 MB matrices reached only
 in the small per-layer kernels and their reads, not one decode-ALU ceiling.
 Reaching 200 tok/s appears to need fewer weight bytes (for example the F32
 router or a smaller output-head representation), a change to the answers, or
-a different layer/round structure such as the expert-side PR.  No code change
-is included because none of the kernel-only attempts beat the noise floor.
+a different layer/round structure such as the expert-side PR.  At the
+measured ~520 GB/s effective rate the 3.095 GB/token would already be about
+5.95 ms/token before host work (an estimate, not a measured run), so 200 tok/s
+with the same answers does not look reachable on this GPU.  No code change is
+included because none of the kernel-only attempts beat the noise floor.
