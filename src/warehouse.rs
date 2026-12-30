@@ -1005,6 +1005,56 @@ fn run_one_ssd_job(
     acc.bytes += job.bytes as u64;
 }
 
+/// Threads of a bulk read, and the most experts in one.
+const BULK_READERS: usize = 8;
+const BULK_EXPERTS: usize = 256;
+
+/// Read many parts at once, for loads that are not part of a verification.
+fn read_ssd_jobs(
+    direct: Option<&File>,
+    buffered: Option<&File>,
+    jobs: &[SsdReadJob],
+) -> Result<SsdBatchResult, String> {
+    let next = AtomicUsize::new(0);
+    let scratch_bytes = jobs.iter().map(|j| j.bytes).max().unwrap_or(0) + 2 * PAGE;
+    let read = || -> SsdBatchResult {
+        let mut done = SsdBatchResult::default();
+        let mut scratch = match AlignedScratch::new(scratch_bytes) {
+            Ok(scratch) => scratch,
+            Err(e) => {
+                done.error = Some(e);
+                return done;
+            }
+        };
+        while done.error.is_none() {
+            let Some(&job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            run_one_ssd_job(direct, buffered, None, &mut scratch, job, &mut done);
+        }
+        done
+    };
+    let mut all = SsdBatchResult::default();
+    thread::scope(|s| {
+        let readers: Vec<_> = (0..BULK_READERS.min(jobs.len())).map(|_| s.spawn(read)).collect();
+        for reader in readers {
+            let Ok(done) = reader.join() else {
+                all.error = Some("SSD reader thread panicked".into());
+                continue;
+            };
+            all.reads += done.reads;
+            all.bytes += done.bytes;
+            all.buffered_reads += done.buffered_reads;
+            all.direct_fallback |= done.direct_fallback;
+            all.error = all.error.take().or(done.error);
+        }
+    });
+    match all.error.take() {
+        Some(e) => Err(e),
+        None => Ok(all),
+    }
+}
+
 /// Persistent 4-way parallel NVMe reader (main thread + 3 worker threads) plus
 /// a dedicated pinned staging buffer for uncached cold draft-only SSD misses.
 struct VerifySsdReader {
@@ -2265,35 +2315,119 @@ impl ExpertWarehouse {
         Ok(nonzero)
     }
 
+    /// Fill RAM in the given best-to-worst order, first with the experts that
+    /// are not in VRAM: those are the ones a later miss needs.  Room that is
+    /// left gets copies of the VRAM experts, taken from VRAM, so that evicting
+    /// them costs no copy.  Returns the number of experts read from the SSD.
     fn fill_ram_from_order(
         &mut self,
         order: &[usize],
         stream: Option<&GpuStream>,
     ) -> Result<usize, String> {
-        if self.cfg.dry_run {
-            return Ok(0);
-        }
         let mut protected: HashSet<usize> = HashSet::new();
+        let mut loads: Vec<(usize, RamRange)> = Vec::new();
         let mut loaded = 0usize;
         for &idx in order {
-            if self.states[idx].ram.is_some() {
-                protected.insert(idx);
+            let need = self.specs[idx].ram_bytes();
+            if need == 0 || self.states[idx].vram_slot.is_some() {
                 continue;
             }
-            let need = self.specs[idx].ram_bytes();
-            if need == 0 {
-                protected.insert(idx);
+            protected.insert(idx);
+            if self.states[idx].ram.is_some() {
                 continue;
             }
             let Some(range) = self.allocate_ram(need, &protected, stream)? else {
                 break;
             };
-            self.read_expert_into_ram(idx, range, stream)?;
-            self.states[idx].ram = Some(range);
-            protected.insert(idx);
-            loaded += 1;
+            loads.push((idx, range));
+            if loads.len() == BULK_EXPERTS {
+                loaded += loads.len();
+                self.read_experts_into_ram(std::mem::take(&mut loads))?;
+            }
         }
+        loaded += loads.len();
+        self.read_experts_into_ram(loads)?;
+
+        for &idx in order {
+            let Some(slot) = self.states[idx].vram_slot else {
+                continue;
+            };
+            let need = self.specs[idx].ram_bytes();
+            if need == 0 || self.states[idx].ram.is_some() {
+                continue;
+            }
+            let Some(range) = self.ram.try_allocate(need)? else {
+                break;
+            };
+            if self.cfg.dry_run {
+                self.stats.d2h_bytes += self.specs[idx].total_bytes() as u64;
+            } else {
+                let layer_pos = self.layer_pos[&self.specs[idx].layer];
+                self.enqueue_d2h_expert(idx, layer_pos, slot as usize, range, stream)?;
+            }
+            self.states[idx].ram = Some(range);
+        }
+        if let Some(stream) = stream {
+            stream.sync()?;
+        }
+        self.ram_victim_only.clear();
         Ok(loaded)
+    }
+
+    /// Read experts from the SSD into their freshly allocated RAM ranges,
+    /// several at a time, and mark them resident.  When a read fails all the
+    /// ranges are given back.
+    fn read_experts_into_ram(&mut self, loads: Vec<(usize, RamRange)>) -> Result<(), String> {
+        if loads.is_empty() {
+            return Ok(());
+        }
+        let mut jobs = Vec::with_capacity(loads.len() * 2);
+        for &(idx, range) in &loads {
+            let spec = &self.specs[idx];
+            if self.cfg.dry_run {
+                self.stats.ssd_reads += 2;
+                self.stats.ssd_bytes += spec.total_bytes() as u64;
+                continue;
+            }
+            let dst = self
+                .ram
+                .range_ptr_mut(range)
+                .ok_or("warehouse RAM range is not available")?;
+            for (part, at) in [(&spec.up, 0), (&spec.down, spec.ram_down_offset())] {
+                jobs.push(SsdReadJob {
+                    file_offset: part.file_offset,
+                    bytes: part.bytes,
+                    // SAFETY: both parts lie inside the expert's own range.
+                    dst: unsafe { dst.add(at) },
+                });
+            }
+        }
+        let start = Instant::now();
+        let read = read_ssd_jobs(
+            self.direct_file.as_ref(),
+            self.buffered_file.as_ref(),
+            &jobs,
+        );
+        self.stats.ssd_read_s += start.elapsed().as_secs_f64();
+        match read {
+            Ok(done) => {
+                self.stats.ssd_reads += done.reads;
+                self.stats.ssd_bytes += done.bytes;
+                self.stats.buffered_reads += done.buffered_reads;
+                self.stats.direct_io_fallback |= done.direct_fallback;
+            }
+            Err(e) => {
+                for (_, range) in loads {
+                    self.ram.free(range);
+                }
+                return Err(e);
+            }
+        }
+        for (idx, range) in loads {
+            self.states[idx].ram = Some(range);
+        }
+        self.ram_victim_only.clear();
+        Ok(())
     }
 
     /// Replan all VRAM placements after a prompt from the counts observed so
@@ -4838,6 +4972,34 @@ impl ExpertWarehouse {
         let mut protected_ram: HashSet<usize> = selected_set.clone();
         let mut queued_gpu_work = false;
 
+        // Many SSD misses, as in a prompt chunk or a refill: read them
+        // together.  What RAM has no room for is read one by one below.
+        let cold: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let st = &self.states[i];
+                st.vram_slot.is_none() && st.ram.is_none() && self.specs[i].ram_bytes() > 0
+            })
+            .collect();
+        if cold.len() > 1 && !self.cfg.dry_run {
+            if let Some(stream) = stream {
+                // Copies may still be reading the ranges freed here.
+                stream.sync()?;
+            }
+            for part in cold.chunks(BULK_EXPERTS) {
+                let mut loads = Vec::with_capacity(part.len());
+                for &idx in part {
+                    let need = self.specs[idx].ram_bytes();
+                    match self.allocate_ram(need, &protected_ram, stream)? {
+                        Some(range) => loads.push((idx, range)),
+                        None => break,
+                    }
+                }
+                self.read_experts_into_ram(loads)?;
+            }
+        }
+
         for &new_idx in &selected {
             if self.states[new_idx].vram_slot.is_some() {
                 if record_stats {
@@ -5797,6 +5959,33 @@ mod tests {
         wh.ensure_experts_verify_ram(0, &[3, 4], &[], &misses, 1 << 40, 4 << 20, 0, None)
             .unwrap_err();
         assert_eq!(wh.is_vram_resident(0, 3), Some(true));
+        assert_consistent(&wh, None);
+    }
+
+    #[test]
+    fn ram_is_filled_with_what_vram_lacks_first() {
+        // 16 experts of 2 MiB, 8 VRAM slots, and RAM for 10 of them.
+        let mut wh = small_model(20 << 20);
+        let fits = wh.ram.limit / wh.specs[0].ram_bytes() as u64;
+        assert_eq!(fits, 10);
+        wh.replan_after_prompt(None).unwrap();
+        let state = |wh: &ExpertWarehouse, i: usize| {
+            (wh.states[i].vram_slot.is_some(), wh.states[i].ram.is_some())
+        };
+        let count = |wh: &ExpertWarehouse, want| (0..16).filter(|&i| state(wh, i) == want).count();
+        assert_eq!(count(&wh, (false, false)), 0, "experts left on the SSD");
+        assert_eq!(count(&wh, (false, true)), 8);
+        assert_eq!(count(&wh, (true, true)), 2);
+        assert_consistent(&wh, None);
+        // From here on no miss reads the SSD, whatever is asked for.
+        let reads = wh.stats.ssd_reads;
+        for round in 0..20u32 {
+            for layer in 0..2 {
+                let ids: Vec<u32> = (0..3).map(|k| (round * 3 + k * 5 + layer) % 8).collect();
+                wh.ensure_experts(layer, &ids, None).unwrap();
+            }
+        }
+        assert_eq!(wh.stats.ssd_reads, reads);
         assert_consistent(&wh, None);
     }
 

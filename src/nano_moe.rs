@@ -897,8 +897,10 @@ impl NanoMoeModel {
                 actual_slots
             );
         }
+        let mut placed = warehouse.config().counts.as_ref().is_some_and(|cc| !cc.warm_start);
         if let Some(cc) = warehouse.config().counts.clone() {
             let loaded = warehouse.warm_start(Some(stream))?;
+            placed |= loaded > 0;
             if loaded > 0 {
                 if cc.warm_start {
                     eprintln!(
@@ -910,6 +912,11 @@ impl NanoMoeModel {
                     );
                 }
             }
+        }
+        if !placed && !preload && warehouse.config().ram_limit_bytes > 0 {
+            // Nothing says which experts matter, but any that is in VRAM or
+            // RAM saves the first answer an SSD read.
+            warehouse.replan_after_prompt(Some(stream))?;
         }
         if preload {
             let loaded = warehouse.preload_all_to_ram(Some(stream))?;
