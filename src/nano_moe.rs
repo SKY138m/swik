@@ -586,6 +586,8 @@ pub struct NanoMoeModel {
     verify: Option<VerifyRuntime>,
     /// Batch size the next `VerifyRuntime` is allocated for.
     verify_tokens: usize,
+    /// Verification skips missed experts below this weight share (0 = off).
+    pub verify_skip_share: f32,
     /// Maximum expert slot stride across MoE layers, for lazy verify scratch.
     verify_scratch_stride: usize,
 }
@@ -1023,6 +1025,7 @@ impl NanoMoeModel {
             verify: None,
             verify_scratch_stride,
             verify_tokens: 8,
+            verify_skip_share: 0.0,
         })
     }
 
@@ -2713,6 +2716,13 @@ impl NanoMoeModel {
                 self.verify_scratch_stride,
                 stream,
             )?);
+            if self.verify_skip_share > 0.0 {
+                // A skipped expert's row is multiplied by zero, so it must hold
+                // a finite number even before its first use.
+                let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+                let len = v.down_out_dev.len();
+                gpu::nano_moe_zero_f32(&mut v.down_out_dev, len, Some(stream))?;
+            }
         }
         Ok(())
     }
@@ -2956,7 +2966,7 @@ impl NanoMoeModel {
             tm.router_s += t_rwait.elapsed().as_secs_f64();
         }
 
-        let groups = {
+        let mut groups = {
             let v = self.verify.as_ref().unwrap();
             let ids: &[u32] = unsafe {
                 std::slice::from_raw_parts(
@@ -2992,6 +3002,11 @@ impl NanoMoeModel {
                     .unwrap_or(false)
             },
         );
+        let miss = if self.verify_skip_share > 0.0 {
+            miss.without_light_items(&mut groups.combine_weights, used, self.verify_skip_share)
+        } else {
+            miss
+        };
 
         let verify_cap = self.verify_tokens * used;
         let stride_bytes = verify_cap * 4;
@@ -4067,6 +4082,54 @@ struct VerifyGroupSubset {
 }
 
 impl VerifyGroupSubset {
+    /// Remove items whose share of their token's weight is below `min_share`
+    /// and give their weight to the token's other experts.
+    fn without_light_items(
+        &self,
+        weights: &mut [f32],
+        used: usize,
+        min_share: f32,
+    ) -> VerifyGroupSubset {
+        let totals: Vec<f32> = weights.chunks(used).map(|w| w.iter().sum()).collect();
+        let light: Vec<bool> = self
+            .item_out_slot
+            .iter()
+            .map(|&s| weights[s as usize] < min_share * totals[s as usize / used])
+            .collect();
+        for (&slot, _) in self.item_out_slot.iter().zip(&light).filter(|(_, l)| **l) {
+            weights[slot as usize] = 0.0;
+        }
+        for (w, &total) in weights.chunks_mut(used).zip(&totals) {
+            let left: f32 = w.iter().sum();
+            if left > 0.0 && left != total {
+                w.iter_mut().for_each(|w| *w *= total / left);
+            }
+        }
+        let mut out = VerifyGroupSubset {
+            group_expert_ids: Vec::new(),
+            group_offsets: Vec::new(),
+            group_counts: Vec::new(),
+            item_token: Vec::new(),
+            item_out_slot: Vec::new(),
+        };
+        for (g, &eid) in self.group_expert_ids.iter().enumerate() {
+            let first = self.group_offsets[g] as usize;
+            let start = out.item_token.len();
+            for i in first..first + self.group_counts[g] as usize {
+                if !light[i] {
+                    out.item_token.push(self.item_token[i]);
+                    out.item_out_slot.push(self.item_out_slot[i]);
+                }
+            }
+            if out.item_token.len() > start {
+                out.group_expert_ids.push(eid);
+                out.group_offsets.push(start as u32);
+                out.group_counts.push((out.item_token.len() - start) as u32);
+            }
+        }
+        out
+    }
+
     /// Split into parts of at most `max_groups` experts.  An empty subset
     /// gives one empty part.
     fn passes(&self, max_groups: usize) -> Vec<VerifyGroupSubset> {
@@ -4228,6 +4291,26 @@ fn group_verify_experts(
 #[cfg(test)]
 mod verify_group_tests {
     use super::*;
+
+    #[test]
+    fn light_misses_are_skipped_and_their_weight_shared() {
+        // Two tokens with four experts each; slots 1, 3, 4 and 7 are misses.
+        let mut w = [0.50, 0.04, 0.40, 0.06, 0.8, 0.8, 0.3, 0.1];
+        let miss = VerifyGroupSubset {
+            group_expert_ids: vec![4, 7, 9],
+            group_offsets: vec![0, 1, 3],
+            group_counts: vec![1, 2, 1],
+            item_token: vec![0, 0, 1, 1],
+            item_out_slot: vec![1, 3, 4, 7],
+        };
+        let kept = miss.without_light_items(&mut w, 4, 0.055);
+        assert_eq!(kept.group_expert_ids, [7]);
+        assert_eq!((&kept.group_offsets[..], &kept.group_counts[..]), (&[0][..], &[2][..]));
+        assert_eq!((&kept.item_token[..], &kept.item_out_slot[..]), (&[0, 1][..], &[3, 4][..]));
+        assert_eq!((w[1], w[7]), (0.0, 0.0));
+        assert!((w[..4].iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((w[4..].iter().sum::<f32>() - 2.0).abs() < 1e-6);
+    }
 
     #[test]
     fn miss_passes_cover_every_item_once() {

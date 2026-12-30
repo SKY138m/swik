@@ -9,7 +9,9 @@ pub const SPEC_USAGE: &str = "\
        --mtp-copy-resume           Continue a copied passage after a small edit in it\n\
        --mtp-extend <N>            Lengthen an MTP draft with earlier text once N tokens match (3..16)\n\
        --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost\n\
-       --mtp-prefetch              Read predicted experts from the SSD while drafting";
+       --mtp-prefetch              Read predicted experts from the SSD while drafting\n\
+       --mtp-skip-miss <F>         Skip experts outside VRAM whose weight share is below F\n\
+                                   (0.01..0.09; may change the output)";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
@@ -26,10 +28,19 @@ pub struct SpecOptions {
     pub wide: usize,
     /// Read the experts that drafted tokens used before from the SSD early.
     pub prefetch: bool,
+    /// Weight share below which a missed expert is skipped; 0 is off.
+    pub skip_miss: f32,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
     raw.parse::<usize>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("invalid {flag}: {raw} (use {min}..{max})"))
+}
+
+fn decimal(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, String> {
+    raw.parse::<f32>()
         .ok()
         .filter(|n| (min..=max).contains(n))
         .ok_or_else(|| format!("invalid {flag}: {raw} (use {min}..{max})"))
@@ -50,6 +61,7 @@ impl SpecOptions {
             "--mtp-extend" => self.extend = number(flag, &value()?, 3, 16)?,
             "--mtp-wide" => self.wide = number(flag, &value()?, 4, 7)?,
             "--mtp-prefetch" => self.prefetch = true,
+            "--mtp-skip-miss" => self.skip_miss = decimal(flag, &value()?, 0.01, 0.09)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -305,6 +317,9 @@ mod tests {
     fn switches_combine() {
         let o = parse(&["--mtp-batch-kv", "--mtp-long-copy", "15"]).unwrap();
         assert!(o.batch_kv && o.long_copy == 15);
+        assert_eq!(parse(&["--mtp-skip-miss", "0.05"]).unwrap().skip_miss, 0.05);
+        assert!(parse(&["--mtp-skip-miss", "0.5"]).is_err());
+        assert!(parse(&["--mtp-skip-miss", "NaN"]).is_err());
     }
 
     #[test]

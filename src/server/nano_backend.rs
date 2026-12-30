@@ -126,6 +126,7 @@ impl NanoChatBackend {
             &stream,
         )?;
         configure_cpu_experts(cfg, &mut model, &stream)?;
+        model.moe.verify_skip_share = cfg.spec.opts.skip_miss;
         if cfg.spec.opts.prefetch {
             model.moe.warehouse.enable_read_ahead()?;
         }

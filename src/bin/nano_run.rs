@@ -953,6 +953,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         &stream,
     )?;
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
+    model.moe.verify_skip_share = spec_config.opts.skip_miss;
     if spec_config.opts.prefetch {
         model.moe.warehouse.enable_read_ahead()?;
     }
