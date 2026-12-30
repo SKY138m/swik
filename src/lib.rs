@@ -27,6 +27,8 @@ pub mod nano_mtp;
 pub mod nano_profile;
 #[cfg(feature = "hip")]
 pub mod nano_sparse;
+#[cfg(feature = "hip")]
+pub mod nano_spec;
 pub mod platform;
 #[cfg(feature = "hip")]
 pub mod probe;

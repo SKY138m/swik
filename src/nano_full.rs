@@ -141,6 +141,9 @@ pub struct FullStep {
     pub timings: FullTimings,
 }
 
+/// Most tokens one speculative verification can take.
+pub const VERIFY_MAX_TOKENS: usize = 8;
+
 /// Tentative result of a verification batch.  The real GDP state and
 /// model position have not advanced yet; call [`NanoFullModel::commit_verify`]
 /// with the accepted prefix, or drop it and roll the sparse caches back.
@@ -159,6 +162,8 @@ struct FullVerifyRuntime {
     streams_pinned: HostPinnedBuf,
     hidden_pinned: HostPinnedBuf,
     argmax_pinned: HostPinnedBuf,
+    /// Verified logits, allocated by the first call that needs them.
+    logits_pinned: Option<HostPinnedBuf>,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -1071,7 +1076,43 @@ impl NanoFullModel {
         tokens: &[u32],
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, true, false, stream)
+        let mut plan = self.forward_verify_impl(tokens, true, false, stream)?;
+        let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
+        for row in 0..tokens.len() {
+            logits.extend_from_slice(self.verify_logits(&plan, row)?);
+        }
+        plan.logits = logits;
+        Ok(plan)
+    }
+
+    /// Speculative verification for sampled decoding.  The logits stay in a
+    /// pinned host buffer; read them with [`Self::verify_logits`] before the
+    /// next verification.
+    pub fn forward_verify_sampled(
+        &mut self,
+        tokens: &[u32],
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        self.forward_verify_impl(tokens, true, timing, stream)
+    }
+
+    /// Logits of one row of the latest verification that kept them.
+    pub fn verify_logits(&self, plan: &FullVerifyPlan, row: usize) -> Result<&[f32], String> {
+        let host = self
+            .verify_rt
+            .as_ref()
+            .and_then(|rt| rt.logits_pinned.as_ref())
+            .ok_or("verification kept no logits")?;
+        if row >= plan.tokens {
+            return Err(format!("verify row {row} is outside {} rows", plan.tokens));
+        }
+        let n = self.cfg.n_vocab;
+        // SAFETY: the buffer holds VERIFY_MAX_TOKENS rows of `n` floats, and
+        // the verification synchronized its copy before returning.
+        Ok(unsafe {
+            std::slice::from_raw_parts((host.as_ptr() as *const f32).add(row * n), n)
+        })
     }
 
     /// Fast speculative verification for greedy decoding: skips copying the
@@ -1094,9 +1135,9 @@ impl NanoFullModel {
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let n_tokens = tokens.len();
-        if n_tokens == 0 || n_tokens > 8 {
+        if n_tokens == 0 || n_tokens > VERIFY_MAX_TOKENS {
             return Err(format!(
-                "forward_verify expects 1..=8 tokens, got {n_tokens}"
+                "forward_verify expects 1..={VERIFY_MAX_TOKENS} tokens, got {n_tokens}"
             ));
         }
         let cfg = self.cfg.clone();
@@ -1124,17 +1165,31 @@ impl NanoFullModel {
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
-                argmax_dev: DeviceBuf::<i32>::alloc(8)?,
+                argmax_dev: DeviceBuf::<i32>::alloc(VERIFY_MAX_TOKENS)?,
                 streams_pinned: HostPinnedBuf::alloc(
-                    8 * n_stream * n_embd * std::mem::size_of::<f32>(),
+                    VERIFY_MAX_TOKENS * n_stream * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
                 hidden_pinned: HostPinnedBuf::alloc(
-                    8 * n_embd * std::mem::size_of::<f32>(),
+                    VERIFY_MAX_TOKENS * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
-                argmax_pinned: HostPinnedBuf::alloc(8 * std::mem::size_of::<i32>(), false)?,
+                argmax_pinned: HostPinnedBuf::alloc(
+                    VERIFY_MAX_TOKENS * std::mem::size_of::<i32>(),
+                    false,
+                )?,
+                logits_pinned: None,
             });
+        }
+
+        if want_logits {
+            let rt = self.verify_rt.as_mut().unwrap();
+            if rt.logits_pinned.is_none() {
+                rt.logits_pinned = Some(HostPinnedBuf::alloc(
+                    VERIFY_MAX_TOKENS * cfg.n_vocab * std::mem::size_of::<f32>(),
+                    false,
+                )?);
+            }
         }
 
         let result = (|| -> Result<FullVerifyPlan, String> {
@@ -1298,6 +1353,15 @@ impl NanoFullModel {
                 n_tokens * std::mem::size_of::<i32>(),
                 Some(stream),
             )?;
+            if want_logits {
+                let host = vrt.logits_pinned.as_mut().unwrap();
+                gpu::memcpy_d2h_async(
+                    host.as_mut_ptr() as *mut std::ffi::c_void,
+                    logits_dev.device_ptr(),
+                    n_tokens * cfg.n_vocab * std::mem::size_of::<f32>(),
+                    Some(stream),
+                )?;
+            }
             stream.sync()?;
             let hidden: Vec<f32> = unsafe {
                 std::slice::from_raw_parts(
@@ -1315,11 +1379,6 @@ impl NanoFullModel {
             .iter()
             .map(|&id| id as u32)
             .collect();
-            let logits = if want_logits {
-                logits_dev.to_vec(Some(stream))?
-            } else {
-                Vec::new()
-            };
             if timing {
                 timings.output_s += t_out.elapsed().as_secs_f64();
             }
@@ -1340,7 +1399,7 @@ impl NanoFullModel {
             Ok(FullVerifyPlan {
                 tokens: n_tokens,
                 hidden,
-                logits,
+                logits: Vec::new(),
                 argmax_ids,
                 start_pos,
                 timings,

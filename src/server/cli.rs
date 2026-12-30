@@ -44,7 +44,8 @@ pub struct ServeArgs {
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
     pub mtp_model: Option<PathBuf>,
-    pub mtp_draft: usize,
+    /// Draft width 1..=3, 0 for no drafting, or `None` to choose per round.
+    pub mtp_draft: Option<usize>,
     pub mtp_experts: usize,
     pub mtp_counts: Option<PathBuf>,
     pub mtp_expert_ids: Option<Vec<u32>>,
@@ -52,6 +53,10 @@ pub struct ServeArgs {
     pub mtp_prefill: usize,
     pub mtp_own_head: bool,
     pub mtp_suffix: bool,
+    pub mtp_suffix_only: bool,
+    pub mtp_suffix_min: usize,
+    pub mtp_suffix_key: usize,
+    pub mtp_debug: bool,
 }
 
 impl Default for ServeArgs {
@@ -85,14 +90,18 @@ impl Default for ServeArgs {
             default_counts: None,
             warm_start: true,
             mtp_model: None,
-            mtp_draft: 2,
-            mtp_experts: 128,
+            mtp_draft: None,
+            mtp_experts: 512,
             mtp_counts: None,
             mtp_expert_ids: None,
-            mtp_kv: 512,
-            mtp_prefill: 128,
+            mtp_kv: 4096,
+            mtp_prefill: 2048,
             mtp_own_head: false,
             mtp_suffix: true,
+            mtp_suffix_only: false,
+            mtp_suffix_min: 0,
+            mtp_suffix_key: 8,
+            mtp_debug: false,
         }
     }
 }
@@ -134,15 +143,22 @@ pub fn usage() -> &'static str {
        --counts-file <path>        Persist expert usage counts\n\
        --default-counts <path>     Warm-start counts fallback\n\
        --no-warm-start             Ignore persisted counts on startup\n\
-       --mtp-model <path.gguf>     Optional MTP draft GGUF (used on greedy requests)\n\
-       --mtp-draft <0..3>          MTP draft width (default: 2)\n\
-       --mtp-experts <N>           Resident MTP experts (default: 128)\n\
-       --mtp-counts <path>         MTP calibration counts JSON\n\
+       --mtp-model <path.gguf>     MTP draft GGUF; enables speculative decoding\n\
+       --mtp-auto                  Choose the draft width per round and turn MTP off when it is\n\
+                                   slower than ordinary decoding (default)\n\
+       --mtp-draft <0..3|auto>     Fixed draft width; 0 disables drafting (default: auto)\n\
+       --mtp-experts <N>           Resident MTP experts; steps down to 256/128 when VRAM is short\n\
+                                   (default: 512, all of them)\n\
+       --mtp-counts <path>         MTP calibration counts JSON for a reduced expert set\n\
        --mtp-expert-ids <a,b,...>  Explicit resident MTP expert IDs\n\
-       --mtp-kv <N>                Rolling MTP KV window (default: 512)\n\
-       --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 128)\n\
+       --mtp-kv <N>                Rolling MTP KV window (default: 4096)\n\
+       --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
        --mtp-own-head              Use MTP file's own embedding/output head\n\
-       --no-mtp-suffix             Disable CPU suffix drafter shortcut"
+       --no-mtp-suffix             Disable CPU suffix drafter shortcut\n\
+       --mtp-suffix-only           Draft only with the CPU suffix drafter\n\
+       --mtp-suffix-min <N>        Shortest suffix draft (default: 0 = the draft width)\n\
+       --mtp-suffix-key <N>        Tokens that must match for a suffix draft (default: 8)\n\
+       --mtp-debug                 Print one line per draft round"
 }
 
 pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
@@ -266,11 +282,20 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--default-counts" => cfg.default_counts = Some(PathBuf::from(next(&mut i, arg)?)),
             "--no-warm-start" => cfg.warm_start = false,
             "--mtp-model" => cfg.mtp_model = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--mtp-auto" => cfg.mtp_draft = None,
             "--mtp-draft" => {
                 let raw = next(&mut i, arg)?;
-                cfg.mtp_draft = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --mtp-draft: {raw}"))?;
+                cfg.mtp_draft = match raw.as_str() {
+                    "auto" => None,
+                    _ => Some(
+                        raw.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n <= 3)
+                            .ok_or_else(|| {
+                                format!("invalid --mtp-draft: {raw} (use 0..3 or auto)")
+                            })?,
+                    ),
+                };
             }
             "--mtp-experts" => {
                 let raw = next(&mut i, arg)?;
@@ -306,12 +331,31 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             }
             "--mtp-own-head" => cfg.mtp_own_head = true,
             "--no-mtp-suffix" => cfg.mtp_suffix = false,
+            "--mtp-suffix-only" => cfg.mtp_suffix_only = true,
+            "--mtp-suffix-min" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_suffix_min = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --mtp-suffix-min: {raw}"))?;
+            }
+            "--mtp-suffix-key" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_suffix_key = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (2..=64).contains(n))
+                    .ok_or_else(|| format!("invalid --mtp-suffix-key: {raw} (use 2..64)"))?;
+            }
+            "--mtp-debug" => cfg.mtp_debug = true,
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
     }
 
     cfg.sampling.validate()?;
+    if cfg.mtp_suffix_only && !cfg.mtp_suffix {
+        return Err("give only one of --mtp-suffix-only and --no-mtp-suffix".into());
+    }
     if !cfg.fake && cfg.model.is_none() {
         return Err("provide `--model <path.gguf>` or `--fake`".into());
     }
@@ -346,6 +390,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     } else {
         #[cfg(feature = "hip")]
         {
+            use crate::nano_spec::{SpecConfig, MAX_SPEC_WIDTH};
             use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
             use crate::warehouse::ReplacePolicy;
 
@@ -375,14 +420,23 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 default_counts: cfg.default_counts.clone(),
                 warm_start: cfg.warm_start,
                 mtp_model: cfg.mtp_model.clone(),
-                mtp_draft: cfg.mtp_draft,
+                mtp_enabled: cfg.mtp_draft != Some(0),
+                spec: SpecConfig {
+                    auto: cfg.mtp_draft.is_none(),
+                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    suffix_only: cfg.mtp_suffix_only,
+                    suffix_min: cfg.mtp_suffix_min,
+                    suffix_key: cfg.mtp_suffix_key,
+                    debug: cfg.mtp_debug,
+                    timing: false,
+                },
                 mtp_experts: cfg.mtp_experts,
                 mtp_counts: cfg.mtp_counts.clone(),
                 mtp_expert_ids: cfg.mtp_expert_ids.clone(),
                 mtp_kv: cfg.mtp_kv,
                 mtp_prefill: cfg.mtp_prefill,
                 mtp_own_head: cfg.mtp_own_head,
-                mtp_suffix: cfg.mtp_suffix,
                 default_sampling: cfg.sampling,
                 default_reasoning_effort: cfg.reasoning_effort,
             };
@@ -456,6 +510,30 @@ mod tests {
         assert!((parsed.sampling.min_p - 0.01).abs() < 1e-6);
         assert_eq!(parsed.sampling.top_p, 0.95);
         assert_eq!(parsed.sampling.top_k, 40);
+    }
+
+    fn parse(args: &[&str]) -> Result<ServeArgs, String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_serve_args(&args)
+    }
+
+    #[test]
+    fn mtp_defaults_match_nano_run_auto() {
+        let cfg = parse(&["--fake"]).unwrap();
+        assert_eq!(cfg.mtp_draft, None);
+        assert_eq!((cfg.mtp_experts, cfg.mtp_kv, cfg.mtp_prefill), (512, 4096, 2048));
+        assert!(cfg.mtp_suffix);
+    }
+
+    #[test]
+    fn parses_mtp_draft_widths() {
+        let draft = |v: &str| parse(&["--fake", "--mtp-draft", v]).map(|c| c.mtp_draft);
+        assert_eq!(draft("auto"), Ok(None));
+        assert_eq!(draft("0"), Ok(Some(0)));
+        assert_eq!(draft("3"), Ok(Some(3)));
+        assert!(draft("4").is_err());
+        assert!(draft("x").is_err());
+        assert!(parse(&["--fake", "--mtp-suffix-only", "--no-mtp-suffix"]).is_err());
     }
 
     #[test]
