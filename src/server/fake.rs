@@ -18,7 +18,7 @@ use crate::server::engine::{
     BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
 };
 use crate::server::parser::ControlTokenIds;
-use crate::server::template::ReasoningEffort;
+use crate::server::template::{ChatPrompt, ReasoningEffort};
 use crate::tokenizer::Tokenizer;
 
 /// Build a byte-level `Tokenizer` containing all Mistral 5 Nano special tokens
@@ -191,8 +191,8 @@ impl ChatBackend for FakeChatBackend {
         self.info.clone()
     }
 
-    fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String> {
-        Ok(self.tokenizer.encode(prompt, Some(add_bos)))
+    fn tokenize(&self, prompt: &ChatPrompt, add_bos: bool) -> Result<Vec<usize>, String> {
+        Ok(prompt.encode(&self.tokenizer, add_bos))
     }
 
     fn control_token_ids(&self) -> ControlTokenIds {
@@ -475,7 +475,7 @@ mod tests {
             },
         );
         let prompt = r#"[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hello[/INST]"#;
-        let prompt_tokens = direct.tokenize(prompt, true).unwrap();
+        let prompt_tokens = direct.tokenizer().encode(prompt, Some(true));
         let mut direct_bytes = Vec::new();
         let cancel = AtomicBool::new(false);
         direct

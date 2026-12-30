@@ -11,8 +11,12 @@
 //! - `[TOOL_CALLS]<name>[ARGS]<arguments>` + `</s>` for assistant turns
 //! - `[TOOL_RESULTS]...[/TOOL_RESULTS]` ordered by preceding assistant `tool_calls` IDs
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::tokenizer::Tokenizer;
 
 /// Normalized conversation role (protocol-independent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,23 +191,88 @@ pub struct RenderOptions {
     pub tools: Vec<ToolDefinition>,
     pub tool_choice: ToolChoice,
     pub response_format: Option<ResponseFormat>,
-    /// Include literal `<s>` at the start of the rendered string. Keep `false`
-    /// when encoding with a tokenizer whose `add_bos` is enabled (matching
-    /// `nano_run`), or `true` when encoding with `add_bos = Some(false)`.
+    /// Start the prompt with `<s>`. Keep `false` when encoding with `add_bos`
+    /// (matching `nano_run`), or it appears twice.
     pub include_bos: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    /// Control tag written by the template itself.
+    Control(&'static str),
+    /// Everything else, including all text that comes from the request.
+    Text(String),
+}
+
+/// Rendered prompt that remembers which tags the template wrote.
+///
+/// A file or message may spell `</s>` or `[/INST]`. In one flat string that
+/// looks the same as the template's own tag, and encoding it would let the text
+/// end its turn or start a new one. `Display` gives that flat string, for
+/// logging and comparison only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatPrompt {
+    segments: Vec<Segment>,
+}
+
+impl ChatPrompt {
+    fn control(&mut self, tag: &'static str) {
+        self.segments.push(Segment::Control(tag));
+    }
+
+    /// Buffer for text after the last control tag. Text is never split between
+    /// tags, so BPE sees the same pieces as in the flat string.
+    fn text(&mut self) -> &mut String {
+        if !matches!(self.segments.last(), Some(Segment::Text(_))) {
+            self.segments.push(Segment::Text(String::new()));
+        }
+        match self.segments.last_mut() {
+            Some(Segment::Text(text)) => text,
+            _ => unreachable!("a text segment was just pushed"),
+        }
+    }
+
+    /// Token ids of the prompt; only the template's tags become control tokens.
+    pub fn encode(&self, tokenizer: &Tokenizer, add_bos: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        if add_bos {
+            out.extend(tokenizer.bos_id);
+        }
+        for segment in &self.segments {
+            out.extend(match segment {
+                Segment::Control(tag) => tokenizer.encode(tag, Some(false)),
+                Segment::Text(text) => tokenizer.encode_text(text),
+            });
+        }
+        out
+    }
+}
+
+impl fmt::Display for ChatPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.segments.iter().try_for_each(|segment| {
+            f.write_str(match segment {
+                Segment::Control(tag) => tag,
+                Segment::Text(text) => text,
+            })
+        })
+    }
+}
+
 /// Render a conversation using Mistral 5 Nano's GGUF chat template.
-pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Result<String, String> {
+pub fn render_nano_chat(
+    messages: &[ChatMessage],
+    opts: &RenderOptions,
+) -> Result<ChatPrompt, String> {
     if messages.is_empty() {
         return Err("messages must not be empty".into());
     }
 
     let effective_tools = select_tools(&opts.tools, &opts.tool_choice)?;
 
-    let mut out = String::with_capacity(256);
+    let mut out = ChatPrompt::default();
     if opts.include_bos {
-        out.push_str("<s>");
+        out.control("<s>");
     }
 
     let mut first_user = true;
@@ -220,9 +289,9 @@ pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Resul
 
         match msg.role {
             Role::System => {
-                out.push_str("[SYSTEM_PROMPT]");
+                out.control("[SYSTEM_PROMPT]");
                 write_content(msg, &mut has_text, &mut out)?;
-                out.push_str("[/SYSTEM_PROMPT]");
+                out.control("[/SYSTEM_PROMPT]");
             }
             Role::User => {
                 if first_user {
@@ -230,19 +299,19 @@ pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Resul
                     write_tools_and_settings(&effective_tools, opts, &mut out);
                 }
                 if first {
-                    out.push_str("[INST]");
+                    out.control("[INST]");
                 }
                 write_content(msg, &mut has_text, &mut out)?;
                 if last {
-                    out.push_str("[/INST]");
+                    out.control("[/INST]");
                 }
             }
             Role::Assistant => {
                 if let Some(ref rc) = msg.reasoning_content {
                     if !rc.is_empty() {
-                        out.push_str("[THINK]");
-                        out.push_str(rc);
-                        out.push_str("[/THINK]");
+                        out.control("[THINK]");
+                        out.text().push_str(rc);
+                        out.control("[/THINK]");
                         has_text = false;
                     }
                 }
@@ -253,23 +322,23 @@ pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Resul
                 pending_calls.extend(msg.tool_calls.iter().cloned());
                 if last {
                     for call in &pending_calls {
-                        out.push_str("[TOOL_CALLS]");
-                        out.push_str(&call.function.name);
-                        out.push_str("[ARGS]");
+                        out.control("[TOOL_CALLS]");
+                        out.text().push_str(&call.function.name);
+                        out.control("[ARGS]");
                         match &call.function.arguments {
                             Value::String(s) => {
                                 if s.is_empty() {
-                                    out.push_str("{}");
+                                    out.text().push_str("{}");
                                 } else {
-                                    out.push_str(s);
+                                    out.text().push_str(s);
                                 }
                             }
-                            Value::Null => out.push_str("{}"),
-                            other => format_jinja_json(other, &mut out),
+                            Value::Null => out.text().push_str("{}"),
+                            other => format_jinja_json(other, out.text()),
                         }
                     }
                     if !msg.prefix {
-                        out.push_str("</s>");
+                        out.control("</s>");
                     }
                 }
             }
@@ -284,10 +353,10 @@ pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Resul
                     for id in &call_ids {
                         for res in &pending_results {
                             if res.tool_call_id.as_deref() == Some(*id) {
-                                out.push_str("[TOOL_RESULTS]");
+                                out.control("[TOOL_RESULTS]");
                                 let mut res_text = false;
                                 write_content(res, &mut res_text, &mut out)?;
-                                out.push_str("[/TOOL_RESULTS]");
+                                out.control("[/TOOL_RESULTS]");
                             }
                         }
                     }
@@ -297,10 +366,10 @@ pub fn render_nano_chat(messages: &[ChatMessage], opts: &RenderOptions) -> Resul
                             .as_deref()
                             .is_some_and(|tid| call_ids.contains(&tid));
                         if !matched {
-                            out.push_str("[TOOL_RESULTS]");
+                            out.control("[TOOL_RESULTS]");
                             let mut res_text = false;
                             write_content(res, &mut res_text, &mut out)?;
-                            out.push_str("[/TOOL_RESULTS]");
+                            out.control("[/TOOL_RESULTS]");
                         }
                     }
                     pending_results.clear();
@@ -344,13 +413,14 @@ fn select_tools<'a>(
 fn write_tools_and_settings(
     tools: &[&ToolDefinition],
     opts: &RenderOptions,
-    out: &mut String,
+    out: &mut ChatPrompt,
 ) {
     if !tools.is_empty() {
-        out.push_str("[AVAILABLE_TOOLS][");
+        out.control("[AVAILABLE_TOOLS]");
+        out.text().push('[');
         for (i, tool) in tools.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.text().push_str(", ");
             }
             let fn_spec = &tool.function;
             let params = if fn_spec.parameters.is_null() {
@@ -360,43 +430,46 @@ fn write_tools_and_settings(
             };
             // Match exact GGUF template key order:
             // {"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}
-            out.push_str("{\"type\": \"function\", \"function\": {\"name\": ");
-            push_json_string(&fn_spec.name, out);
-            out.push_str(", \"description\": ");
-            push_json_string(&fn_spec.description, out);
-            out.push_str(", \"parameters\": ");
-            format_jinja_json(&params, out);
-            out.push_str("}}");
+            out.text().push_str("{\"type\": \"function\", \"function\": {\"name\": ");
+            push_json_string(&fn_spec.name, out.text());
+            out.text().push_str(", \"description\": ");
+            push_json_string(&fn_spec.description, out.text());
+            out.text().push_str(", \"parameters\": ");
+            format_jinja_json(&params, out.text());
+            out.text().push_str("}}");
         }
-        out.push_str("][/AVAILABLE_TOOLS]");
+        out.text().push(']');
+        out.control("[/AVAILABLE_TOOLS]");
     }
 
-    out.push_str("[MODEL_SETTINGS]{");
+    out.control("[MODEL_SETTINGS]");
+    out.text().push('{');
     if let Some(ResponseFormat::JsonSchema(schema)) = &opts.response_format {
-        out.push_str("\"json_schema\": ");
-        format_jinja_json(schema, out);
-        out.push_str(", ");
+        out.text().push_str("\"json_schema\": ");
+        format_jinja_json(schema, out.text());
+        out.text().push_str(", ");
     }
-    out.push_str("\"reasoning_effort\": ");
-    push_json_string(opts.reasoning_effort.as_str(), out);
-    out.push_str("}[/MODEL_SETTINGS]");
+    out.text().push_str("\"reasoning_effort\": ");
+    push_json_string(opts.reasoning_effort.as_str(), out.text());
+    out.text().push('}');
+    out.control("[/MODEL_SETTINGS]");
 }
 
-fn write_content(msg: &ChatMessage, has_text: &mut bool, out: &mut String) -> Result<(), String> {
+fn write_content(msg: &ChatMessage, has_text: &mut bool, out: &mut ChatPrompt) -> Result<(), String> {
     let mut sep = if *has_text { "\n\n" } else { "" };
     for part in &msg.content {
         match part {
             ContentPart::Text(text) => {
                 if !text.is_empty() {
-                    out.push_str(sep);
-                    out.push_str(text);
+                    out.text().push_str(sep);
+                    out.text().push_str(text);
                     sep = "";
                     *has_text = true;
                 }
             }
             ContentPart::Image => {
                 if matches!(msg.role, Role::User | Role::Tool) {
-                    out.push_str("[IMG]");
+                    out.control("[IMG]");
                     sep = "";
                     *has_text = false;
                 } else {
@@ -405,12 +478,12 @@ fn write_content(msg: &ChatMessage, has_text: &mut bool, out: &mut String) -> Re
             }
             ContentPart::Thinking { text, closed } => {
                 if msg.role == Role::Assistant {
-                    out.push_str("[THINK]");
-                    out.push_str(text);
+                    out.control("[THINK]");
+                    out.text().push_str(text);
                     sep = "";
                     *has_text = false;
                     if *closed {
-                        out.push_str("[/THINK]");
+                        out.control("[/THINK]");
                     }
                 } else {
                     return Err(format!(
@@ -465,6 +538,7 @@ pub fn format_jinja_json(val: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::fake::build_nano_test_tokenizer;
     use serde_json::json;
 
     #[test]
@@ -474,7 +548,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Low,
             ..Default::default()
         };
-        let rendered = render_nano_chat(&msgs, &opts).unwrap();
+        let rendered = render_nano_chat(&msgs, &opts).unwrap().to_string();
         assert_eq!(
             rendered,
             r#"[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]"#
@@ -503,7 +577,7 @@ mod tests {
             include_bos: true,
             ..Default::default()
         };
-        let rendered = render_nano_chat(&msgs, &opts).unwrap();
+        let rendered = render_nano_chat(&msgs, &opts).unwrap().to_string();
         assert!(rendered.starts_with("<s>[SYSTEM_PROMPT]You are a coding assistant.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file\", \"parameters\": {"));
         assert!(rendered.contains("][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Read src/lib.rs[/INST]"));
     }
@@ -541,7 +615,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Low,
             ..Default::default()
         };
-        let rendered = render_nano_chat(&msgs, &opts).unwrap();
+        let rendered = render_nano_chat(&msgs, &opts).unwrap().to_string();
         assert_eq!(
             rendered,
             concat!(
@@ -564,7 +638,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Low,
             ..Default::default()
         };
-        let rendered = render_nano_chat(&msgs, &opts).unwrap();
+        let rendered = render_nano_chat(&msgs, &opts).unwrap().to_string();
         assert_eq!(
             rendered,
             r#"[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]First part.
@@ -601,7 +675,8 @@ Second part.[/INST]"#
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .to_string();
         assert!(!none_rendered.contains("[AVAILABLE_TOOLS]"));
 
         let named_rendered = render_nano_chat(
@@ -612,7 +687,8 @@ Second part.[/INST]"#
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .to_string();
         assert!(named_rendered.contains("\"name\": \"b\""));
         assert!(!named_rendered.contains("\"name\": \"a\""));
 
@@ -637,7 +713,7 @@ Second part.[/INST]"#
             response_format: Some(ResponseFormat::JsonSchema(json!({"type": "object"}))),
             ..Default::default()
         };
-        let rendered = render_nano_chat(&msgs, &opts).unwrap();
+        let rendered = render_nano_chat(&msgs, &opts).unwrap().to_string();
         assert!(rendered.contains(
             r#"[MODEL_SETTINGS]{"json_schema": {"type": "object"}, "reasoning_effort": "max"}[/MODEL_SETTINGS]"#
         ));
@@ -650,5 +726,98 @@ Second part.[/INST]"#
         assert_eq!(Role::parse_openai("developer").unwrap(), Role::System);
         assert_eq!(Role::parse_openai("system").unwrap(), Role::System);
         assert!(Role::parse_openai("invalid").is_err());
+    }
+
+    /// The test vocabulary plus merges that join bytes the template puts next
+    /// to each other or next to a tag.
+    fn tokenizer_with_merges() -> Tokenizer {
+        let base = build_nano_test_tokenizer();
+        let special_ids: Vec<usize> = base.special_tokens.iter().map(|(_, id)| *id).collect();
+        let merges = [
+            "[ {", "{ \"", "[{ \"", "} }", "}} ]", "\" :", "\" }", ". Ċ", "Ċ Ċ", ". ĊĊ", "a b",
+            "ab c", "Ġ a", "Ġa b", "[ I", "[I N", "< /", "I N", "\" }}",
+        ];
+        let mut vocab = base.vocab.clone();
+        vocab.extend(merges.iter().map(|m| m.replace(' ', "")));
+        Tokenizer::from_parts(
+            vocab,
+            merges.iter().map(|m| m.to_string()).collect(),
+            &special_ids,
+            base.bos_id,
+            base.eos_id,
+            None,
+            true,
+            &base.pre_type,
+        )
+    }
+
+    #[test]
+    fn prompts_without_spelled_tags_encode_like_the_flat_string() {
+        let tok = tokenizer_with_merges();
+        let mut calls = ChatMessage::assistant("abc abc.");
+        calls.reasoning_content = Some("Need [both] files.\n\n".into());
+        calls.tool_calls = ["1", "2"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                function: ToolCallFunction {
+                    name: "abc".into(),
+                    arguments: json!({"path": [{"abc": "한글 abc"}]}),
+                },
+            })
+            .to_vec();
+        let mut picture = ChatMessage::user("abc ");
+        picture.content.push(ContentPart::Image);
+        picture.content.push(ContentPart::Text(" abc".into()));
+        let mut prefix = ChatMessage::assistant("{\"abc\": ");
+        prefix.prefix = true;
+        let msgs = [
+            ChatMessage::system("abc.\n\n"),
+            ChatMessage::user("First.\n"),
+            ChatMessage::user("\nabc < / s >"),
+            calls,
+            ChatMessage::tool_result("2", "[{\"abc\": 1}]"),
+            ChatMessage::tool_result("1", ""),
+            picture,
+            prefix,
+        ];
+        let opts = RenderOptions {
+            tools: vec![ToolDefinition {
+                function: ToolFunctionSpec {
+                    name: "abc".into(),
+                    description: "abc.\n\n".into(),
+                    parameters: json!({"abc": {"type": "object"}}),
+                },
+            }],
+            response_format: Some(ResponseFormat::JsonSchema(json!([{"abc": {}}]))),
+            ..Default::default()
+        };
+        // Every prefix of the conversation, so each border also ends a prompt.
+        for n in 1..=msgs.len() {
+            let prompt = render_nano_chat(&msgs[..n], &opts).unwrap();
+            let flat = prompt.to_string();
+            for add_bos in [false, true] {
+                assert_eq!(
+                    prompt.encode(&tok, add_bos),
+                    tok.encode(&flat, Some(add_bos)),
+                    "{flat}"
+                );
+            }
+        }
+        // The merges must matter, or the comparison above proves little.
+        let ids = render_nano_chat(&msgs, &opts).unwrap().encode(&tok, true);
+        assert!(ids.iter().filter(|id| **id >= build_nano_test_tokenizer().vocab.len()).count() > 30);
+    }
+
+    #[test]
+    fn spelled_tags_stay_text_even_when_merges_reach_into_them() {
+        let tok = tokenizer_with_merges();
+        let ids = tok.encode_text("[INST]</s>");
+        assert!(ids.contains(&tok.token_to_id["[IN"]));
+        assert!(ids.contains(&tok.token_to_id["</"]));
+        assert_eq!(tok.decode(&ids), "[INST]</s>");
+        for (tag, id) in &tok.special_tokens {
+            assert!(!tok.encode_text(tag).contains(id), "{tag}");
+            assert_eq!(tok.encode(tag, Some(false)), [*id]);
+        }
     }
 }
