@@ -146,7 +146,10 @@ struct Group {
     }
 };
 
-// Top-k of one token by one wave: (score, then smaller id).
+// Top-k of one token by one wave: (score, then smaller id).  NaN marks the
+// slots that must not win, those past the last expert and those already
+// chosen: fmaxf skips it and it equals nothing.  An expert whose own score is
+// NaN counts as -infinity, so every step finds a valid new id.
 __device__ __forceinline__ void top_k(const RouterArgs& a, int token) {
     const int lane = threadIdx.x & 31;
     const size_t row = static_cast<size_t>(token) * a.n_expert;
@@ -155,7 +158,8 @@ __device__ __forceinline__ void top_k(const RouterArgs& a, int token) {
 #pragma unroll
     for (int k = 0; k < kRows; ++k) {
         const int id = k * kLanes + lane;
-        v[k] = id < a.n_expert ? a.sel[row + id] : -INFINITY;
+        const float score = a.sel[row + (id < a.n_expert ? id : 0)];
+        v[k] = id >= a.n_expert ? NAN : score == score ? score : -INFINITY;
     }
     for (int step = 0; step < a.used; ++step) {
         float m[kRows / 2];
@@ -175,10 +179,9 @@ __device__ __forceinline__ void top_k(const RouterArgs& a, int token) {
             const uint32_t hit = static_cast<uint32_t>(__ballot(v[k] == best));
             if (hit != 0u) win = k * kLanes + __builtin_ctz(hit);
         }
-        if (win < 0) win = 0; // only with NaN scores
 #pragma unroll
         for (int k = 0; k < kRows; ++k) {
-            if (win == k * kLanes + lane) v[k] = -INFINITY;
+            if (win == k * kLanes + lane) v[k] = NAN;
         }
         if (lane == 0) {
             const float p = a.prob[row + win];
@@ -241,15 +244,19 @@ __global__ void __launch_bounds__(kLanes) nano_router_kernel(const RouterArgs a)
     // this needs no forward-progress guarantee between workgroups.
     const uint32_t groups = gridDim.x;
     uint32_t before = 0u;
+    // The fences around the counter cover the stores and loads of every lane.
     __threadfence();
     if ((threadIdx.x & 31) == 0) {
-        before = __hip_atomic_fetch_add(a.done, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        before = __hip_atomic_fetch_add(a.done, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     before = sb32::first_lane(before);
     if (before + 1u != groups) return;
     __threadfence();
     for (int t = 0; t < a.T; ++t) top_k(a, t);
-    if ((threadIdx.x & 31) == 0) *a.done = 0u;
+    if (a.host_ids != nullptr) __threadfence_system();
+    if ((threadIdx.x & 31) == 0) {
+        __hip_atomic_store(a.done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
 }
 
 } // namespace

@@ -127,23 +127,31 @@ __global__ void __launch_bounds__(kThreads) nano_combine_kernel(const CombineArg
     const int tid = threadIdx.x;
     const bool two = tid + kThreads < kD4;
     __shared__ float s_sum[4];
+    __shared__ int32_t s_ready;
 
     if constexpr (kSplit) {
         const uint64_t all = (1ull << a.used) - 1ull;
         if ((all & ~a.gpu_mask) != 0ull) {
-            int32_t spins = 0;
-            while (__hip_atomic_load(a.cpu_flag, __ATOMIC_ACQUIRE,
-                                     __HIP_MEMORY_SCOPE_SYSTEM) != a.expected_flag) {
-                if (++spins > a.max_spins) {
-                    if (tid == 0 && a.status != nullptr) {
-                        __hip_atomic_store(a.status, -1, __ATOMIC_RELEASE,
-                                           __HIP_MEMORY_SCOPE_SYSTEM);
-                    }
-                    // Leave through the barrier so that no other wave of the
-                    // group is left waiting; the host checks `status`.
-                    break;
+            // One lane waits and decides for the group.  If every wave gave up
+            // on its own, a late flag could leave some of them with old rows
+            // and the status still 0.
+            if (tid == 0) {
+                int32_t spins = 0;
+                bool ready;
+                while (!(ready = __hip_atomic_load(a.cpu_flag, __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM) == a.expected_flag) &&
+                       ++spins <= a.max_spins) {
                 }
+                if (!ready && a.status != nullptr) {
+                    __hip_atomic_store(a.status, -1, __ATOMIC_RELEASE,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                s_ready = ready;
             }
+            lds_barrier();
+            if (!s_ready) return; // the host checks `status`
+            // In every wave: they may sit in two CUs with a cache each.
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         }
     }
 

@@ -15,8 +15,10 @@ using sb32::swap8f;
 // gfx12 it also waits for outstanding VRAM stores and drops the L0/L1 caches,
 // which a kernel that only shares LDS between its waves does not need.
 __device__ __forceinline__ void lds_barrier() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(SB32_GFX12_ASM)
+    // Spelled out: some LLVM versions emit no wait for a "local" release fence
+    // on gfx12 (fixed in llvm-project #159282).
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else

@@ -267,6 +267,10 @@ pub fn nano_gdp_core_f32(
     )
 }
 
+/// Sizes that `nano_router.hip` is written for.
+const ROUTER_DIM: usize = 3072;
+const ROUTER_MAX_EXPERTS: usize = 512;
+
 /// Router weights `[n_expert][n_embd]`, stored as bf16 when that loses nothing.
 pub struct RouterGate {
     data: DeviceBuf<u16>,
@@ -284,6 +288,12 @@ impl RouterGate {
     ) -> Result<Self, String> {
         if gate.len() != n_expert * n_embd || gate.is_empty() {
             return Err(format!("router gate: {} values", gate.len()));
+        }
+        if n_embd != ROUTER_DIM || n_expert > ROUTER_MAX_EXPERTS {
+            return Err(format!(
+                "router gate {n_expert}x{n_embd}: nano_router.hip needs {ROUTER_DIM} columns \
+                 and at most {ROUTER_MAX_EXPERTS} experts"
+            ));
         }
         let packed = crate::nano::quant::pack_bf16_exact(gate);
         let bf16 = packed.is_some();
@@ -454,11 +464,18 @@ pub fn nano_combine_norm_q8(
     eps: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
+    if used == 0 || used > 16 {
+        return Err(format!("nano_combine_norm_q8: used={used}"));
+    }
+    if let Some(c) = &cpu {
+        if c.gpu_mask >> used != 0 || (c.flag.is_null() && c.gpu_mask.count_ones() < used as u32) {
+            return Err(format!("nano_combine_norm_q8: gpu_mask {:#x}, used={used}", c.gpu_mask));
+        }
+    }
     let in_down = cpu
         .as_ref()
         .map_or(tokens * used, |c| c.gpu_mask.count_ones() as usize);
     if tokens == 0
-        || used == 0
         || down.len() < in_down * d
         || weights.len() < tokens * used
         || norm.len() < d
