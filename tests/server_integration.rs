@@ -4,19 +4,26 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use swik::sampling::SamplingParams;
-use swik::server::engine::{BackendRequest, BackendStepControl, ChatBackend, ServerEngine};
-use swik::server::fake::{FakeBehavior, FakeChatBackend, FakeTrace};
+use swik::server::engine::{
+    BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo, ServerEngine,
+};
+use swik::server::fake::{
+    build_nano_test_tokenizer, FakeBehavior, FakeChatBackend, FakeTrace,
+};
 use swik::server::http::{HttpServer, HttpServerHandle};
+use swik::server::parser::ControlTokenIds;
+use swik::server::template::ReasoningEffort;
+use swik::tokenizer::Tokenizer;
 
-fn start_server(backend: FakeChatBackend) -> (ServerEngine, HttpServerHandle, SocketAddr) {
+fn start_server(backend: impl ChatBackend + Send + 'static) -> (ServerEngine, HttpServerHandle, SocketAddr) {
     let engine = ServerEngine::spawn(Box::new(backend));
     let http = HttpServer::bind("127.0.0.1:0", engine.handle()).expect("bind ephemeral port");
     let addr = http.local_addr();
@@ -576,4 +583,321 @@ fn chunked_transfer_encoding_and_hundred_tool_calls_over_http() {
         valid_calls += 1;
     }
     assert_eq!(valid_calls, 100);
+}
+
+/// One step of a [`TokenBackend`] reply.
+enum Step {
+    /// A real control token, looked up by its vocabulary entry (`[ARGS]`, ...).
+    Control(&'static str),
+    /// Ordinary text, one token per byte. Text that spells a control tag stays
+    /// text here, which `FakeChatBackend` cannot express.
+    Text(&'static str),
+    /// Tell the test that this step was reached.
+    Signal(mpsc::Sender<()>),
+    /// Block until the test drops the paired sender.
+    Wait(mpsc::Receiver<()>),
+    Panic,
+}
+use Step::{Control, Panic, Signal, Text, Wait};
+
+/// Backend that replays one scripted token sequence per request, then EOS.
+struct TokenBackend {
+    tokenizer: Tokenizer,
+    replies: VecDeque<Vec<Step>>,
+}
+
+impl TokenBackend {
+    fn new(replies: impl IntoIterator<Item = Vec<Step>>) -> Self {
+        Self {
+            tokenizer: build_nano_test_tokenizer(),
+            replies: replies.into_iter().collect(),
+        }
+    }
+}
+
+impl ChatBackend for TokenBackend {
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: "token-backend".into(),
+            context_length: 8192,
+            created: 0,
+            default_sampling: SamplingParams::greedy(),
+            default_reasoning_effort: ReasoningEffort::Low,
+        }
+    }
+
+    fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String> {
+        Ok(self.tokenizer.encode(prompt, Some(add_bos)))
+    }
+
+    fn control_token_ids(&self) -> ControlTokenIds {
+        ControlTokenIds::from_tokenizer(&self.tokenizer)
+    }
+
+    fn generate(
+        &mut self,
+        req: &BackendRequest,
+        _cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(usize, &[u8]) -> Result<BackendStepControl, String>,
+    ) -> Result<BackendStats, String> {
+        let mut stats = BackendStats {
+            prompt_tokens: req.prompt_tokens.len(),
+            ..Default::default()
+        };
+        for step in self.replies.pop_front().ok_or("script exhausted")? {
+            let ids: Vec<usize> = match step {
+                Control(tag) => vec![self.tokenizer.token_to_id[tag]],
+                Text(s) => s
+                    .chars()
+                    .flat_map(|c| self.tokenizer.encode(&c.to_string(), Some(false)))
+                    .collect(),
+                Signal(tx) => {
+                    let _ = tx.send(());
+                    continue;
+                }
+                Wait(gate) => {
+                    let _ = gate.recv();
+                    continue;
+                }
+                Panic => panic!("scripted backend panic"),
+            };
+            for id in ids {
+                if stats.completion_tokens >= req.max_tokens {
+                    return Ok(stats);
+                }
+                stats.completion_tokens += 1;
+                let bytes = self.tokenizer.decode_token_bytes(id);
+                if on_token(id, &bytes)? == BackendStepControl::Stop {
+                    stats.stopped_on_callback = true;
+                    return Ok(stats);
+                }
+            }
+        }
+        stats.stopped_on_eos = true;
+        Ok(stats)
+    }
+}
+
+/// What a client sees for one request, in the same shape for both wire modes.
+#[derive(Debug, Default, PartialEq)]
+struct Reply {
+    status: u16,
+    content: String,
+    reasoning: String,
+    /// `(name, arguments)` in call order.
+    calls: Vec<(String, String)>,
+    finish_reason: Option<String>,
+    error_type: Option<String>,
+}
+
+fn chat(addr: SocketAddr, stream: bool, max_tokens: usize) -> Reply {
+    let body = json!({
+        "messages": [{"role": "user", "content": "go"}],
+        "max_tokens": max_tokens,
+        "stream": stream
+    })
+    .to_string();
+    let (status, headers, raw) = http_request(addr, "POST", "/v1/chat/completions", Some(&body));
+    let mut reply = Reply {
+        status,
+        ..Default::default()
+    };
+    let is_sse = headers.contains("text/event-stream");
+    let chunks = if is_sse {
+        parse_sse_events(&raw).0
+    } else {
+        vec![serde_json::from_str(&raw).unwrap()]
+    };
+    for chunk in &chunks {
+        if let Some(t) = chunk["error"]["type"].as_str() {
+            reply.error_type = Some(t.into());
+        }
+        let choice = &chunk["choices"][0];
+        let msg = &choice[if is_sse { "delta" } else { "message" }];
+        reply.content += msg["content"].as_str().unwrap_or("");
+        reply.reasoning += msg["reasoning_content"].as_str().unwrap_or("");
+        for call in msg["tool_calls"].as_array().into_iter().flatten() {
+            if let Some(name) = call["function"]["name"].as_str() {
+                if is_sse {
+                    assert_eq!(call["index"], reply.calls.len());
+                }
+                reply.calls.push((name.into(), String::new()));
+            }
+            let args = call["function"]["arguments"].as_str().unwrap_or("");
+            reply.calls.last_mut().unwrap().1 += args;
+        }
+        if let Some(fr) = choice["finish_reason"].as_str() {
+            reply.finish_reason = Some(fr.into());
+        }
+    }
+    reply
+}
+
+/// Run the same reply without and with streaming and require equal results.
+fn chat_both_modes(reply: fn() -> Vec<Step>, max_tokens: usize) -> Reply {
+    let (_engine, _http, addr) = start_server(TokenBackend::new([reply(), reply()]));
+    let plain = chat(addr, false, max_tokens);
+    let mut streamed = chat(addr, true, max_tokens);
+    if streamed.error_type.is_some() {
+        // SSE headers are already out, so only the error chunk can say so.
+        streamed.status = plain.status;
+    }
+    assert_eq!(plain, streamed);
+    plain
+}
+
+#[test]
+fn control_tags_spelled_as_text_do_not_cut_the_output() {
+    const ARGS: &str =
+        r#"{"path": "eos.py", "content": "EOS = '</s>' # <s> [TOOL_CALLS]x[ARGS]{} [THINK]"}"#;
+    let reply = chat_both_modes(
+        || {
+            vec![
+                Control("[THINK]"),
+                Text("The tag [/THINK] closes thinking, </s> ends a turn."),
+                Control("[/THINK]"),
+                Text("Writing [TOOL_CALLS] and </s>."),
+                Control("[TOOL_CALLS]"),
+                Text("write_file"),
+                Control("[ARGS]"),
+                Text(ARGS),
+            ]
+        },
+        4096,
+    );
+    assert_eq!(
+        reply.reasoning,
+        "The tag [/THINK] closes thinking, </s> ends a turn."
+    );
+    assert_eq!(reply.content, "Writing [TOOL_CALLS] and </s>.");
+    assert_eq!(reply.calls, [("write_file".into(), ARGS.into())]);
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+}
+
+#[test]
+fn backend_panic_fails_active_queued_and_later_requests() {
+    for stream in [false, true] {
+        let (reached, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (_engine, _http, addr) = start_server(TokenBackend::new([
+            vec![Text("partial"), Signal(reached), Wait(gate), Panic],
+            vec![Text("must never run")],
+        ]));
+
+        let active = thread::spawn(move || chat(addr, stream, 64));
+        let health = || {
+            let (status, _, body) = http_request(addr, "GET", "/health", None);
+            (status, serde_json::from_str::<Value>(&body).unwrap())
+        };
+        // Wait until the first request runs, then until the second one queues.
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let queued = thread::spawn(move || chat(addr, stream, 64));
+        while health().1["queued"] != 1 {
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(release);
+
+        for reply in [active.join().unwrap(), queued.join().unwrap()] {
+            assert_eq!(reply.error_type.as_deref(), Some("server_error"));
+            assert_eq!(reply.finish_reason, None);
+            assert_eq!(reply.status, if stream { 200 } else { 503 });
+        }
+        let later = chat(addr, stream, 64);
+        assert_eq!(later.status, 503);
+        assert_eq!(later.error_type.as_deref(), Some("server_error"));
+        let (status, body) = health();
+        assert_eq!(status, 503);
+        assert_eq!(body["status"], "error");
+    }
+}
+
+#[test]
+fn malformed_tool_calls_never_finish_as_stop() {
+    // Invalid JSON: hand the raw call to the client, which rejects it and lets
+    // the model try again.
+    let reply = chat_both_modes(
+        || {
+            vec![
+                Control("[TOOL_CALLS]"),
+                Text("edit_file"),
+                Control("[ARGS]"),
+                Text(r#"{"path": "a.rs",}"#),
+            ]
+        },
+        4096,
+    );
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        reply.calls,
+        [("edit_file".into(), r#"{"path": "a.rs",}"#.into())]
+    );
+
+    // No `[ARGS]` at all, between two good calls.
+    let reply = chat_both_modes(
+        || {
+            vec![
+                Control("[TOOL_CALLS]"),
+                Text("first"),
+                Control("[ARGS]"),
+                Text("{\"n\": 1}"),
+                Control("[TOOL_CALLS]"),
+                Text("edit_file"),
+                Control("[TOOL_CALLS]"),
+                Text("last"),
+                Control("[ARGS]"),
+                Text("{\"n\": 3}"),
+            ]
+        },
+        4096,
+    );
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        reply.calls,
+        [
+            ("first".into(), "{\"n\": 1}".into()),
+            ("edit_file".into(), String::new()),
+            ("last".into(), "{\"n\": 3}".into()),
+        ]
+    );
+
+    // Without a tool name there is no call to hand over, so it is an error.
+    let reply = chat_both_modes(
+        || vec![Control("[TOOL_CALLS]"), Text(r#"[{"name": "edit_file", "#)],
+        4096,
+    );
+    assert_eq!(reply.status, 500);
+    assert_eq!(reply.error_type.as_deref(), Some("server_error"));
+    assert_eq!(reply.finish_reason, None);
+}
+
+#[test]
+fn tool_calls_cut_by_max_tokens_finish_as_length() {
+    let two_calls = || {
+        vec![
+            Control("[TOOL_CALLS]"),
+            Text("a"),
+            Control("[ARGS]"),
+            Text("{}"),
+            Control("[TOOL_CALLS]"),
+            Text("b"),
+            Control("[ARGS]"),
+            Text(r#"{"path": "a.rs"}"#),
+        ]
+    };
+    // Cut inside the second call's arguments.
+    let cut = chat_both_modes(two_calls, 12);
+    assert_eq!(cut.finish_reason.as_deref(), Some("length"));
+    assert_eq!(cut.calls[0], ("a".into(), "{}".into()));
+    // Cut inside the second call's name: nothing of it was announced.
+    let cut = chat_both_modes(two_calls, 7);
+    assert_eq!(cut.finish_reason.as_deref(), Some("length"));
+    assert_eq!(cut.calls, [("a".into(), "{}".into())]);
+    // Cut right after `[ARGS]`: not a call with empty arguments.
+    let cut = chat_both_modes(two_calls, 8);
+    assert_eq!(cut.finish_reason.as_deref(), Some("length"));
+    assert_eq!(cut.calls[1], ("b".into(), String::new()));
+    // Exactly enough tokens for both calls.
+    let whole = chat_both_modes(two_calls, 8 + 16);
+    assert_eq!(whole.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(whole.calls.len(), 2);
 }
