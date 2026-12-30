@@ -76,6 +76,17 @@ __device__ __forceinline__ uint32_t mtp_decode4(uint32_t nibbles) {
     return mag | ((nibbles & 0x08080808u) << 4);
 }
 
+// Emits nothing, but keeps the decode of `w` behind the block that produced
+// `prev`.  Decoding all loaded blocks at once would not fit the registers.
+__device__ __forceinline__ mtp_u4 mtp_after(mtp_u4 w, float prev) {
+#if defined(SB32_GFX12_ASM)
+    asm("" : "+v"(w) : "v"(prev));
+#else
+    (void)prev;
+#endif
+    return w;
+}
+
 // Weights at positions 4k .. 4k + 3 (low nibbles) and 16 + 4k .. (high ones).
 // `s` runs over j = 0 .. 15 as w[j] x[j], w[16 + j] x[16 + j].
 __device__ __forceinline__ float mtp_block_dot(mtp_u4 w, const mtp_f4 (&x)[8]) {
@@ -170,13 +181,16 @@ __global__ __launch_bounds__(256) void nano_mtp_mxfp4_dot_kernel(
                     codes[r][s] = mtp_load_codes(at + block[s] * 17u + 1u);
                 }
             }
+            float prev = 0.0f;
 #pragma unroll
             for (int32_t r = 0; r < kBatch; ++r) {
 #pragma unroll
                 for (int32_t s = 0; s < kSteps; ++s) {
-                    const float dot = mtp_block_dot(codes[r][s], xv[s]);
+                    const mtp_u4 w = mtp_after(codes[r][s], prev);
+                    const float dot = mtp_block_dot(w, xv[s]);
                     const float next = fmaf(dot, mtp_e8m0_half(scale[r][s]), sum[r0 + r]);
-                    sum[r0 + r] = valid[s] ? next : sum[r0 + r];
+                    prev = valid[s] ? next : sum[r0 + r];
+                    sum[r0 + r] = prev;
                 }
             }
         }
