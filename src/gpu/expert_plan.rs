@@ -164,10 +164,38 @@ impl PassFetch {
             self.stream.sync()?;
         }
         if self.take_late() {
-            return Err("the copies of missed experts did not run beside the pass".into());
+            self.stream.sync()?;
+            let mut bytes = vec![0u8; BOARD_BYTES];
+            self.board.copy_to_host(&mut bytes, None)?;
+            return Err(format!(
+                "the copies of missed experts did not run beside the pass: {}",
+                board_state(&bytes, self.pass)
+            ));
         }
         Ok(())
     }
+}
+
+/// Which layers of `pass` have picks and copies: runs of layers with the same
+/// passes behind for the picks and the same missing groups for the copies.
+fn board_state(bytes: &[u8], pass: u32) -> String {
+    let word = |row: usize, layer: usize| {
+        let at = 4 * (row * BOARD_LAYERS + layer);
+        u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let mut out = format!("pass {pass}");
+    let mut last = None;
+    for layer in 0..BOARD_LAYERS {
+        let behind = |row: usize, unit: u32| i64::from(pass) * i64::from(unit) - i64::from(word(row, layer));
+        let state = [behind(0, 1), behind(1, FETCH_GROUPS), behind(2, FETCH_GROUPS)];
+        // Layers without experts never move.
+        if word(0, layer) == 0 && word(1, layer) == 0 || last == Some(state) {
+            continue;
+        }
+        out += &format!("; from layer {layer}: {} passes, {} and {} groups behind", state[0], state[1], state[2]);
+        last = Some(state);
+    }
+    out
 }
 
 /// The picks of one layer, grouped by expert, in VRAM.
