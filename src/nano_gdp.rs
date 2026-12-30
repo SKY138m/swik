@@ -71,6 +71,11 @@ pub struct NanoGdpModel {
 pub struct GdpLayerState {
     pub state: DeviceBuf<f32>,
     pub conv: DeviceBuf<f32>,
+    /// Reusable verify scratch buffers (lazily allocated on first verify call;
+    /// returned by `commit_verify_prefix` so steady-state verify does zero
+    /// `hipMalloc`/`hipFree` for the 1.5 MiB state tensors).
+    verify_state: Option<DeviceBuf<f32>>,
+    verify_conv: Option<DeviceBuf<f32>>,
     version: u64,
 }
 
@@ -86,6 +91,8 @@ impl GdpLayerState {
         Ok(Self {
             state: gpu::upload_slice_pinned(&vec![0.0f32; state_n], Some(stream))?,
             conv: gpu::upload_slice_pinned(&vec![0.0f32; conv_n], Some(stream))?,
+            verify_state: None,
+            verify_conv: None,
             version: 0,
         })
     }
@@ -151,19 +158,25 @@ pub struct GdpVerifyPlan {
     alpha_lin: DeviceBuf<f32>,
     prepared: GdpPrepared,
     gdp_out: DeviceBuf<f32>,
-    scratch_state: DeviceBuf<f32>,
-    scratch_conv: DeviceBuf<f32>,
+    scratch_state: Option<DeviceBuf<f32>>,
+    scratch_conv: Option<DeviceBuf<f32>>,
     committed: bool,
     state_version: u64,
 }
 
 impl GdpVerifyPlan {
     pub fn read_scratch_state(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
-        self.scratch_state.to_vec(Some(stream))
+        self.scratch_state
+            .as_ref()
+            .ok_or("verify plan scratch_state was already consumed")?
+            .to_vec(Some(stream))
     }
 
     pub fn read_scratch_conv(&self, stream: &GpuStream) -> Result<Vec<f32>, String> {
-        self.scratch_conv.to_vec(Some(stream))
+        self.scratch_conv
+            .as_ref()
+            .ok_or("verify plan scratch_conv was already consumed")?
+            .to_vec(Some(stream))
     }
 }
 
@@ -670,12 +683,18 @@ impl NanoGdpModel {
         let GdpLayerState {
             state: real_state,
             conv: real_conv,
+            verify_state,
+            verify_conv,
             ..
         } = state;
-        let mut scratch_state =
-            DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?;
-        let mut scratch_conv =
-            DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?;
+        let mut scratch_state = match verify_state.take() {
+            Some(buf) => buf,
+            None => DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?,
+        };
+        let mut scratch_conv = match verify_conv.take() {
+            Some(buf) => buf,
+            None => DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?,
+        };
         let prepared =
             self.prepare_inputs(layer, &proj, 1, Some(real_conv), &mut scratch_conv, false, stream)?;
         let mut gdp_out = DeviceBuf::<f32>::alloc(self.h * self.dv)?;
@@ -812,12 +831,18 @@ impl NanoGdpModel {
         let GdpLayerState {
             state: real_state,
             conv: real_conv,
+            verify_state,
+            verify_conv,
             ..
         } = state;
-        let mut scratch_state =
-            DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?;
-        let mut scratch_conv =
-            DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?;
+        let mut scratch_state = match verify_state.take() {
+            Some(buf) => buf,
+            None => DeviceBuf::<f32>::alloc(self.h * GDP_DV * GDP_D)?,
+        };
+        let mut scratch_conv = match verify_conv.take() {
+            Some(buf) => buf,
+            None => DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?,
+        };
         let prepared = self.prepare_inputs(
             layer,
             &proj,
@@ -857,8 +882,8 @@ impl NanoGdpModel {
             alpha_lin,
             prepared,
             gdp_out,
-            scratch_state,
-            scratch_conv,
+            scratch_state: Some(scratch_state),
+            scratch_conv: Some(scratch_conv),
             committed: false,
             state_version,
         })
@@ -892,7 +917,26 @@ impl NanoGdpModel {
             ));
         }
         if k == 0 {
+            if let Some(s) = plan.scratch_state.take() {
+                state.verify_state = Some(s);
+            }
+            if let Some(c) = plan.scratch_conv.take() {
+                state.verify_conv = Some(c);
+            }
             plan.committed = true;
+            return Ok(());
+        }
+        if k == plan.tokens {
+            if let Some(mut s) = plan.scratch_state.take() {
+                std::mem::swap(&mut state.state, &mut s);
+                state.verify_state = Some(s);
+            }
+            if let Some(mut c) = plan.scratch_conv.take() {
+                std::mem::swap(&mut state.conv, &mut c);
+                state.verify_conv = Some(c);
+            }
+            plan.committed = true;
+            state.version = state.version.wrapping_add(1);
             return Ok(());
         }
         {
@@ -940,6 +984,12 @@ impl NanoGdpModel {
                 self.scale(),
                 Some(stream),
             )?;
+        }
+        if let Some(s) = plan.scratch_state.take() {
+            state.verify_state = Some(s);
+        }
+        if let Some(c) = plan.scratch_conv.take() {
+            state.verify_conv = Some(c);
         }
         plan.committed = true;
         state.version = state.version.wrapping_add(1);

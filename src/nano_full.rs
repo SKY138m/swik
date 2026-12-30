@@ -148,8 +148,17 @@ pub struct FullVerifyPlan {
     pub tokens: usize,
     pub hidden: Vec<f32>,
     pub logits: Vec<f32>,
+    pub argmax_ids: Vec<u32>,
     pub start_pos: usize,
+    pub timings: FullTimings,
     plans: Vec<Option<GdpVerifyPlan>>,
+}
+
+struct FullVerifyRuntime {
+    argmax_dev: DeviceBuf<i32>,
+    streams_pinned: HostPinnedBuf,
+    hidden_pinned: HostPinnedBuf,
+    argmax_pinned: HostPinnedBuf,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -222,6 +231,8 @@ pub struct NanoFullModel {
     pub state: NanoFullState,
     max_tokens: usize,
     next_idx_dev: DeviceBuf<i32>,
+    /// Lazily-allocated verify-only scratch (`None` when MTP is off).
+    verify_rt: Option<FullVerifyRuntime>,
     /// True when KV chunks are borrowed from the shared expert arena.
     kv_shared: bool,
     /// Last KV-chunk switch time and context end, for interval tok/s logging.
@@ -316,6 +327,7 @@ impl NanoFullModel {
             state,
             max_tokens,
             next_idx_dev,
+            verify_rt: None,
             kv_shared: share_kv,
             kv_share_mark: None,
         })
@@ -1052,17 +1064,33 @@ impl NanoFullModel {
     }
 
     /// Speculative verification: run `tokens` (1..=8) through the
-    /// whole target model and return each row's final hidden state and logits
-    /// without advancing the real recurrent/KV state.  Sparse KV rows are
-    /// appended tentatively and truncated by [`Self::commit_verify`].  GDP
-    /// uses the exact verification plan (real state/conv untouched).
-    ///
-    /// Attention, GDP and dense FFN run batched; routed experts use the exact
-    /// per-token MoE path.  The check tool verifies that logits and hidden rows
-    /// are bitwise equal to sequential token decode.
+    /// whole target model and return each row's final hidden state, argmax
+    /// token id, and full logits without advancing the real recurrent/KV state.
     pub fn forward_verify(
         &mut self,
         tokens: &[u32],
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        self.forward_verify_impl(tokens, true, false, stream)
+    }
+
+    /// Fast speculative verification for greedy decoding: skips copying the
+    /// `[tokens, n_vocab]` logits back to host and returns only the GPU argmax
+    /// ids and final hidden rows.
+    pub fn forward_verify_argmax_timed(
+        &mut self,
+        tokens: &[u32],
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        self.forward_verify_impl(tokens, false, timing, stream)
+    }
+
+    fn forward_verify_impl(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let n_tokens = tokens.len();
@@ -1094,6 +1122,20 @@ impl NanoFullModel {
             ));
         }
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
+        if self.verify_rt.is_none() {
+            self.verify_rt = Some(FullVerifyRuntime {
+                argmax_dev: DeviceBuf::<i32>::alloc(8)?,
+                streams_pinned: HostPinnedBuf::alloc(
+                    8 * n_stream * n_embd * std::mem::size_of::<f32>(),
+                    false,
+                )?,
+                hidden_pinned: HostPinnedBuf::alloc(
+                    8 * n_embd * std::mem::size_of::<f32>(),
+                    false,
+                )?,
+                argmax_pinned: HostPinnedBuf::alloc(8 * std::mem::size_of::<i32>(), false)?,
+            });
+        }
 
         let result = (|| -> Result<FullVerifyPlan, String> {
             let NanoFullModel {
@@ -1103,10 +1145,45 @@ impl NanoFullModel {
                 sparse,
                 moe,
                 state,
+                verify_rt,
                 ..
             } = self;
-            let (mut streams, _stream_upload) =
-                upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
+            let vrt = verify_rt.as_mut().unwrap();
+            let verify_argmax_dev = &mut vrt.argmax_dev;
+            if timing {
+                stream.sync()?;
+            }
+            let batch_start = Instant::now();
+            let mut timings = FullTimings::default();
+
+            let t0 = Instant::now();
+            let total_elems = n_tokens * n_stream * n_embd;
+            {
+                let pinned_f32 = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        vrt.streams_pinned.as_mut_ptr() as *mut f32,
+                        total_elems,
+                    )
+                };
+                for (ti, &token) in tokens.iter().enumerate() {
+                    let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+                    for s in 0..n_stream {
+                        let dst = (ti * n_stream + s) * n_embd;
+                        pinned_f32[dst..dst + n_embd].copy_from_slice(&emb);
+                    }
+                }
+            }
+            let mut streams = DeviceBuf::<f32>::alloc(total_elems)?;
+            gpu::memcpy_h2d_async(
+                streams.as_mut_ptr() as *mut std::ffi::c_void,
+                vrt.streams_pinned.as_ptr() as *const std::ffi::c_void,
+                total_elems * std::mem::size_of::<f32>(),
+                Some(stream),
+            )?;
+            if timing {
+                stream.sync()?;
+                timings.other_s += t0.elapsed().as_secs_f64();
+            }
             // Speculative verification computes every candidate token but may
             // commit only a prefix.  Record selections until commit_verify
             // tells us how many tokens were accepted.
@@ -1115,10 +1192,18 @@ impl NanoFullModel {
 
             for il in 0..cfg.n_layer {
                 let shortcut = if cfg.is_moe(il) {
-                    Some(gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?)
+                    let t_sc = Instant::now();
+                    let sc = gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?;
+                    moe.launch_verify_router_prefetch(il, &sc, n_tokens, stream)?;
+                    if timing {
+                        stream.sync()?;
+                        timings.router_s += t_sc.elapsed().as_secs_f64();
+                    }
+                    Some(sc)
                 } else {
                     None
                 };
+                let attn_start = Instant::now();
                 let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
                 if cfg.is_gdp(il) {
                     let gdp_state = state
@@ -1137,75 +1222,128 @@ impl NanoFullModel {
                     let update = sparse.forward(il, &attn_x, n_tokens, cache, stream)?;
                     streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
                 }
+                if timing {
+                    stream.sync()?;
+                    let dt = attn_start.elapsed().as_secs_f64();
+                    if cfg.is_gdp(il) {
+                        timings.gdp_s += dt;
+                    } else {
+                        timings.attention_s += dt;
+                    }
+                }
 
                 if cfg.has_ffn(il) {
                     if cfg.is_moe(il) {
                         let shortcut_ref = shortcut
                             .as_ref()
                             .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+                        let t_ffn = Instant::now();
                         let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
-                        // Verification must keep the exact per-token MoE
-                        // arithmetic: the grouped WMMA MoE path is not
-                        // bitwise equal to token decode and was observed to
-                        // flip a near-tie greedy token after repeated
-                        // one-token prefix commits.  Attention/GDP stay
-                        // batched because those paths are exact.
-                        let mut ffn_update = DeviceBuf::<f32>::alloc(n_tokens * n_embd)?;
-                        let mut row_x = DeviceBuf::<f32>::alloc(n_embd)?;
-                        let mut row_shortcut = DeviceBuf::<f32>::alloc(n_embd)?;
-                        for token in 0..n_tokens {
-                            gpu::memcpy_d2d(
-                                &mut row_x,
-                                0,
-                                &ffn_x,
-                                token * n_embd,
-                                n_embd,
-                                Some(stream),
-                            )?;
-                            gpu::memcpy_d2d(
-                                &mut row_shortcut,
-                                0,
-                                shortcut_ref,
-                                token * n_embd,
-                                n_embd,
-                                Some(stream),
-                            )?;
-                            moe.warehouse.set_deferred_token(token);
-                            let update = moe.moe_layer(
-                                gpu,
-                                il,
-                                &row_x,
-                                &row_shortcut,
-                                stream,
-                                None,
-                            )?;
-                            gpu::memcpy_d2d(
-                                &mut ffn_update,
-                                token * n_embd,
-                                &update,
-                                0,
-                                n_embd,
-                                Some(stream),
-                            )?;
+                        if timing {
+                            stream.sync()?;
+                            timings.experts_s += t_ffn.elapsed().as_secs_f64();
                         }
+                        let mut moe_timings = MoeTimings::default();
+                        let ffn_update = moe.moe_layer_verify_timed(
+                            gpu,
+                            il,
+                            &ffn_x,
+                            shortcut_ref,
+                            n_tokens,
+                            stream,
+                            if timing { Some(&mut moe_timings) } else { None },
+                        )?;
+                        if timing {
+                            timings.add_moe(moe_timings);
+                        }
+                        let t_w = Instant::now();
                         streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                        if timing {
+                            stream.sync()?;
+                            timings.experts_s += t_w.elapsed().as_secs_f64();
+                        }
                     } else {
+                        let t_dense = Instant::now();
                         let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
                         let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
                         streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
+                        if timing {
+                            stream.sync()?;
+                            timings.other_s += t_dense.elapsed().as_secs_f64();
+                        }
                     }
                 }
             }
 
+            let t_out = Instant::now();
             let result_norm = gpu.read_head(&streams, n_tokens, false, stream)?;
             let logits_dev = gpu.output_logits(&result_norm, n_tokens, stream)?;
-            let hidden = result_norm.to_vec(Some(stream))?;
-            let logits = logits_dev.to_vec(Some(stream))?;
+            gpu::argmax_batch_f32(
+                &logits_dev,
+                verify_argmax_dev,
+                n_tokens,
+                cfg.n_vocab,
+                Some(stream),
+            )?;
+            let hidden_elems = result_norm.len();
+            gpu::memcpy_d2h_async(
+                vrt.hidden_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                result_norm.device_ptr(),
+                hidden_elems * std::mem::size_of::<f32>(),
+                Some(stream),
+            )?;
+            gpu::memcpy_d2h_async(
+                vrt.argmax_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                verify_argmax_dev.device_ptr(),
+                n_tokens * std::mem::size_of::<i32>(),
+                Some(stream),
+            )?;
+            stream.sync()?;
+            let hidden: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(
+                    vrt.hidden_pinned.as_ptr() as *const f32,
+                    hidden_elems,
+                )
+            }
+            .to_vec();
+            let argmax_ids: Vec<u32> = unsafe {
+                std::slice::from_raw_parts(
+                    vrt.argmax_pinned.as_ptr() as *const i32,
+                    n_tokens,
+                )
+            }
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
+            let logits = if want_logits {
+                logits_dev.to_vec(Some(stream))?
+            } else {
+                Vec::new()
+            };
+            if timing {
+                timings.output_s += t_out.elapsed().as_secs_f64();
+            }
+            // Stream is synchronized by `to_vec_prefix`, so all async expert
+            // copies from this verify batch have completed.
+            let t_p = Instant::now();
+            let _ = moe.warehouse.apply_memory_pressure()?;
+            if timing {
+                timings.other_s += t_p.elapsed().as_secs_f64();
+                timings.total_s = batch_start.elapsed().as_secs_f64();
+                let accounted = timings.accounted();
+                if timings.total_s > accounted {
+                    timings.other_s += timings.total_s - accounted;
+                }
+            } else {
+                timings.total_s = batch_start.elapsed().as_secs_f64();
+            }
             Ok(FullVerifyPlan {
                 tokens: n_tokens,
                 hidden,
                 logits,
+                argmax_ids,
                 start_pos,
+                timings,
                 plans,
             })
         })();
@@ -1213,6 +1351,7 @@ impl NanoFullModel {
         if result.is_err() {
             // GDP plans left the real state untouched.  Sparse layers may have
             // appended different amounts before the error; put them all back.
+            let _ = self.moe.sync_verify_copy();
             let _ = self.moe.warehouse.discard_deferred_observe();
             let _ = self.state.kv.truncate(start_tokens);
         }

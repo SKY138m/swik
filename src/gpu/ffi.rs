@@ -943,12 +943,87 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_mtp_combine_weights_f32(
+        probs: *const f32,
+        weights: *mut f32,
+        used: i32,
+        do_norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_mtp_argmax_top2_f32(
+        logits: *const f32,
+        n: i32,
+        out_id: *mut i32,
+        out_margin: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_combine_f32(
         down: *const f32,
         weights: *const f32,
         out: *mut f32,
         used: i32,
         d: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_router_batch_fast_f32(
+        x: *const f32,
+        gate: *const f32,
+        bias: *const f32,
+        scratch_sel: *mut f32,
+        scratch_prob: *mut f32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
+        tokens: i32,
+        n_embd: i32,
+        n_expert: i32,
+        used: i32,
+        bias_on_logits: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_expert_dot_grouped_f32(
+        q8_blocks: *const u8,
+        table: *const u64,
+        group_expert_ids: *const u32,
+        group_offsets: *const u32,
+        group_counts: *const u32,
+        item_q8_row: *const u32,
+        item_out_slot: *const u32,
+        out: *mut f32,
+        n_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        down_offset: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_combine_batch_f32(
+        down: *const f32,
+        weights: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        used: i32,
+        d: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_quantize_q8k_warp_f32(
+        x: *const f32,
+        out: *mut u8,
+        n_blocks: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_relu_sqr_q8k_warp_f32(
+        up: *const f32,
+        out: *mut u8,
+        n_blocks: i32,
         stream: *mut c_void,
     ) -> i32;
 

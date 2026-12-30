@@ -1514,12 +1514,78 @@ int32_t my_hip_nano_moe_zero_f32(
     void* stream
 );
 
+/// Coalesced multi-token MoE router for 1..=8 verify tokens; reads `gate`
+/// once across all tokens in exact scalar j=0..n_embd order.
+int32_t my_hip_nano_moe_router_batch_fast_f32(
+    const float* x,
+    const float* gate,
+    const float* bias,
+    float* scratch_sel,
+    float* scratch_prob,
+    float* topk_probs,
+    uint32_t* topk_ids,
+    int32_t tokens,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t used,
+    int32_t bias_on_logits,
+    void* stream
+);
+
+/// Grouped, warp-coalesced, bitwise-exact Q8_K expert dot for 1..=8 verify
+/// tokens sharing unique experts.
+int32_t my_hip_nano_moe_expert_dot_grouped_f32(
+    const uint8_t* q8_blocks,
+    const uint64_t* table,
+    const uint32_t* group_expert_ids,
+    const uint32_t* group_offsets,
+    const uint32_t* group_counts,
+    const uint32_t* item_q8_row,
+    const uint32_t* item_out_slot,
+    float* out,
+    int32_t n_groups,
+    int32_t rows,
+    int32_t n_blocks,
+    int32_t weight_type,
+    int32_t block_bytes,
+    int32_t down_offset,
+    void* stream
+);
+
+/// Batched top-k expert combine over `tokens` rows in exact choice order.
+int32_t my_hip_nano_moe_combine_batch_f32(
+    const float* down,
+    const float* weights,
+    float* out,
+    int32_t tokens,
+    int32_t used,
+    int32_t d,
+    void* stream
+);
+
+/// Warp-coalesced bitwise-exact Q8_K quantization (1 warp per 256-elem block).
+int32_t my_hip_nano_moe_quantize_q8k_warp_f32(
+    const float* x,
+    uint8_t* out,
+    int32_t n_blocks,
+    void* stream
+);
+
+/// Fused clamped relu(16*tanh(x/16))^2 + warp-coalesced bitwise-exact Q8_K
+/// quantization (1 warp per 256-elem block).
+int32_t my_hip_nano_moe_relu_sqr_q8k_warp_f32(
+    const float* up,
+    uint8_t* out,
+    int32_t n_blocks,
+    void* stream
+);
+
 /// MXFP4 expert matrix-vector multiply for the MTP draft block.
 /// `x` is F32 [n_blocks*32]; each selected expert has `rows` rows of
-/// `n_blocks` 17-byte MXFP4 blocks.  When `relu_sqr` is nonzero the result is
-/// clamped at zero and squared.  The input row of expert `e` starts at
-/// `x + e * x_expert_stride` (0 means all experts share one activation row).
-/// Output is [used, rows].
+/// `n_blocks` 17-byte MXFP4 blocks.  When `relu_sqr` is nonzero, applies
+/// `relu(16 * tanh(x / 16))^2` to match NemoChonk's clamped activation.
+/// The input row of expert `e` starts at `x + e * x_expert_stride` (0 means
+/// all experts share one activation row).  Output is [used, rows].
 int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
     const float* x,
     const uint64_t* table,
@@ -1530,6 +1596,26 @@ int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
     int32_t n_blocks,
     int32_t relu_sqr,
     int32_t x_expert_stride,
+    void* stream
+);
+
+/// Compute normalized/scaled MoE combine weights on GPU directly from router
+/// `probs[used]` without a mid-step host round-trip.
+int32_t my_hip_nano_mtp_combine_weights_f32(
+    const float* probs,
+    float* weights,
+    int32_t used,
+    int32_t do_norm,
+    float scale,
+    void* stream
+);
+
+/// Single-block GPU argmax + top-2 logit margin (`best1 - best2`).
+int32_t my_hip_nano_mtp_argmax_top2_f32(
+    const float* logits,
+    int32_t n,
+    int32_t* out_id,
+    float* out_margin,
     void* stream
 );
 
