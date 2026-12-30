@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::file_copy::FileCopies;
 use crate::gpu::{self, GpuStream};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::expert::CpuKernel;
@@ -75,6 +76,7 @@ pub struct NanoChatBackend {
     prefill_chunk: usize,
     no_prefill_batch: bool,
     spec: SpecConfig,
+    files: FileCopies,
     mtp_prefill: usize,
 }
 
@@ -160,6 +162,7 @@ impl NanoChatBackend {
             prefill_chunk: cfg.prefill_chunk,
             no_prefill_batch: cfg.no_prefill_batch,
             spec: cfg.spec.clone(),
+            files: FileCopies::default(),
             mtp_prefill: cfg.mtp_prefill,
         })
     }
@@ -326,7 +329,8 @@ impl ChatBackend for NanoChatBackend {
             let hidden = last_hidden
                 .or_else(|| prompt_hidden.last())
                 .ok_or("MTP drafting needs prompt hidden state")?;
-            let mut spec = SpecSession::new(self.spec.clone(), &req.prompt_tokens, hidden)?;
+            let mut spec = SpecSession::new(self.spec.clone(), &req.prompt_tokens, hidden)?
+                .with_files(self.files.prepare(&req.prompt_tokens, &self.tokenizer));
             'answer: while completion_tokens < req.max_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     stopped_on_cancel = true;

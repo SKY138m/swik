@@ -30,6 +30,7 @@ pub mod nano_profile;
 pub mod nano_sparse;
 #[cfg(feature = "hip")]
 pub mod nano_spec;
+pub mod file_copy;
 pub mod spec_policy;
 pub mod platform;
 #[cfg(feature = "hip")]

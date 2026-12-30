@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use swik::file_copy::FileCopies;
 use swik::gguf::GgufFile;
 use swik::probe::{default_cache_path, load_cache};
 use swik::gpu::GpuStream;
@@ -1113,7 +1114,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     if model.mtp.is_some() && mtp_width > 0 {
         let prompt: Vec<usize> = prompt_tokens.iter().map(|&t| t as usize).collect();
         let hidden = last_hidden.ok_or("MTP drafting needs the final prompt hidden state")?;
-        let mut session = SpecSession::new(spec_config, &prompt, hidden)?;
+        let mut session = SpecSession::new(spec_config, &prompt, hidden)?
+            .with_files(FileCopies::default().prepare(&prompt, &tokenizer));
         while answer_tokens.len() < n_gen {
             if eos.is_some_and(|e| current == e) {
                 stopped_on_eog = true;

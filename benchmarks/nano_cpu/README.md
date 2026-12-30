@@ -1954,3 +1954,6 @@ but **neither speed nor GPU output has been measured yet**.
 - The draft KV of all kept tokens, and of the prompt, is filled in one pass.
 - SSD experts of drafted tokens are read while drafting.
 - Missed experts of the first 4 verified tokens may stay in VRAM.
+- Files that the prompt lists with line numbers are also copied without the
+  numbers, and passages of the prompt in the escaped form of a JSON string, as
+  tool calls write them.

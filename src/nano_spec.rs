@@ -28,7 +28,9 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_policy::{copy_after_drafts, CopyLength, CopyResume, WidthPolicy};
+use crate::spec_policy::{
+    common_tail, copy_after_drafts, find_in_files, CopyLength, CopyResume, CopySource, WidthPolicy,
+};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -489,8 +491,7 @@ pub struct SpecRound {
 /// Tokens copied from earlier text.
 struct SuffixDraft {
     tokens: Vec<u32>,
-    /// Where they stand in the token history.
-    source: std::ops::Range<usize>,
+    source: CopySource,
 }
 
 /// Drafting state of one answer.
@@ -500,6 +501,8 @@ pub struct SpecSession {
     /// Token before `current`.
     prev: u32,
     suffix: Option<SuffixDrafter>,
+    /// Texts of the prompt in other forms the answer may repeat.
+    files: Vec<Vec<usize>>,
     copy_len: CopyLength,
     copy_resume: CopyResume,
     /// Draft width chosen per round; absent with a fixed width.
@@ -553,6 +556,7 @@ impl SpecSession {
         Ok(Self {
             prev: prompt.last().map_or(0, |&t| t as u32),
             suffix: cfg.suffix.then(|| SuffixDrafter::new(prompt)),
+            files: Vec::new(),
             stats: SpecStats {
                 disabled: cfg.suffix_only,
                 ..Default::default()
@@ -572,6 +576,12 @@ impl SpecSession {
         })
     }
 
+    /// Also copy from texts prepared by [`crate::file_copy::FileCopies`].
+    pub fn with_files(mut self, files: Vec<Vec<usize>>) -> Self {
+        self.files = files;
+        self
+    }
+
     fn remember(&mut self, token: u32) {
         if let Some(s) = self.suffix.as_mut() {
             s.push(token as usize, true);
@@ -588,10 +598,21 @@ impl SpecSession {
         };
         let suffix = self.suffix.as_ref()?;
         let hist = suffix.history();
-        let source = suffix
-            .find_long(max_len, min_len, self.cfg.suffix_key)
-            .or_else(|| self.copy_resume.find(hist, max_len, min_len))?;
-        let tokens = hist[source.clone()]
+        let key = self.cfg.suffix_key;
+        let chat = suffix.find_long(max_len, min_len, key);
+        // Line numbers and JSON escapes interrupt a match in the chat, so the
+        // source with the longer match is the better one.
+        let known = chat
+            .as_ref()
+            .map_or(0, |r| common_tail(&hist[..r.start], hist, usize::MAX));
+        let source = find_in_files(hist, &self.files, known, key, min_len, max_len)
+            .or(chat.map(|range| CopySource { file: None, range }))
+            .or_else(|| self.copy_resume.find(hist, &self.files, max_len, min_len))?;
+        let text = match source.file {
+            Some(i) => self.files.get(i)?,
+            None => hist,
+        };
+        let tokens = text[source.range.clone()]
             .iter()
             .map(|&t| u32::try_from(t).ok())
             .collect::<Option<_>>()?;
@@ -731,6 +752,7 @@ impl SpecSession {
     fn extension(&self, drafts: &[u32], limit: usize) -> Option<Vec<u32>> {
         copy_after_drafts(
             self.suffix.as_ref()?.history(),
+            &self.files,
             drafts,
             EXTEND_KEY,
             self.copy_len.get().min(limit.saturating_sub(drafts.len())),
@@ -947,6 +969,21 @@ impl SpecSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_without_line_numbers_wins_over_the_listing() {
+        // The chat holds lines 10.. and 20.. with numbers 91 and 92 between.
+        let mut prompt = vec![91, 10, 11, 12, 13, 14, 15, 16, 17, 92, 20, 21, 22, 23, 1];
+        let files = vec![vec![10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23]];
+        prompt.extend(10..18);
+        let s = SpecSession::new(SpecConfig::default(), &prompt, vec![0.0; 4]).unwrap();
+        assert_eq!(s.suffix_draft(3, 7).unwrap().tokens[0], 92);
+        let mut s = s.with_files(files);
+        // Both match eight tokens so far; one more line decides.
+        s.remember(20);
+        let d = s.suffix_draft(3, 7).unwrap();
+        assert_eq!((d.tokens, d.source.file), (vec![21, 22, 23], Some(0)));
+    }
 
     fn record(width: usize, accepted: usize, round_s: f64, suffix: bool) -> RoundRecord {
         RoundRecord {

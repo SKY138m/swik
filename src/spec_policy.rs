@@ -1,16 +1,68 @@
 //! Drafting decisions of the Nano speculative loop that need no GPU: how long
 //! a draft gets and which earlier text it copies.
 
-/// History tokens that followed the latest place where the last `key_len`
-/// tokens of `hist` + `drafts` stand.  At least two tokens are returned.
+use std::ops::Range;
+
+/// Where a copy comes from: the token history, or one of the prepared files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopySource {
+    pub file: Option<usize>,
+    pub range: Range<usize>,
+}
+
+/// Number of equal tokens before the ends of `a` and `b`, up to `max`.
+pub fn common_tail(a: &[usize], b: &[usize], max: usize) -> usize {
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(max)
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// The place in `files` after the longest text that also ends `hist`, if that
+/// text has more than `known` tokens and at least `key_len`.
+pub fn find_in_files(
+    hist: &[usize],
+    files: &[Vec<usize>],
+    known: usize,
+    key_len: usize,
+    min_draft: usize,
+    max_draft: usize,
+) -> Option<CopySource> {
+    const LONGEST: usize = 64;
+    let (&end, _) = hist.split_last()?;
+    let mut best = (known.max(key_len.max(1) - 1), None);
+    for (i, file) in files.iter().enumerate() {
+        for next in 1..(file.len() + 1).saturating_sub(min_draft) {
+            if file[next - 1] != end {
+                continue;
+            }
+            let len = common_tail(&file[..next], hist, LONGEST);
+            if len > best.0 {
+                best = (len, Some((i, next)));
+            }
+        }
+    }
+    let (i, next) = best.1?;
+    Some(CopySource {
+        file: Some(i),
+        range: next..(next + max_draft).min(files[i].len()),
+    })
+}
+
+/// Earlier text that followed the latest place where the last `key_len`
+/// tokens of `hist` + `drafts` stand, in the history or else in a file.  At
+/// least two tokens are returned.
 pub fn copy_after_drafts(
     hist: &[usize],
+    files: &[Vec<usize>],
     drafts: &[u32],
     key_len: usize,
     max: usize,
 ) -> Option<Vec<u32>> {
     const MIN: usize = 2;
-    if max < MIN || hist.len() + drafts.len() < key_len || hist.len() < key_len + MIN {
+    if max < MIN || hist.len() + drafts.len() < key_len {
         return None;
     }
     let from_hist = key_len.saturating_sub(drafts.len());
@@ -20,10 +72,14 @@ pub fn copy_after_drafts(
             .iter()
             .map(|&t| t as usize),
     );
-    let next = (key_len..=hist.len() - MIN)
-        .rev()
-        .find(|&next| hist[next - key_len..next] == key[..])?;
-    hist[next..(next + max).min(hist.len())]
+    std::iter::once(hist)
+        .chain(files.iter().map(Vec::as_slice))
+        .find_map(|text| {
+            let next = (key_len..=text.len().checked_sub(MIN)?)
+                .rev()
+                .find(|&next| text[next - key_len..next] == key[..])?;
+            Some(&text[next..(next + max).min(text.len())])
+        })?
         .iter()
         .map(|&t| u32::try_from(t).ok())
         .collect()
@@ -175,9 +231,9 @@ impl WidthPolicy {
 /// diverged is known, so a short match near it is enough.
 #[derive(Clone, Debug, Default)]
 pub struct CopyResume {
-    /// Source index of the first token that was not copied, and the history
+    /// File, index of the first token that was not copied, and the history
     /// length at that moment.
-    diverged: Option<(usize, usize)>,
+    diverged: Option<(Option<usize>, usize, usize)>,
 }
 
 impl CopyResume {
@@ -191,28 +247,37 @@ impl CopyResume {
 
     /// A draft copied from `source` was accepted for its first `accepted`
     /// tokens; `history` is the token count after they were added.
-    pub fn note(&mut self, source: std::ops::Range<usize>, accepted: usize, history: usize) {
-        self.diverged = Some((source.start + accepted, history));
+    pub fn note(&mut self, source: CopySource, accepted: usize, history: usize) {
+        self.diverged = Some((source.file, source.range.start + accepted, history));
     }
 
-    /// Source range to copy next, nearest to the old position.
+    /// Text to copy next, nearest to the old position.
     pub fn find(
         &self,
         hist: &[usize],
+        files: &[Vec<usize>],
         max_draft: usize,
         min_draft: usize,
-    ) -> Option<std::ops::Range<usize>> {
-        let (at, since) = self.diverged?;
+    ) -> Option<CopySource> {
+        let (file, at, since) = self.diverged?;
         let n = hist.len();
         if n < Self::KEY || n - since.min(n) > Self::PATIENCE {
             return None;
         }
         let key = &hist[n - Self::KEY..];
-        let last = (at + Self::AHEAD).min(n.checked_sub(2 + min_draft.max(1))?);
+        // The last history token is the key itself and is not a source.
+        let text = match file {
+            Some(i) => files.get(i)?.as_slice(),
+            None => &hist[..n - 1],
+        };
+        let last = (at + Self::AHEAD).min(text.len().checked_sub(1 + min_draft.max(1))?);
         (at.saturating_sub(Self::BEHIND).max(Self::KEY - 1)..=last)
-            .filter(|&p| &hist[p + 1 - Self::KEY..=p] == key)
+            .filter(|&p| &text[p + 1 - Self::KEY..=p] == key)
             .min_by_key(|&p| (p + 1).abs_diff(at))
-            .map(|p| p + 1..(p + 1 + max_draft).min(n - 1))
+            .map(|p| CopySource {
+                file,
+                range: p + 1..(p + 1 + max_draft).min(text.len()),
+            })
     }
 }
 
@@ -220,31 +285,57 @@ impl CopyResume {
 mod tests {
     use super::*;
 
+    fn at(file: Option<usize>, range: Range<usize>) -> CopySource {
+        CopySource { file, range }
+    }
+
     #[test]
     fn copy_resumes_after_an_edit() {
         // Source 100..160 was copied up to 110, where 110 became 7, 8.
-        let mut hist: Vec<usize> = (100..160).chain(100..110).collect();
-        let mut r = CopyResume::default();
-        assert_eq!(r.find(&hist, 7, 3), None);
-        r.note(8..15, 2, hist.len());
-        hist.extend([7, 8]);
-        assert_eq!(r.find(&hist, 7, 3), None);
-        hist.extend([111, 112, 113]);
-        assert_eq!(r.find(&hist, 7, 3), Some(14..21));
-        // Long after the divergence the old position no longer counts.
-        hist.extend(std::iter::repeat_n(9, 100));
-        hist.extend([111, 112, 113]);
-        assert_eq!(r.find(&hist, 7, 3), None);
+        let source: Vec<usize> = (100..160).collect();
+        for file in [None, Some(0)] {
+            let files = [if file.is_some() { source.clone() } else { vec![] }];
+            let mut hist = if file.is_some() { vec![1] } else { source.clone() };
+            hist.extend(100..110);
+            let mut r = CopyResume::default();
+            assert_eq!(r.find(&hist, &files, 7, 3), None);
+            r.note(at(file, 8..15), 2, hist.len());
+            hist.extend([7, 8]);
+            assert_eq!(r.find(&hist, &files, 7, 3), None);
+            hist.extend([111, 112, 113]);
+            assert_eq!(r.find(&hist, &files, 7, 3), Some(at(file, 14..21)));
+            // Long after the divergence the old position no longer counts.
+            hist.extend(std::iter::repeat_n(9, 100));
+            hist.extend([111, 112, 113]);
+            assert_eq!(r.find(&hist, &files, 7, 3), None);
+        }
+    }
+
+    #[test]
+    fn files_need_a_longer_match_than_the_chat() {
+        let files = [vec![9, 1, 2, 3, 4, 5], vec![1, 2, 3, 6, 7, 8]];
+        let hist = [9, 1, 2, 3];
+        let find = |known, key, min| find_in_files(&hist, &files, known, key, min, 9);
+        assert_eq!(find(0, 3, 2), Some(at(Some(0), 4..6)));
+        assert_eq!(find(4, 3, 2), None);
+        assert_eq!(find(0, 5, 2), None);
+        // The first file ends too early for three tokens.
+        assert_eq!(find(0, 3, 3), Some(at(Some(1), 3..6)));
+        assert_eq!(find_in_files(&[], &files, 0, 3, 2, 9), None);
+        assert_eq!(common_tail(&[1, 2, 3], &[5, 2, 3], 8), 2);
     }
 
     #[test]
     fn drafts_continue_with_earlier_text() {
         let hist = [1, 2, 3, 4, 5, 6, 7, 9, 9, 1, 2];
-        assert_eq!(copy_after_drafts(&hist, &[3, 4], 4, 3), Some(vec![5, 6, 7]));
-        assert_eq!(copy_after_drafts(&hist, &[3, 4, 5, 6], 3, 9), Some(vec![7, 9, 9, 1, 2]));
-        assert_eq!(copy_after_drafts(&hist, &[3, 5], 4, 3), None);
-        assert_eq!(copy_after_drafts(&hist, &[3, 4], 4, 1), None);
-        assert_eq!(copy_after_drafts(&[1, 2], &[3], 4, 3), None);
+        let files = [vec![1], vec![2, 3, 8, 30, 31]];
+        let copy = |drafts: &[u32], key, max| copy_after_drafts(&hist, &files, drafts, key, max);
+        assert_eq!(copy(&[3, 4], 4, 3), Some(vec![5, 6, 7]));
+        assert_eq!(copy(&[3, 4, 5, 6], 3, 9), Some(vec![7, 9, 9, 1, 2]));
+        assert_eq!(copy(&[3, 5], 4, 3), None);
+        assert_eq!(copy(&[3, 4], 4, 1), None);
+        assert_eq!(copy(&[3, 8], 3, 7), Some(vec![30, 31]));
+        assert_eq!(copy_after_drafts(&[1, 2], &[], &[3], 4, 3), None);
     }
 
     /// Policy trained with rounds that cost `fixed` + `per` ms per token.
