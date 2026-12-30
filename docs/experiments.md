@@ -35,3 +35,4 @@ Early rows used different model files, so compare within a row, not with the REA
 | All steps of a check in one launch that stays on the GPU, instead of a graph | Code 160.2 → 153.6 tok/s, same tokens | No |
 | Trees of 24 or 32 tokens | Simulated: about 7% more tokens per round for 32, but a second WMMA pass per block | No |
 | Short list for the output matrix from a 1-bit copy or a low-rank projection | 1-bit finds the best token in its first 256 rows 80.6% of the time; low rank is far worse | No |
+| Continue the draft tree from earlier places in the text that end the same way (3 to 16 tokens), together with DFlash-2 | Not built: over the same 36 prompts, where the drafter gave that token under 5%, it was right 16 times in 266 | No |
