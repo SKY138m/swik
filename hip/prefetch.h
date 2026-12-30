@@ -17,19 +17,24 @@ constexpr int kLines = 32;  // most lines of one instruction
 
 // The next `Lines` lines of code from here on.  Call it first in the kernel.
 // Never ask for more lines than the kernel has.
+template <int Lines, int From = 0>
+__device__ __forceinline__ void code_more() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    if constexpr (From < Lines) {
+        constexpr int n = Lines - From < kLines ? Lines - From : kLines;
+        asm volatile("s_prefetch_inst_pc_rel %0, null, %1" : : "n"(From * kLine), "n"(n - 1));
+        code_more<Lines, From + kLines>();
+    }
+#endif
+}
+
+// The same as the first call of a kernel, which also turns prefetch on.
 template <int Lines>
 __device__ __forceinline__ void code() {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     asm volatile("s_setreg_imm32_b32 hwreg(1, 24, 1), 1");
-    asm volatile("s_prefetch_inst_pc_rel 0, null, %0" : : "n"((Lines < kLines ? Lines : kLines) - 1));
-    if constexpr (Lines > kLines)
-        asm volatile("s_prefetch_inst_pc_rel 4096, null, %0" : : "n"((Lines < 2 * kLines ? Lines : 2 * kLines) - kLines - 1));
-    if constexpr (Lines > 2 * kLines)
-        asm volatile("s_prefetch_inst_pc_rel 8192, null, %0" : : "n"((Lines < 3 * kLines ? Lines : 3 * kLines) - 2 * kLines - 1));
-    if constexpr (Lines > 3 * kLines)
-        asm volatile("s_prefetch_inst_pc_rel 12288, null, %0" : : "n"((Lines < 4 * kLines ? Lines : 4 * kLines) - 3 * kLines - 1));
-    static_assert(Lines > 0 && Lines <= 4 * kLines);
 #endif
+    code_more<Lines>();
 }
 
 // 4 KB of data, into the L2 cache.  `p` is the same in the whole wave, and the

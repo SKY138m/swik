@@ -328,19 +328,58 @@ int32_t my_hip_glimmer_gemv_q8_1_f32(
     void*               stream
 );
 
-/// Input of a Glimmer decode step: copies the position and the embedding row (n
-/// floats, a multiple of 4) from mapped host memory.
+/// Up to four interleaved matrices times the same 16 activation vectors (X16
+/// blocks of hip/glimmer_gemm_rows.h).  `slices` waves share the columns of a row.
+int32_t my_hip_glimmer_gemm_x16(
+    const void* x, const SwikGemvPart* parts, int32_t count, int32_t k, int32_t slices, uint64_t* progress, void* stream
+);
+
+/// Between the weight products of attention, for 16 tokens of a draft tree: norms,
+/// RoPE, KV cache rows, attention and gate, into X16 blocks.  window 0: attend to
+/// everything, without RoPE.  head_dim is 128.  Null gate: none.  Null depths and
+/// mask: consecutive tokens that all see each other, and RoPE on columns 64 apart.
+int32_t my_hip_glimmer_tree_attention(
+    const float* q, const float* k, const float* v, const float* q_norm, const float* k_norm, float* k_cache, float* v_cache,
+    const float* gate, void* out, const int32_t* d_pos, const int32_t* d_depths, const int32_t* d_mask, int32_t n_heads,
+    int32_t n_kv_heads, int32_t window, float freq_base, float eps, void* stream
+);
+
+/// Between the weight products of the drafter, for 16 tokens of 6656 floats: the
+/// convolution before a branch, and the one after it with the add and the norm.
+int32_t my_hip_glimmer_draft_conv(
+    const float* x, const float* delta, const float* base, void* out, int32_t dim, void* stream
+);
+int32_t my_hip_glimmer_draft_post(
+    float* x, const float* branch, const float* delta, const float* base, const float* weight, float* out_f32, void* out,
+    int32_t dim, float eps, int32_t skip, void* stream
+);
+
+/// The kernels that make X16 blocks of 16 vectors of k floats: a copy, silu(a) * b
+/// (mode 0) or a * sigmoid(b) (mode 1), and the norms after a branch.
+int32_t my_hip_glimmer_to_x16(const float* src, void* x, int32_t k, void* stream);
+int32_t my_hip_glimmer_mul_to_x16(const float* a, const float* b, void* x, int32_t k, int32_t mode, void* stream);
+int32_t my_hip_glimmer_post_norm_x16(
+    float* x, const float* delta, const float* post_weight, const float* next_weight, void* out, int32_t dim, float post_eps,
+    float next_eps, void* stream
+);
+
+/// Input of a Glimmer step from mapped host memory: the position, then (unless
+/// d_depths is null) 16 depths and 16 masks, and embedding rows (n floats, a
+/// multiple of 4).
 int32_t my_hip_glimmer_step_input(
-    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n, void* stream
+    const int32_t* host_ints, const float* host_x, int32_t* d_pos, int32_t* d_depths, int32_t* d_masks, float* x, int32_t n,
+    void* stream
 );
 
 /// Reads the start of the next launch's matrices into the last-level cache while
 /// decode is between weight products.  Runs on its own stream next to one token.
 /// state: 8 + count 64-bit words; the first is `progress` of the products.
+/// groups: how many workgroups read.
 int32_t my_hip_glimmer_warm(
     const SwikWarmLaunch* plan,
     int32_t               count,
     uint64_t*             state,
+    int32_t               groups,
     void*                 stream
 );
 

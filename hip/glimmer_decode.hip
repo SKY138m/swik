@@ -3,6 +3,7 @@
 #include "kernels.h"
 
 #include <hip/hip_runtime.h>
+#include <stdlib.h>
 
 #include "glimmer_rows.h"
 #include "quant_gemv.h"
@@ -74,7 +75,6 @@ namespace {
 // The warmer.  All in bytes of weights, except the groups.  A few workgroups
 // that touch one word per cache line are enough; more of them take VRAM away
 // from decode, whose small kernels wait for single reads.
-constexpr int      kWarmGroups = 8;
 constexpr uint64_t kWarmPiece  = 8192;           // one wave, one word per 256 bytes
 constexpr uint64_t kWarmNear   = 3'000'000;      // start on a launch when decode is this close to it
 constexpr uint64_t kWarmMost   = 60'000'000;     // of one launch, what the last-level cache holds
@@ -139,22 +139,28 @@ __global__ __launch_bounds__(256) void glimmer_warm_kernel(const SwikWarmLaunch*
     if (junk == 0x9E3779B9u) state[1] = junk; // keeps the loads
 }
 
-// The position and the embedding row of a step, from pinned host memory.
+// The input of a step from pinned host memory: the position, for a tree the
+// depths and masks of its 16 tokens, and the embedding rows.
 __global__ __launch_bounds__(256) void glimmer_step_input_kernel(
-    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n
+    const int32_t* host_ints, const float* host_x, int32_t* d_pos, int32_t* d_depths, int32_t* d_masks, float* x, int32_t n
 ) {
-    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    const int t = blockIdx.x * 256 + threadIdx.x, i = t * 4;
     if (i < n) *reinterpret_cast<float4*>(x + i) = *reinterpret_cast<const float4*>(host_x + i);
-    if (i == 0) *d_pos = *host_pos;
+    if (t == 0) *d_pos = *host_ints;
+    if (d_depths && t < 16) {
+        d_depths[t] = host_ints[1 + t];
+        d_masks[t] = host_ints[17 + t];
+    }
 }
 
 extern "C" int32_t my_hip_glimmer_step_input(
-    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n, void* stream
+    const int32_t* host_ints, const float* host_x, int32_t* d_pos, int32_t* d_depths, int32_t* d_masks, float* x, int32_t n,
+    void* stream
 ) {
     if (n <= 0 || n % 4 != 0) return static_cast<int32_t>(hipErrorInvalidValue);
     hipLaunchKernelGGL(
         glimmer_step_input_kernel, dim3((n + 1023) / 1024), dim3(256), 0, static_cast<hipStream_t>(stream),
-        host_pos, host_x, d_pos, x, n
+        host_ints, host_x, d_pos, d_depths, d_masks, x, n
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -180,10 +186,12 @@ extern "C" int32_t my_hip_glimmer_gemv_q8_1_f32(
     return static_cast<int32_t>(hipGetLastError());
 }
 
-extern "C" int32_t my_hip_glimmer_warm(const SwikWarmLaunch* plan, int32_t count, uint64_t* state, void* stream) {
+extern "C" int32_t my_hip_glimmer_warm(
+    const SwikWarmLaunch* plan, int32_t count, uint64_t* state, int32_t groups, void* stream
+) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(glimmer_warm_reset_kernel, dim3(1), dim3(256), 0, s, state, kWarmCursors + count);
-    hipLaunchKernelGGL(glimmer_warm_kernel, dim3(kWarmGroups), dim3(256), 0, s, plan, count, state);
+    hipLaunchKernelGGL(glimmer_warm_kernel, dim3(groups), dim3(256), 0, s, plan, count, state);
     return static_cast<int32_t>(hipGetLastError());
 }
 

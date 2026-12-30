@@ -3,7 +3,8 @@
 //! For every supported quantization type:
 //!   1. repack a real tensor slice into Tile16 and into IL,
 //!   2. unpack IL back to Tile16 and require byte-exact equality,
-//!   3. compare the IU8 and FP16 verify matmuls over Tile16 vs IL.
+//!   3. compare the IU8 and FP16 verify matmuls over Tile16 vs IL,
+//!   4. compare the draft verify kernel (`glimmer_gemm_x16`) with FP16.
 //!
 //! RP2_IQ1 is an exec-time repack of IQ1_S/IQ1_M, so it is converted first and
 //! then checked the same way.
@@ -112,6 +113,23 @@ fn check_il(
         .fold(0.0f32, f32::max);
     println!("           f16_tile16_vs_f16_il max_abs={f16_max_abs:.3e}");
     assert!(f16_max_abs < 1e-4, "{tag}: IL f16 matmul differs: max_abs={f16_max_abs}");
+
+    // The kernel that drafts are verified with, on int8 activations, against FP16.
+    if m == 16 {
+        let mut d_x16 = DeviceBuf::<u8>::alloc(cols / 256 * gpu::X16_BYTES)?;
+        gpu::glimmer_to_x16(&d_x, &mut d_x16, cols, Some(stream))?;
+        let mut y_gemm = DeviceBuf::<f32>::alloc(m * n_rows)?;
+        let mut parts = [gpu::GemvPart { w: &d_il, y: &mut y_gemm, ggml_type: exec_type, n: n_rows }];
+        gpu::glimmer_gemm_x16(&d_x16, &mut parts, cols, &mut gpu::GlimmerWarmer::new(16, 4)?, Some(stream))?;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (a, b) in h_yf16.iter().zip(y_gemm.to_vec(Some(stream))?) {
+            num += ((a - b) as f64).powi(2);
+            den += (*a as f64).powi(2);
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        println!("           f16_tile16_vs_gemm_x16 rel_l2={rel:.3e}");
+        assert!(rel < 0.02, "{tag}: gemm over X16 differs: rel_l2={rel}");
+    }
     Ok(())
 }
 

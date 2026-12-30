@@ -4,6 +4,7 @@ use crate::engine::{DraftTree, Model, Out, Select, VerifyBatch};
 use crate::glimmer_gpu::{
     GlimmerGpuModel, GlimmerGpuRun, GlimmerGpuSession, GlimmerGpuWorkspace,
 };
+use crate::glimmer_spec::DFlashRuntime;
 use crate::gpu::{self, DeviceBuf, GpuStream};
 
 /// A borrowed Glimmer model, its stream, the prefill chunk size, and the
@@ -29,6 +30,21 @@ impl<'m, 'g> GlimmerModel<'m, 'g> {
     /// Borrow one session together with this model's shared workspace.
     pub fn run<'s>(&'s mut self, session: &'s mut GlimmerGpuSession) -> GlimmerGpuRun<'s> {
         GlimmerGpuRun { session, work: &mut self.work }
+    }
+
+    /// Record what the session's first steps need, so that they are as fast as the
+    /// later ones: the decode step, or with a drafter its rounds.
+    pub fn prepare(&mut self, session: &mut GlimmerGpuSession, draft: Option<&mut DFlashRuntime>) -> Result<(), String> {
+        let (model, stream) = (self.model, self.stream);
+        let mut run = GlimmerGpuRun { session, work: &mut self.work };
+        match draft {
+            Some(d) => {
+                model.prepare_verify(&mut run, Some((&mut d.taps, &d.model.cfg.target_layers)), stream)?;
+                Ok(())
+            }
+            None if model.output_weight.for_draft() => model.prepare_verify(&mut run, None, stream),
+            None => model.prepare_decode(&mut run, stream),
+        }
     }
 
     /// Run one prefill chunk.  Used by callers that need DFlash taps,
@@ -190,7 +206,7 @@ impl<'m, 'g> Model for GlimmerModel<'m, 'g> {
                 // A one-token chunk goes through verify (Tile16 path) or the
                 // decode graph, both of which leave softcap to the caller.  A
                 // multi-token chunk softcaps inside the batch path.
-                let from_verify = last_chunk_len == 1 && self.model.output_weight.is_tile16;
+                let from_verify = last_chunk_len == 1 && self.model.output_weight.for_draft();
                 let apply_softcap = last_chunk_len == 1;
                 Ok(Out::Logits(self.read_logits_rows(1, from_verify, apply_softcap)?))
             }
@@ -204,7 +220,7 @@ impl<'m, 'g> Model for GlimmerModel<'m, 'g> {
         select: Select,
     ) -> Result<Out, String> {
         let pos = session.pos;
-        let from_verify = self.model.output_weight.is_tile16;
+        let from_verify = self.model.output_weight.for_draft();
         let t = self
             .forward_chunk(session, &[token], pos, true, None, None)?
             .ok_or_else(|| "decode produced no logits".to_string())?;

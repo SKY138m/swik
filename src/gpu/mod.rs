@@ -19,10 +19,12 @@ mod nano_prompt;
 pub use nano_prompt::*;
 pub mod nano_reference;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -425,13 +427,49 @@ pub fn probe_roundtrip_launch(
 /// Owned HIP execution stream (`Drop` destroys the stream).
 pub struct GpuStream {
     raw: *mut c_void,
+    beside: OnceCell<Option<Rc<GpuStream>>>,
 }
 
 impl GpuStream {
     pub fn new() -> Result<Self, String> {
         let mut raw = ptr::null_mut();
         check_hip(unsafe { ffi::my_hip_stream_create(&mut raw) }, "stream_create")?;
-        Ok(Self { raw })
+        Ok(Self { raw, beside: OnceCell::new() })
+    }
+
+    /// A stream whose kernels run at the same time as those of this one, if there
+    /// is any.  The first call takes some tens of milliseconds and must not come
+    /// while this stream records a graph.
+    pub fn beside(&self) -> Result<Option<Rc<GpuStream>>, String> {
+        if self.beside.get().is_none() {
+            let mut scratch = DeviceBuf::<u8>::alloc(64)?;
+            // HIP hands out hardware queues in turn.  Hold on to the streams that do
+            // not fit until one does, so the next one gets another queue.
+            let mut tried = Vec::new();
+            let mut found = None;
+            while found.is_none() && tried.len() < 8 {
+                let candidate = GpuStream::new()?;
+                let mut fits = 0;
+                check_hip(
+                    unsafe {
+                        ffi::my_hip_streams_side_by_side(
+                            candidate.raw,
+                            self.raw,
+                            scratch.as_mut_ptr() as *mut u64,
+                            &mut fits,
+                        )
+                    },
+                    "streams_side_by_side",
+                )?;
+                if fits != 0 {
+                    found = Some(Rc::new(candidate));
+                } else {
+                    tried.push(candidate);
+                }
+            }
+            let _ = self.beside.set(found);
+        }
+        Ok(self.beside.get().cloned().flatten())
     }
 
     pub fn sync(&self) -> Result<(), String> {
@@ -1458,29 +1496,7 @@ pub fn glimmer_gemv_q8_1_f32(
     if x_q8_1.len() < (k / 32) * 40 || parts.iter().any(|p| p.y.len() < p.n) {
         return Err("glimmer_gemv_q8_1_f32 buffer size mismatch".into());
     }
-    let mut launch = ffi::SwikWarmLaunch { at: warmer.bytes, bytes: 0, w: [ptr::null(); 4], size: [0; 4] };
-    let raw = parts
-        .iter_mut()
-        .enumerate()
-        .map(|(i, p)| {
-            let at = launch.at + launch.bytes;
-            *launch.w.get_mut(i).ok_or("more than four matrices")? = p.w.as_ptr();
-            launch.size[i] = p.w.len() as u64;
-            launch.bytes += launch.size[i];
-            Ok(ffi::SwikGemvPart {
-                w: p.w.as_ptr(),
-                y: p.y.as_mut_ptr(),
-                qt: p.ggml_type as i32,
-                n: i32::try_from(p.n).map_err(|_| "n overflow")?,
-                at,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if warmer.plan.len() + 8 >= warmer.state.len() / 8 {
-        return Err("too many launches for the warmer".into());
-    }
-    warmer.bytes += launch.bytes;
-    warmer.plan.push(launch);
+    let raw = warmer.plan_launch(parts)?;
     check_hip(
         unsafe {
             ffi::my_hip_glimmer_gemv_q8_1_f32(
@@ -1497,51 +1513,264 @@ pub fn glimmer_gemv_q8_1_f32(
     )
 }
 
+/// Bytes of 256 columns of 16 activation vectors, `X16` of `hip/glimmer_gemm_rows.h`.
+pub const X16_BYTES: usize = 4736;
+
+/// Up to four interleaved matrices times the same 16 activation vectors, in one launch.
+pub fn glimmer_gemm_x16(
+    x: &DeviceBuf<u8>,
+    parts: &mut [GemvPart<'_>],
+    k: usize,
+    warmer: &mut GlimmerWarmer,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if x.len() < k / 256 * X16_BYTES || parts.iter().any(|p| p.y.len() < 16 * p.n) {
+        return Err("glimmer_gemm_x16 buffer size mismatch".into());
+    }
+    // Waves enough to keep VRAM busy.
+    let tiles: usize = parts.iter().map(|p| p.n / 16).sum();
+    let mut slices = 1;
+    while tiles * slices < 768 && slices < 8 {
+        slices *= 2;
+    }
+    let raw = warmer.plan_launch(parts)?;
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_gemm_x16(
+                x.as_ptr() as *const _,
+                raw.as_ptr(),
+                raw.len() as i32,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                slices as i32,
+                warmer.state.as_mut_ptr() as *mut u64,
+                stream_ptr(stream),
+            )
+        },
+        "glimmer_gemm_x16",
+    )
+}
+
+/// All of attention between its weight products, for 16 tokens of a draft tree.
+/// `tree`: depths and masks; `None` for consecutive tokens that all see each other.
+/// `window`: `None` attends to everything, without RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_tree_attention(
+    [q, k, v]: [&DeviceBuf<f32>; 3],
+    gate: Option<&DeviceBuf<f32>>,
+    q_norm: &DeviceBuf<f32>,
+    k_norm: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    d_pos: &DeviceBuf<i32>,
+    tree: Option<[&DeviceBuf<i32>; 2]>,
+    n_heads: usize,
+    n_kv_heads: usize,
+    window: Option<usize>,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let (q_dim, kv_dim) = (n_heads * 128, n_kv_heads * 128);
+    if q.len() < 16 * q_dim
+        || gate.is_some_and(|g| g.len() < 16 * q_dim)
+        || k.len() < 16 * kv_dim
+        || v.len() < 16 * kv_dim
+        || q_norm.len() < 128
+        || k_norm.len() < 128
+        || out.len() < q_dim / 256 * X16_BYTES
+        || d_pos.len() < 1
+        || tree.iter().flatten().any(|b| b.len() < 16)
+    {
+        return Err("glimmer_tree_attention buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_tree_attention(
+                q.as_ptr(), k.as_ptr(), v.as_ptr(), q_norm.as_ptr(), k_norm.as_ptr(), k_cache.as_mut_ptr(), v_cache.as_mut_ptr(),
+                gate.map_or(ptr::null(), |g| g.as_ptr()), out.as_mut_ptr() as *mut _, d_pos.as_ptr(), tree.map_or(ptr::null(), |t| t[0].as_ptr()), tree.map_or(ptr::null(), |t| t[1].as_ptr()),
+                n_heads as i32, n_kv_heads as i32, window.unwrap_or(0) as i32, freq_base, eps, stream_ptr(stream),
+            )
+        },
+        "glimmer_tree_attention",
+    )
+}
+
+/// The drafter's convolution of 16 tokens before a branch, as X16 blocks.
+pub fn glimmer_draft_conv(
+    x: &DeviceBuf<f32>,
+    delta: &DeviceBuf<f32>,
+    base: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if x.len() < 16 * dim || delta.len() < 16 * 1664 || base.len() < 4 * dim || out.len() < dim / 256 * X16_BYTES {
+        return Err("glimmer_draft_conv buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_draft_conv(
+                x.as_ptr(), delta.as_ptr(), base.as_ptr(), out.as_mut_ptr() as *mut _, dim as i32, stream_ptr(stream),
+            )
+        },
+        "glimmer_draft_conv",
+    )
+}
+
+/// `x += conv(branch)`, then `rms_norm(x) * weight` as floats and as X16 blocks.
+/// Vector `t` of the result is that of token `t + skip`.
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_draft_post(
+    x: &mut DeviceBuf<f32>,
+    branch: &DeviceBuf<f32>,
+    delta: &DeviceBuf<f32>,
+    base: &DeviceBuf<f32>,
+    weight: &DeviceBuf<f32>,
+    out_f32: &mut DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    dim: usize,
+    eps: f32,
+    skip: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if [x.len(), branch.len(), out_f32.len()].iter().any(|&n| n < 16 * dim)
+        || delta.len() < 16 * 1664
+        || base.len() < 4 * dim
+        || weight.len() < dim
+        || out.len() < dim / 256 * X16_BYTES
+    {
+        return Err("glimmer_draft_post buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_draft_post(
+                x.as_mut_ptr(), branch.as_ptr(), delta.as_ptr(), base.as_ptr(), weight.as_ptr(), out_f32.as_mut_ptr(),
+                out.as_mut_ptr() as *mut _, dim as i32, eps, skip as i32, stream_ptr(stream),
+            )
+        },
+        "glimmer_draft_post",
+    )
+}
+
+/// 16 vectors of `k` floats as X16 blocks.
+pub fn glimmer_to_x16(src: &DeviceBuf<f32>, x: &mut DeviceBuf<u8>, k: usize, stream: Option<&GpuStream>) -> Result<(), String> {
+    if src.len() < 16 * k || x.len() < k / 256 * X16_BYTES {
+        return Err("glimmer_to_x16 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe { ffi::my_hip_glimmer_to_x16(src.as_ptr(), x.as_mut_ptr() as *mut _, k as i32, stream_ptr(stream)) },
+        "glimmer_to_x16",
+    )
+}
+
+/// `silu(a) * b`, or `a * sigmoid(b)` with `gate`, of 16 vectors of `k` floats as X16 blocks.
+pub fn glimmer_mul_to_x16(
+    a: &DeviceBuf<f32>,
+    b: &DeviceBuf<f32>,
+    x: &mut DeviceBuf<u8>,
+    k: usize,
+    gate: bool,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if a.len() < 16 * k || b.len() < 16 * k || x.len() < k / 256 * X16_BYTES {
+        return Err("glimmer_mul_to_x16 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_mul_to_x16(
+                a.as_ptr(), b.as_ptr(), x.as_mut_ptr() as *mut _, k as i32, gate as i32, stream_ptr(stream),
+            )
+        },
+        "glimmer_mul_to_x16",
+    )
+}
+
+/// `x += rms_norm(delta) * post_weight`, then `rms_norm(x) * next_weight` as X16 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_post_norm_x16(
+    x: &mut DeviceBuf<f32>,
+    delta: &DeviceBuf<f32>,
+    post_weight: &DeviceBuf<f32>,
+    next_weight: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<u8>,
+    dim: usize,
+    post_eps: f32,
+    next_eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if x.len() < 16 * dim
+        || delta.len() < 16 * dim
+        || post_weight.len() < dim
+        || next_weight.len() < dim
+        || out.len() < dim / 256 * X16_BYTES
+    {
+        return Err("glimmer_post_norm_x16 buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_post_norm_x16(
+                x.as_mut_ptr(), delta.as_ptr(), post_weight.as_ptr(), next_weight.as_ptr(), out.as_mut_ptr() as *mut _,
+                dim as i32, post_eps, next_eps, stream_ptr(stream),
+            )
+        },
+        "glimmer_post_norm_x16",
+    )
+}
+
 /// Keeps VRAM busy between the weight products of a decode step: a small kernel
 /// on a second stream reads the start of the next matrices into the last-level
 /// cache.  It only reads, so answers do not depend on it.
 pub struct GlimmerWarmer {
-    /// `None` when no stream can run beside decode; then nothing is warmed.
-    stream: Option<GpuStream>,
+    /// `None` when no stream can run beside the step; then nothing is warmed.
+    stream: Option<Rc<GpuStream>>,
     plan: Vec<ffi::SwikWarmLaunch>,
     bytes: u64,
     plan_dev: Option<DeviceBuf<u8>>,
     state: DeviceBuf<u8>,
+    groups: usize,
 }
 
 impl GlimmerWarmer {
-    /// Record the plan by passing this to every [`glimmer_gemv_q8_1_f32`] of the step.
-    pub fn new(max_launches: usize, decode: &GpuStream) -> Result<Self, String> {
-        let mut state = DeviceBuf::<u8>::alloc((9 + max_launches) * 8)?;
-        // HIP hands out hardware queues in turn.  Hold on to the streams that do
-        // not fit until one does, so the next one gets another queue.
-        let mut tried = Vec::new();
-        let mut stream = None;
-        while stream.is_none() && tried.len() < 8 {
-            let candidate = GpuStream::new()?;
-            let mut fits = 0;
-            check_hip(
-                unsafe {
-                    ffi::my_hip_streams_side_by_side(
-                        candidate.as_ptr(),
-                        decode.as_ptr(),
-                        state.as_mut_ptr() as *mut u64,
-                        &mut fits,
-                    )
-                },
-                "streams_side_by_side",
-            )?;
-            if fits != 0 {
-                stream = Some(candidate);
-            } else {
-                tried.push(candidate);
-            }
-        }
-        Ok(Self { stream, plan: Vec::new(), bytes: 0, plan_dev: None, state })
+    /// Record the plan by passing this to every weight product of the step.
+    /// `groups` workgroups read; more of them get in the way of the products.
+    pub fn new(max_launches: usize, groups: usize) -> Result<Self, String> {
+        let state = DeviceBuf::<u8>::alloc((9 + max_launches) * 8)?;
+        Ok(Self { stream: None, plan: Vec::new(), bytes: 0, plan_dev: None, state, groups })
     }
 
-    /// Forget the plan, to record another one.  No step may be running.
-    pub fn clear(&mut self) -> Result<(), String> {
+    /// Add a launch to the plan.  Returns its matrices as the kernels take them.
+    fn plan_launch(&mut self, parts: &mut [GemvPart<'_>]) -> Result<Vec<ffi::SwikGemvPart>, String> {
+        let mut launch = ffi::SwikWarmLaunch { at: self.bytes, bytes: 0, w: [ptr::null(); 4], size: [0; 4] };
+        let raw = parts
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| {
+                let at = launch.at + launch.bytes;
+                *launch.w.get_mut(i).ok_or("more than four matrices")? = p.w.as_ptr();
+                launch.size[i] = p.w.len() as u64;
+                launch.bytes += launch.size[i];
+                Ok(ffi::SwikGemvPart {
+                    w: p.w.as_ptr(),
+                    y: p.y.as_mut_ptr(),
+                    qt: p.ggml_type as i32,
+                    n: i32::try_from(p.n).map_err(|_| "n overflow")?,
+                    at,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if self.plan.len() + 8 >= self.state.len() / 8 {
+            return Err("too many launches for the warmer".into());
+        }
+        self.bytes += launch.bytes;
+        self.plan.push(launch);
+        Ok(raw)
+    }
+
+    /// Forget the plan, to record another one for steps on `decode`.  No step may
+    /// be running.
+    pub fn clear(&mut self, decode: &GpuStream) -> Result<(), String> {
+        self.stream = decode.beside()?;
         if let Some(stream) = &self.stream {
             stream.sync()?;
         }
@@ -1568,6 +1797,7 @@ impl GlimmerWarmer {
                     plan as *const ffi::SwikWarmLaunch,
                     self.plan.len() as i32,
                     self.state.as_mut_ptr() as *mut u64,
+                    self.groups as i32,
                     stream.as_ptr(),
                 )
             },
@@ -1589,38 +1819,47 @@ impl Drop for GlimmerWarmer {
     }
 }
 
-/// What one Glimmer decode step gets from the host and gives back, in pinned
-/// memory that the GPU reads and writes itself.  Copies from and to ordinary
-/// memory leave the GPU idle between two tokens.
+/// What a Glimmer step gets from the host and gives back, in pinned memory that
+/// the GPU reads and writes itself.  Copies from and to ordinary memory leave the
+/// GPU idle between two steps.
 pub struct GlimmerStepIo {
     host: HostPinnedBuf,
+    out: usize, // offset of the results after the tokens
 }
 
 impl GlimmerStepIo {
-    const ROW: usize = 256; // offset of the embedding row; the token and the position come first
+    // In 32-bit words: 16 tokens that come back, the position, 16 depths, 16 masks.
+    const POS: usize = 16;
+    const ROWS: usize = 64;
 
-    pub fn new(n_embd: usize) -> Result<Self, String> {
-        Ok(Self { host: HostPinnedBuf::alloc(Self::ROW + n_embd * 4, true)? })
+    /// For `n` floats of embedding rows, and `out` words of results besides tokens.
+    pub fn new(n: usize, out: usize) -> Result<Self, String> {
+        Ok(Self { host: HostPinnedBuf::alloc((Self::ROWS + n + out) * 4, true)?, out: Self::ROWS + n })
     }
 
-    /// Record the kernel that brings the input of a step into VRAM.
+    /// Record the kernel that brings the input of a step into VRAM.  `tree`: the
+    /// depths and masks of a draft tree.
     pub fn record_input(
         &self,
         d_pos: &mut DeviceBuf<i32>,
+        tree: Option<[&mut DeviceBuf<i32>; 2]>,
         x: &mut DeviceBuf<f32>,
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
-        let n = (self.host.len() - Self::ROW) / 4;
-        if d_pos.len() < 1 || x.len() < n {
+        let n = self.out - Self::ROWS;
+        if d_pos.len() < 1 || x.len() < n || tree.iter().flatten().any(|b| b.len() < 16) {
             return Err("glimmer_step_input invalid buffer lengths".into());
         }
-        let base = self.host.device_ptr()? as *const u8;
+        let base = self.host.device_ptr()? as *const i32;
+        let [depths, masks] = tree.map_or([ptr::null_mut(); 2], |t| t.map(|b| b.as_mut_ptr()));
         check_hip(
             unsafe {
                 ffi::my_hip_glimmer_step_input(
-                    base.add(4) as *const i32,
-                    base.add(Self::ROW) as *const f32,
+                    base.add(Self::POS),
+                    base.add(Self::ROWS) as *const f32,
                     d_pos.as_mut_ptr(),
+                    depths,
+                    masks,
                     x.as_mut_ptr(),
                     i32::try_from(n).map_err(|_| "n_embd overflow")?,
                     stream_ptr(stream),
@@ -1630,28 +1869,92 @@ impl GlimmerStepIo {
         )
     }
 
-    /// Record the choice of the next token; [`Self::next_token`] reads it.
-    pub fn record_argmax(&self, logits: &DeviceBuf<f32>, stream: Option<&GpuStream>) -> Result<(), String> {
-        let n = i32::try_from(logits.len()).map_err(|_| "n overflow")?;
+    /// Record the choice of the next token of each of `rows` rows of `logits`;
+    /// [`Self::tokens`] reads them.
+    pub fn record_argmax(
+        &self,
+        logits: &DeviceBuf<f32>,
+        rows: usize,
+        n_vocab: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        if rows > 16 || logits.len() < rows * n_vocab {
+            return Err("glimmer step argmax invalid buffer lengths".into());
+        }
+        let (rows, n) = (rows as i32, i32::try_from(n_vocab).map_err(|_| "n overflow")?);
         let out = self.host.device_ptr()? as *mut i32;
-        check_hip(unsafe { ffi::my_hip_argmax_f32(logits.as_ptr(), out, n, stream_ptr(stream)) }, "argmax_f32")
+        check_hip(
+            unsafe { ffi::my_hip_argmax_batch_f32(logits.as_ptr(), out, rows, n, stream_ptr(stream)) },
+            "argmax_batch_f32",
+        )
+    }
+
+    /// Record the 16 best tokens of each row and their logits: `rows * 16` words
+    /// each at the start of [`Self::results`].
+    pub fn record_top16(
+        &self,
+        logits: &DeviceBuf<f32>,
+        rows: usize,
+        n_vocab: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        if logits.len() < rows * n_vocab || self.host.len() / 4 < self.out + rows * 32 {
+            return Err("glimmer step top16 invalid buffer lengths".into());
+        }
+        let ids = unsafe { (self.host.device_ptr()? as *mut i32).add(self.out) };
+        check_hip(
+            unsafe {
+                ffi::my_hip_topk16_logits_f32(
+                    logits.as_ptr(), ids, ids.add(rows * 16) as *mut f32, rows as i32,
+                    i32::try_from(n_vocab).map_err(|_| "n overflow")?, 1.0, 0.0, stream_ptr(stream),
+                )
+            },
+            "topk16_logits_f32",
+        )
+    }
+
+    /// Record a copy of the first `n` floats of `src` to word `at` of [`Self::results`].
+    pub fn record_copy(&self, src: &DeviceBuf<f32>, n: usize, at: usize, stream: Option<&GpuStream>) -> Result<(), String> {
+        if src.len() < n || self.host.len() / 4 < self.out + at + n {
+            return Err("glimmer step copy invalid buffer lengths".into());
+        }
+        let out = unsafe { (self.host.device_ptr()? as *mut f32).add(self.out + at) };
+        check_hip(unsafe { ffi::my_hip_copy_f32(src.as_ptr(), out, 0, n as i32, stream_ptr(stream)) }, "copy_f32")
+    }
+
+    fn words(&mut self) -> &mut [u32] {
+        let n = self.host.len() / 4;
+        unsafe { std::slice::from_raw_parts_mut(self.host.as_mut_ptr() as *mut u32, n) }
     }
 
     /// Set the input of the next step.  No step may be running.
-    pub fn set_input(&mut self, pos: i32, row: &[f32]) -> Result<(), String> {
-        let host = self.host.as_mut_slice();
-        if host.len() != Self::ROW + row.len() * 4 {
+    pub fn set_input(&mut self, pos: i32, tree: Option<[&[i32]; 2]>, rows: &[f32]) -> Result<(), String> {
+        let end = self.out;
+        let host = self.words();
+        if end - Self::ROWS != rows.len() || tree.iter().flatten().any(|t| t.len() != 16) {
             return Err("glimmer step input has the wrong length".into());
         }
-        host[4..8].copy_from_slice(&pos.to_ne_bytes());
-        host[Self::ROW..].copy_from_slice(unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) });
+        host[Self::POS] = pos as u32;
+        for (i, &v) in tree.iter().flatten().flat_map(|t| t.iter()).enumerate() {
+            host[Self::POS + 1 + i] = v as u32;
+        }
+        for (h, v) in host[Self::ROWS..end].iter_mut().zip(rows) {
+            *h = v.to_bits();
+        }
         Ok(())
     }
 
-    /// Wait for the step on `stream` and return its token.
-    pub fn next_token(&self, stream: &GpuStream) -> Result<i32, String> {
+    /// Wait for the step on `stream` and return its tokens.
+    pub fn tokens(&self, stream: &GpuStream) -> Result<[i32; 16], String> {
         stream.sync()?;
-        Ok(unsafe { std::ptr::read_volatile(self.host.as_ptr() as *const i32) })
+        Ok(unsafe { std::ptr::read_volatile(self.host.as_ptr() as *const [i32; 16]) })
+    }
+
+    /// Wait for the step on `stream` and return its results besides tokens.
+    pub fn results(&mut self, stream: &GpuStream) -> Result<&[u32], String> {
+        stream.sync()?;
+        let at = self.out;
+        Ok(&self.words()[at..])
     }
 }
 
@@ -5821,67 +6124,6 @@ pub fn matmul_quant_wmma16_i8_il(
             )
         },
         "matmul_quant_wmma16_i8_il",
-    )
-}
-
-/// One matrix in a fused IL IU8 projection dispatch.
-#[derive(Clone, Copy)]
-pub struct FusedIlOp {
-    pub w: *const u8,
-    pub y: *mut f32,
-    pub n: usize,
-    pub qt: u32,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_quant_wmma16_i8_il_fused(
-    x_i8: &DeviceBuf<i8>,
-    x_scales: &DeviceBuf<f32>,
-    x_sum16: &DeviceBuf<f32>,
-    ops: &[FusedIlOp],
-    m: usize,
-    k: usize,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if ops.is_empty() || ops.len() > 4 || m == 0 || m > 16 || k == 0 || k % 256 != 0 {
-        return Err("matmul_quant_wmma16_i8_il_fused invalid args".into());
-    }
-    if x_i8.len() < m * k
-        || x_scales.len() < m * (k / 256)
-        || x_sum16.len() < m * (k / 16)
-    {
-        return Err("matmul_quant_wmma16_i8_il_fused activation buffer too small".into());
-    }
-    let mut w = [std::ptr::null::<u8>(); 4];
-    let mut y = [std::ptr::null_mut::<f32>(); 4];
-    let mut n = [0i32; 4];
-    let mut qt = [0i32; 4];
-    for (i, op) in ops.iter().enumerate() {
-        if op.w.is_null() || op.y.is_null() {
-            return Err("matmul_quant_wmma16_i8_il_fused null op".into());
-        }
-        w[i] = op.w;
-        y[i] = op.y;
-        n[i] = i32::try_from(op.n).map_err(|_| "n overflow")?;
-        qt[i] = i32::try_from(op.qt).map_err(|_| "qt overflow")?;
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_matmul_quant_wmma16_i8_il_fused(
-                x_i8.as_ptr(),
-                x_scales.as_ptr(),
-                x_sum16.as_ptr(),
-                w[0], y[0], n[0], qt[0],
-                w[1], y[1], n[1], qt[1],
-                w[2], y[2], n[2], qt[2],
-                w[3], y[3], n[3], qt[3],
-                ops.len() as i32,
-                i32::try_from(m).map_err(|_| "m overflow")?,
-                i32::try_from(k).map_err(|_| "k overflow")?,
-                stream_ptr(stream),
-            )
-        },
-        "matmul_quant_wmma16_i8_il_fused",
     )
 }
 

@@ -507,6 +507,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(16))?;
     let mut engine = GlimmerModel::new(&model, &stream, chunk, workspace);
     let mut session = engine.new_session(max_seq)?;
+    engine.prepare(&mut session, dflash.as_mut())?;
     let use_spec = dflash.is_some() || cli.use_suffix;
     let t_pre = Instant::now();
     let mut pos = 0usize;

@@ -146,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(16))?;
     let mut engine = GlimmerModel::new(&model, &stream, chunk, workspace);
     let mut session = engine.new_session(max_seq)?;
+    engine.prepare(&mut session, dflash.as_mut())?;
     let use_spec = dflash.is_some() || use_suffix;
 
     // Prefill.  The normal greedy path goes through the model-independent

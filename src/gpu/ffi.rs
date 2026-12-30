@@ -326,10 +326,83 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_glimmer_gemm_x16(
+        x: *const c_void,
+        parts: *const SwikGemvPart,
+        count: i32,
+        k: i32,
+        slices: i32,
+        progress: *mut u64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_tree_attention(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        gate: *const f32,
+        out: *mut c_void,
+        d_pos: *const i32,
+        d_depths: *const i32,
+        d_mask: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        window: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_draft_conv(
+        x: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        out: *mut c_void,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_draft_post(
+        x: *mut f32,
+        branch: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        weight: *const f32,
+        out_f32: *mut f32,
+        out: *mut c_void,
+        dim: i32,
+        eps: f32,
+        skip: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_to_x16(src: *const f32, x: *mut c_void, k: i32, stream: *mut c_void) -> i32;
+    pub fn my_hip_glimmer_mul_to_x16(
+        a: *const f32,
+        b: *const f32,
+        x: *mut c_void,
+        k: i32,
+        mode: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_post_norm_x16(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        out: *mut c_void,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_glimmer_step_input(
-        host_pos: *const i32,
+        host_ints: *const i32,
         host_x: *const f32,
         d_pos: *mut i32,
+        d_depths: *mut i32,
+        d_masks: *mut i32,
         x: *mut f32,
         n: i32,
         stream: *mut c_void,
@@ -339,6 +412,7 @@ unsafe extern "C" {
         plan: *const SwikWarmLaunch,
         count: i32,
         state: *mut u64,
+        groups: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1369,32 +1443,6 @@ unsafe extern "C" {
         quant_type: i32,
         m: i32,
         n: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_matmul_quant_wmma16_i8_il_fused(
-        x_i8: *const i8,
-        x_scales: *const f32,
-        x_sum16: *const f32,
-        w0: *const u8,
-        y0: *mut f32,
-        n0: i32,
-        qt0: i32,
-        w1: *const u8,
-        y1: *mut f32,
-        n1: i32,
-        qt1: i32,
-        w2: *const u8,
-        y2: *mut f32,
-        n2: i32,
-        qt2: i32,
-        w3: *const u8,
-        y3: *mut f32,
-        n3: i32,
-        qt3: i32,
-        n_ops: i32,
-        m: i32,
         k: i32,
         stream: *mut c_void,
     ) -> i32;
