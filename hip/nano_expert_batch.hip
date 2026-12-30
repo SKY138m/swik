@@ -1,0 +1,212 @@
+// Routed experts with their addresses and token lists in the launch itself.
+//
+// nano_expert_grouped_kernel reads a pointer table and five index arrays that
+// the host copies to VRAM before every launch.  Here they travel with the
+// kernel arguments, so nothing has to be copied first, and the up projection
+// goes on to relu(16 tanh(x / 16))^2 and Q8_K: a workgroup owns the 256 rows of
+// one Q8_K block and keeps them in LDS.
+//
+// Same bits as nano_expert_grouped_kernel followed by nano_act_kernel<true>.
+
+#include "kernels.h"
+#include "nano_act.h"
+
+#include "nano_expert.h" // contraction is off from here on
+
+#include "launch.h"
+
+namespace {
+
+using namespace nano_wave;
+using namespace sb32;
+
+constexpr int kMaxGroups = 160;
+constexpr int kMaxItems = 160;
+constexpr int kTokens = 8;     // activation rows per pass over the weights
+constexpr int kBlockRows = 256;
+
+struct ExpertBatch {
+    const uint8_t* q8;   // activation rows of n_blocks Q8_K blocks
+    void*          out;  // up: Q8_K blocks, down: f32 rows; one row set per slot
+    int32_t        n;
+    int32_t        n_blocks;
+    int32_t        down_offset;
+    int32_t        rows_per_wave;
+    uint64_t       base[kMaxGroups];      // expert address
+    uint16_t       first[kMaxGroups + 1]; // items of group g: first[g] .. first[g + 1]
+    uint16_t       row[kMaxItems];        // activation row of an item
+    uint16_t       slot[kMaxItems];       // output slot of an item
+};
+static_assert(sizeof(ExpertBatch) <= 4096, "kernel arguments are limited to 4 KB");
+
+// Rows [row0, row0 + rows) of items [at, at + count) with the widest decode
+// that still fits the registers.
+template <int QT, class Store>
+__device__ __forceinline__ void rows_of(
+    const Store& store, const uint8_t* matrix, const uint8_t* const* q8, int count,
+    const ExpertBatch& a, int row0, int rows, const uint64_t* lut
+) {
+    if (count == 1) {
+        expert_rows_to<QT, 1, 1>(store, matrix, q8, 1, a.n, a.n_blocks, row0, rows, lut);
+    } else if (count == 2) {
+        expert_rows_to<QT, 2, 2>(store, matrix, q8, 2, a.n, a.n_blocks, row0, rows, lut);
+    } else if (count <= 4) {
+        expert_rows_to<QT, 4, 1>(store, matrix, q8, count, a.n, a.n_blocks, row0, rows, lut);
+    } else {
+        expert_rows_to<QT, 8, 1>(store, matrix, q8, count, a.n, a.n_blocks, row0, rows, lut);
+    }
+}
+
+// The same for the up matrices.
+template <int QT, class Store>
+__device__ __forceinline__ void up_rows_of(
+    const Store& store, const uint8_t* matrix, const uint8_t* const* q8, int count,
+    int n, int row0, int rows, const uint64_t* lut
+) {
+    if (count == 1) expert_rows3_to<QT, 1, 2>(store, matrix, q8, 1, n, row0, rows, lut);
+    else expert_rows3_to<QT, 8, 1>(store, matrix, q8, count, n, row0, rows, lut);
+}
+
+// Block x of the activations of every item of group y.
+template <int QT>
+__global__ void __launch_bounds__(256) nano_expert_up_act_kernel(const ExpertBatch a) {
+    __shared__ uint64_t s_lut[lut_bytes(QT) / 8];
+    __shared__ float4 s_val[kTokens][kBlockRows / 4];
+    fill_lut(QT, s_lut);
+    expert_barrier();
+
+    const int group = blockIdx.y;
+    const int wave = threadIdx.x >> 5;
+    const int first = a.first[group], end = a.first[group + 1];
+    const uint8_t* matrix = reinterpret_cast<const uint8_t*>(a.base[group]) + a.down_offset;
+    const size_t stride = static_cast<size_t>(a.n_blocks) * kQ8KBytes;
+    const int block0 = static_cast<int>(blockIdx.x) * kBlockRows;
+    constexpr int kRows = kBlockRows / 8;
+
+    for (int at = first; at < end; at += kTokens) {
+        const int count = end - at < kTokens ? end - at : kTokens;
+        const uint8_t* q8[kTokens];
+#pragma unroll
+        for (int c = 0; c < kTokens; ++c) {
+            q8[c] = a.q8 + static_cast<size_t>(a.row[c < count ? at + c : at]) * stride;
+        }
+        const auto store = [&](int t, int row, float v) {
+            reinterpret_cast<float*>(s_val[t])[row - block0] = v;
+        };
+        up_rows_of<QT>(store, matrix, q8, count, a.n, block0 + wave * kRows, kRows, s_lut);
+        expert_barrier();
+        // Wave c quantizes the block of token c.
+        if (wave < count) {
+            const size_t block = static_cast<size_t>(a.slot[at + wave]) * (a.n / kBlockRows) + blockIdx.x;
+            store_q8k<true>(reinterpret_cast<const float*>(s_val[wave]),
+                            static_cast<uint8_t*>(a.out) + block * kQ8KBytes);
+        }
+        expert_barrier();
+    }
+}
+
+template <int QT>
+__global__ void __launch_bounds__(256) nano_expert_down_kernel(const ExpertBatch a) {
+    __shared__ uint64_t s_lut[lut_bytes(QT) / 8];
+    fill_lut(QT, s_lut);
+    expert_barrier();
+
+    const int row0 = (static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * a.rows_per_wave;
+    if (row0 >= a.n) return;
+    const int group = blockIdx.y;
+    const int first = a.first[group], end = a.first[group + 1];
+    const uint8_t* matrix = reinterpret_cast<const uint8_t*>(a.base[group]) + a.down_offset;
+    const size_t stride = static_cast<size_t>(a.n_blocks) * kQ8KBytes;
+
+    for (int at = first; at < end; at += kTokens) {
+        const int count = end - at < kTokens ? end - at : kTokens;
+        const uint8_t* q8[kTokens];
+        float* o[kTokens];
+#pragma unroll
+        for (int c = 0; c < kTokens; ++c) {
+            const int i = c < count ? at + c : at;
+            q8[c] = a.q8 + static_cast<size_t>(a.row[i]) * stride;
+            o[c] = static_cast<float*>(a.out) + static_cast<size_t>(a.slot[i]) * a.n;
+        }
+        const auto store = [&](int t, int row, float v) { o[t][row] = v; };
+        rows_of<QT>(store, matrix, q8, count, a, row0, a.rows_per_wave, s_lut);
+    }
+}
+
+int pick_rows_per_wave(int64_t rows) {
+    int r = 1;
+    while (r < 8 && rows / (2 * r) >= 5120) r *= 2;
+    return r;
+}
+
+} // namespace
+
+#define SWIK_EXPERT_TYPES(X) \
+    X(kIQ2_XXS) X(kIQ2_XS) X(kIQ2_S) X(kIQ3_XXS) X(kIQ3_S) X(kIQ1_M)
+
+extern "C" {
+
+int32_t my_hip_nano_expert_batch(
+    const uint8_t*  q8_blocks,
+    void*           out,
+    const uint64_t* group_base,
+    const uint32_t* group_counts,
+    const uint32_t* item_row,
+    const uint32_t* item_slot,
+    int32_t         n_groups,
+    int32_t         rows,
+    int32_t         n_blocks,
+    int32_t         weight_type,
+    int32_t         block_bytes_arg,
+    int32_t         down_offset,
+    int32_t         up_act,
+    void*           stream
+) {
+    if (q8_blocks == nullptr || out == nullptr || group_base == nullptr ||
+        group_counts == nullptr || item_row == nullptr || item_slot == nullptr ||
+        n_groups <= 0 || n_groups > kMaxGroups || rows <= 0 || n_blocks <= 0 ||
+        down_offset < 0 || block_bytes(weight_type) != block_bytes_arg ||
+        (up_act && (rows % kBlockRows != 0 || n_blocks != 3))) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    ExpertBatch a = {};
+    a.q8 = q8_blocks;
+    a.out = out;
+    a.n = rows;
+    a.n_blocks = n_blocks;
+    a.down_offset = down_offset;
+    a.rows_per_wave = pick_rows_per_wave(static_cast<int64_t>(rows) * n_groups);
+    uint32_t items = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        if (group_base[g] == 0 || group_counts[g] == 0 || items + group_counts[g] > kMaxItems) {
+            return static_cast<int32_t>(hipErrorInvalidValue);
+        }
+        a.base[g] = group_base[g];
+        a.first[g] = static_cast<uint16_t>(items);
+        items += group_counts[g];
+    }
+    a.first[n_groups] = static_cast<uint16_t>(items);
+    for (uint32_t i = 0; i < items; ++i) {
+        if (item_row[i] > 0xFFFFu || item_slot[i] > 0xFFFFu) {
+            return static_cast<int32_t>(hipErrorInvalidValue);
+        }
+        a.row[i] = static_cast<uint16_t>(item_row[i]);
+        a.slot[i] = static_cast<uint16_t>(item_slot[i]);
+    }
+    const int wg_rows = up_act ? kBlockRows : 8 * a.rows_per_wave;
+    const dim3 grid((rows + wg_rows - 1) / wg_rows, n_groups);
+    const dim3 block(256);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (weight_type) {
+#define X(QT) case QT: \
+        if (up_act) hipLaunchKernelGGL((nano_expert_up_act_kernel<QT>), grid, block, 0, s, a); \
+        else hipLaunchKernelGGL((nano_expert_down_kernel<QT>), grid, block, 0, s, a); \
+        break;
+        SWIK_EXPERT_TYPES(X)
+#undef X
+        default: return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+} // extern "C"

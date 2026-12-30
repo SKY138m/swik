@@ -749,7 +749,7 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
     let used = cfg.n_expert_used;
     let tokens = 4usize;
 
-    // 1. Check router_batch_fast vs 4x nano_moe_router_f32 on the first MoE layer.
+    // 1. Check nano_router_f32 vs 4x nano_moe_router_f32 on the first MoE layer.
     let first_moe = (0..cfg.n_layer)
         .find(|&il| cfg.is_moe(il))
         .ok_or("no MoE layer in model")?;
@@ -761,13 +761,12 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
         swik::tensor::load_tensor_f32(&cpu.gguf, &format!("blk.{first_moe}.exp_probs_b.bias"))?;
     let gate_dev = DeviceBuf::from_slice(&gate_host, Some(&stream))?;
     let bias_dev = DeviceBuf::from_slice(&bias_host, Some(&stream))?;
-    let mut sel_dev = DeviceBuf::<f32>::alloc(tokens * n_expert)?;
-    let mut prob_dev = DeviceBuf::<f32>::alloc(tokens * n_expert)?;
+    let packed = gpu::RouterGate::upload(&gate_host, n_expert, e, Some(&stream))?;
+    let mut scratch = gpu::RouterScratch::new(tokens, n_expert, Some(&stream))?;
     let mut b_probs = DeviceBuf::<f32>::alloc(tokens * used)?;
     let mut b_ids = DeviceBuf::<u32>::alloc(tokens * used)?;
-    gpu::nano_moe_router_batch_fast_f32(
-        &x_dev, &gate_dev, &bias_dev, &mut sel_dev, &mut prob_dev,
-        &mut b_probs, &mut b_ids, tokens, e, n_expert, used,
+    gpu::nano_router_f32(
+        &x_dev, &packed, &bias_dev, &mut scratch, &mut b_probs, &mut b_ids, None, tokens, used,
         cfg.router_bias_on_logits, Some(&stream),
     )?;
     let got_ids = b_ids.to_vec(Some(&stream))?;
@@ -792,32 +791,11 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
         }
     }
     println!("[grouped] router: id_diff={router_id_diff} prob_max_abs={router_prob_max:.6e}");
-    if router_id_diff != 0 || router_prob_max != 0.0 {
+    // The fused router adds the same products in another order.
+    if router_id_diff != 0 || router_prob_max > 1e-6 {
         return Err(format!(
-            "router_batch_fast mismatch: id_diff={router_id_diff} prob_max={router_prob_max}"
+            "nano_router_f32 mismatch: id_diff={router_id_diff} prob_max={router_prob_max}"
         ));
-    }
-
-    // 1b. Check warp Q8_K quantize + fused relu_sqr_q8k_warp vs scalar/nightly kernels.
-    let q_in = make_vec(16 * 256, 0x5555_6666_7777_8888);
-    let q_dev = DeviceBuf::from_slice(&q_in, Some(&stream))?;
-    let mut q_ref = DeviceBuf::<u8>::alloc(16 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-    let mut q_warp = DeviceBuf::<u8>::alloc(16 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-    gpu::nano_moe_quantize_q8k_f32(&q_dev, &mut q_ref, 16, Some(&stream))?;
-    gpu::nano_moe_quantize_q8k_warp_f32(&q_dev, &mut q_warp, 16, Some(&stream))?;
-    let qr = q_ref.to_vec(Some(&stream))?;
-    let qw = q_warp.to_vec(Some(&stream))?;
-    let q_diff = qr.iter().zip(qw.iter()).filter(|(a, b)| a != b).count();
-    let mut rq_ref = DeviceBuf::<u8>::alloc(16 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-    let mut rq_warp = DeviceBuf::<u8>::alloc(16 * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-    gpu::nano_moe_relu_sqr_q8k_f32(&q_dev, &mut rq_ref, 16, Some(&stream))?;
-    gpu::nano_moe_relu_sqr_q8k_warp_f32(&q_dev, &mut rq_warp, 16, Some(&stream))?;
-    let rqr = rq_ref.to_vec(Some(&stream))?;
-    let rqw = rq_warp.to_vec(Some(&stream))?;
-    let rq_diff = rqr.iter().zip(rqw.iter()).filter(|(a, b)| a != b).count();
-    println!("[grouped] q8k_warp byte_diff={q_diff} relu_sqr_q8k_warp byte_diff={rq_diff}");
-    if q_diff != 0 || rq_diff != 0 {
-        return Err(format!("q8k warp mismatch: q_diff={q_diff} rq_diff={rq_diff}"));
     }
 
     // 2. Check grouped_dot vs nano_moe_expert_dot_f32 for every unique (up_dtype, down_dtype) pair across layers.
@@ -858,7 +836,7 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
         let down_blocks = f / 256;
         let mut q8_lat =
             DeviceBuf::<u8>::alloc(tokens * up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-        gpu::nano_moe_quantize_q8k_warp_f32(&lat_dev, &mut q8_lat, tokens * up_blocks, Some(&stream))?;
+        gpu::nano_moe_quantize_q8k_f32(&lat_dev, &mut q8_lat, tokens * up_blocks, Some(&stream))?;
 
         let g_ids = DeviceBuf::from_slice(&[0u32, 1, 2], Some(&stream))?;
         let g_offs = DeviceBuf::from_slice(&[0u32, 3, 6], Some(&stream))?;
@@ -897,7 +875,7 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
         let act_dev = DeviceBuf::from_slice(&ref_up_all, Some(&stream))?;
         let mut q8_act =
             DeviceBuf::<u8>::alloc(8 * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
-        gpu::nano_moe_quantize_q8k_warp_f32(&act_dev, &mut q8_act, 8 * down_blocks, Some(&stream))?;
+        gpu::nano_moe_quantize_q8k_f32(&act_dev, &mut q8_act, 8 * down_blocks, Some(&stream))?;
         let mut g_down = DeviceBuf::<f32>::alloc(8 * d)?;
         gpu::nano_moe_expert_dot_grouped_f32(
             &q8_act, &table_dev, &g_ids, &g_offs, &g_cnts, &it_slot, &it_slot,

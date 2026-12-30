@@ -26,8 +26,16 @@
 // Workgroup barrier for data exchanged through LDS (__shared__) only.
 // __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
 // in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+// The LDS wait is spelled out: some LLVM versions leave it out of a "local"
+// release fence on gfx12 (fixed in llvm-project #159282).
+#if defined(__AMDGCN__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define LDS_WAIT() __asm__ volatile("s_wait_dscnt 0x0" ::: "memory")
+#else
+#define LDS_WAIT() ((void)0)
+#endif
 #define LDS_BARRIER()                                               \
     do {                                                            \
+        LDS_WAIT();                                                 \
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
         __builtin_amdgcn_s_barrier();                               \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \

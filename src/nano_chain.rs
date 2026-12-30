@@ -1,0 +1,121 @@
+//! One MoE layer with attention, routed experts and shared expert side by side.
+//!
+//! The experts need the router's picks and the input from before the attention
+//! block; the shared expert needs the output of that block.  So a layer is two
+//! chains that meet only in the last stream update.  Each line below is one
+//! ordinary launch and the launches that run beside it (see `gpu::beside`):
+//!
+//! | attention chain              | expert chain                    |
+//! |------------------------------|---------------------------------|
+//! | projections + latent down    | router, picks to host memory    |
+//! | GDP core                     | Q8_K of the latent rows         |
+//! | output projection            | experts up + activation         |
+//! | stream update, FFN input     | experts down                    |
+//! | shared expert up + activation| combine, norm                   |
+//! | shared expert down + latent up (one launch)                    |
+//! | stream update, inputs of the next layer                        |
+//!
+//! The host reads the picks while the GPU is still in the first three lines, so
+//! it never waits with an empty queue.  Missed experts are copied on their own
+//! stream meanwhile and computed after the shared expert.
+
+use crate::gpu::{self, Beside, DeviceBuf, GpuStream};
+use crate::nano::config::NanoConfig;
+use crate::nano_full::{NanoFullState, after_attention, layer_reads, split_reads};
+use crate::nano_gdp::{GdpVerifyPlan, NanoGdpModel};
+use crate::nano_gpu::{NanoGpuModel, NanoNormed, NanoWrite};
+use crate::nano_moe::NanoMoeModel;
+use crate::nano_sparse::NanoSparseModel;
+
+/// Most tokens the sparse attention takes in one run of its kernels.
+const SPARSE_RUN: usize = 16;
+
+pub(crate) struct Chain<'a> {
+    pub cfg: &'a NanoConfig,
+    pub gpu: &'a NanoGpuModel,
+    pub gdp: &'a NanoGdpModel,
+    pub sparse: &'a NanoSparseModel,
+    pub moe: &'a mut NanoMoeModel,
+    pub state: &'a mut NanoFullState,
+    /// Keep the GDP state and return a plan per layer.
+    pub verify: bool,
+    pub stream: &'a GpuStream,
+}
+
+impl Chain<'_> {
+    /// Run MoE layer `il` for `tokens` tokens.  `normed` holds the reads of
+    /// [`layer_reads`]; the result holds those of the next layer.
+    pub(crate) fn moe_layer(
+        &mut self,
+        il: usize,
+        normed: Vec<NanoNormed>,
+        streams: &mut DeviceBuf<f32>,
+        tokens: usize,
+    ) -> Result<(Vec<NanoNormed>, Option<GdpVerifyPlan>), String> {
+        let stream = self.stream;
+        let _beside = Beside::begin(stream);
+        let (shortcut, attn_x) = split_reads(normed)?;
+        let shortcut = shortcut.ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+        let mut run = self.moe.begin_run(il, &shortcut, tokens, self.verify, stream)?;
+
+        let mut plan = None;
+        let mut own = None;
+        if self.cfg.is_gdp(il) {
+            let gdp_state = self
+                .state
+                .gdp
+                .get_mut(il)
+                .and_then(|st| st.as_mut())
+                .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
+            let latent = self.moe.latent_job(&mut run, &shortcut)?;
+            gpu::beside_next(stream);
+            let mut attn = self.gdp.begin_run(il, &attn_x.q8, tokens, Some(latent), stream)?;
+            self.gdp.core_run(&mut attn, gdp_state, self.verify, stream)?;
+            gpu::beside_next(stream);
+            self.moe.quant_latent(&mut run, stream)?;
+            let out = self.gdp.output_run(&mut attn, stream)?;
+            if self.verify {
+                plan = Some(attn.into_plan(out)?);
+            } else {
+                own = Some(out);
+            }
+            self.moe.take_picks(&mut run, stream)?;
+            self.moe.hits_up(&mut run, true, stream)?;
+            self.moe.start_copies(&mut run)?;
+        } else {
+            let cache = self
+                .state
+                .kv
+                .layer_mut(il)
+                .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
+            let latent = self.moe.latent_job(&mut run, &shortcut)?;
+            gpu::beside_next(stream);
+            gpu::quant_gemv_multi_f32(&mut [latent], tokens, Some(stream))?;
+            if tokens <= SPARSE_RUN {
+                // Its first launch is the projection of `attn_x`.
+                gpu::beside_next(stream);
+            }
+            own = Some(self.sparse.forward_normed(il, &attn_x, tokens, cache, stream)?);
+            // Beside the output projection; the latent rows ended long before.
+            gpu::beside_next(stream);
+            self.moe.quant_latent(&mut run, stream)?;
+            self.moe.take_picks(&mut run, stream)?;
+            self.moe.start_copies(&mut run)?;
+        }
+
+        let update = plan.as_ref().map(|p| &p.updates).or(own.as_ref()).ok_or("no attention update")?;
+        let write = Some(NanoWrite::attn(il, update));
+        let mut ffn = self.gpu.step(streams, write, &after_attention(self.cfg, il), tokens, stream)?;
+        if !self.cfg.is_gdp(il) {
+            // The latent rows were quantized one launch later than above.
+            self.moe.hits_up(&mut run, true, stream)?;
+        } else {
+            self.moe.hits_down(&mut run, true, stream)?;
+        }
+        let ffn_x = ffn.pop().ok_or("missing FFN input")?;
+        let (update, _) = self.moe.finish_run(self.gpu, run, &ffn_x.q8, stream)?;
+        let write = Some(NanoWrite::ffn(il, &update));
+        let next = self.gpu.step(streams, write, &layer_reads(self.cfg, il + 1), tokens, stream)?;
+        Ok((next, plan))
+    }
+}

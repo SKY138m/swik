@@ -10,7 +10,14 @@
 //!   3. Every kernel wrapper checks shapes/lengths in Rust before launching,
 //!      and converts any non-zero HIP error code into a readable `Err(String)`.
 
+mod beside;
+pub use beside::*;
 mod ffi;
+mod nano_fused;
+pub use nano_fused::*;
+mod nano_prompt;
+pub use nano_prompt::*;
+pub mod nano_reference;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -108,8 +115,25 @@ fn free_device(ptr: *mut c_void) {
     FREE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// Take a cached device pointer of exactly `bytes` capacity, if one exists.
+fn device_cache_take(bytes: usize) -> Option<*mut c_void> {
+    beside::release_passed();
+    device_cache().take(bytes).map(|ptr| ptr as *mut c_void)
+}
+
+/// Return a buffer that no launch uses any more.
+fn device_cache_give(ptr: *mut c_void, bytes: usize) {
+    let unused = device_cache().put(ptr as usize, bytes);
+    for ptr in unused {
+        free_device(ptr as *mut c_void);
+    }
+}
+
 /// Convert a HIP status code into `Result<(), String>`.
 fn check_hip(err: i32, ctx: &str) -> Result<(), String> {
+    if ctx != "hip_malloc" {
+        beside::call_done();
+    }
     if err == 0 {
         crate::nano_profile::note_kernel(ctx);
         return Ok(());
@@ -324,20 +348,21 @@ pub fn memcpy_d2h_async(
 pub struct HostPinnedBuf {
     ptr: *mut c_void,
     bytes: usize,
-    mapped: bool,
+    /// Address for the GPU, null when the memory is not mapped.
+    device: *mut c_void,
 }
 
 impl HostPinnedBuf {
     pub fn alloc(bytes: usize, mapped: bool) -> Result<Self, String> {
-        let mut ptr = ptr::null_mut();
+        let (mut ptr, mut device) = (ptr::null_mut(), ptr::null_mut());
         check_hip(
-            unsafe { ffi::my_hip_host_malloc(&mut ptr, bytes, mapped as i32) },
+            unsafe { ffi::my_hip_host_malloc(&mut ptr, &mut device, bytes, mapped as i32) },
             "hip_host_malloc",
         )?;
         Ok(Self {
             ptr,
             bytes,
-            mapped,
+            device,
         })
     }
 
@@ -366,17 +391,13 @@ impl HostPinnedBuf {
     }
 
     /// Device pointer for host-mapped pinned memory (only valid when
-    /// allocated with `mapped = true`).
+    /// allocated with `mapped = true`).  An error means that the system granted
+    /// plain pinned memory only.
     pub fn device_ptr(&self) -> Result<*mut c_void, String> {
-        if !self.mapped {
-            return Err("HostPinnedBuf was not allocated as mapped".to_string());
+        if self.device.is_null() {
+            return Err("host memory is not mapped for the GPU".to_string());
         }
-        let mut dev = ptr::null_mut();
-        check_hip(
-            unsafe { ffi::my_hip_host_get_device_pointer(&mut dev, self.ptr) },
-            "hip_host_get_device_pointer",
-        )?;
-        Ok(dev)
+        Ok(self.device)
     }
 }
 
@@ -569,9 +590,8 @@ impl<T: GpuScalar> DeviceBuf<T> {
             .ok_or("DeviceBuf byte size overflow")?;
         let mut ptr = ptr::null_mut();
         if bytes > 0 {
-            let cached = device_cache().take(bytes);
-            if let Some(cached) = cached {
-                ptr = cached as *mut c_void;
+            if let Some(cached) = device_cache_take(bytes) {
+                ptr = cached;
             } else {
                 check_hip(unsafe { ffi::my_hip_malloc(&mut ptr, bytes) }, "hip_malloc")?;
             }
@@ -711,9 +731,9 @@ impl<T: GpuScalar> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let bytes = self.len * std::mem::size_of::<T>();
-            let unused = device_cache().put(self.ptr as usize, bytes);
-            for ptr in unused {
-                free_device(ptr as *mut c_void);
+            // A large buffer is freed at once, which waits for the GPU.
+            if bytes > DEVICE_CACHE_MAX_BUFFER_BYTES || !beside::hold(self.ptr, bytes) {
+                device_cache_give(self.ptr, bytes);
             }
             self.ptr = ptr::null_mut();
         }
@@ -2093,7 +2113,7 @@ pub fn matmul_quant_q8_1_batch_consistent_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_matmul_quant_q8_1_batch_consistent_f32(
+            ffi::my_hip_quant_gemv_f32(
                 x_q8_1.as_ptr(),
                 w.as_ptr(),
                 y.as_mut_ptr(),
@@ -2547,6 +2567,117 @@ pub fn nano_sparse_layernorm_f32(
     )
 }
 
+/// [`nano_sparse_layernorm_f32`] that writes its rows as Q8_1 blocks, and as F32
+/// too when `out` is given.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_layernorm_q8_f32(
+    x: &DeviceBuf<f32>,
+    weight: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    out: Option<&mut DeviceBuf<f32>>,
+    out_q8: &mut DeviceBuf<u8>,
+    rows: usize,
+    n: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0
+        || n == 0
+        || n % 32 != 0
+        || !(eps >= 0.0)
+        || x.len() < rows * n
+        || weight.len() < n
+        || bias.len() < n
+        || out.as_ref().is_some_and(|o| o.len() < rows * n)
+        || out_q8.len() < q8_1_bytes(rows * n)
+    {
+        return Err(format!(
+            "nano_sparse_layernorm_q8_f32 buffer size mismatch (rows={rows}, n={n})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_layernorm_q8_f32(
+                x.as_ptr(),
+                weight.as_ptr(),
+                bias.as_ptr(),
+                out.map_or(ptr::null_mut(), |o| o.as_mut_ptr()),
+                out_q8.as_mut_ptr(),
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_layernorm_q8_f32",
+    )
+}
+
+/// [`nano_sparse_store_kv_f16`] for indexer keys that still need their
+/// LayerNorm.  `idx_out` receives the normalized F32 keys.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_norm_store_kv_f16(
+    k: &DeviceBuf<f32>,
+    v: &DeviceBuf<f32>,
+    idx_k_raw: &DeviceBuf<f32>,
+    norm_w: &DeviceBuf<f32>,
+    norm_b: &DeviceBuf<f32>,
+    k_table: &DeviceBuf<u64>,
+    v_table: &DeviceBuf<u64>,
+    idx_table: &DeviceBuf<u64>,
+    idx_out: Option<&mut DeviceBuf<f32>>,
+    token_start: usize,
+    t: usize,
+    chunk_size: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const KD: usize = 256;
+    const VD: usize = 256;
+    const ID: usize = 128;
+    let last = token_start
+        .checked_add(t)
+        .ok_or("sparse KV token range overflow")?;
+    if t == 0
+        || chunk_size == 0
+        || !(eps >= 0.0)
+        || k.len() < t * KD
+        || v.len() < t * VD
+        || idx_k_raw.len() < t * ID
+        || norm_w.len() < ID
+        || norm_b.len() < ID
+        || idx_out.as_ref().is_some_and(|o| o.len() < t * ID)
+        || [k_table, v_table, idx_table]
+            .iter()
+            .any(|table| table.len() <= (last - 1) / chunk_size)
+    {
+        return Err(format!(
+            "nano_sparse_norm_store_kv_f16 buffer size mismatch (start={token_start}, t={t})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_norm_store_kv_f16(
+                k.as_ptr(),
+                v.as_ptr(),
+                idx_k_raw.as_ptr(),
+                norm_w.as_ptr(),
+                norm_b.as_ptr(),
+                k_table.as_ptr(),
+                v_table.as_ptr(),
+                idx_table.as_ptr(),
+                idx_out.map_or(ptr::null_mut(), |o| o.as_mut_ptr()),
+                i32::try_from(token_start).map_err(|_| "token_start overflow")?,
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_norm_store_kv_f16",
+    )
+}
+
 /// Store `t` tokens of FP16 K/V/indexer keys at absolute positions starting
 /// at `token_start`.  The three tables contain device addresses of 4096-token
 /// chunks; see `SparseKvLayerCache`.
@@ -2839,10 +2970,11 @@ pub fn nano_sparse_fill_dense_indices_u32(
 
 /// Attention over selected cache cells for one query per row and 16 query
 /// heads.  `indices` is [queries, index_stride] and is read up to
-/// `n_selected`.  `n_selected` may be NULL to use `fixed_n_selected`.
-pub fn nano_sparse_attention_f32(
+/// `n_selected`; None stands for the cells `0..n`, which needs no index list.
+/// `n_selected` may be NULL to use `fixed_n_selected`.
+pub fn nano_sparse_attention_f32<'a>(
     q: &DeviceBuf<f32>,
-    indices: &DeviceBuf<u32>,
+    indices: impl Into<Option<&'a DeviceBuf<u32>>>,
     n_selected: Option<&DeviceBuf<i32>>,
     fixed_n_selected: usize,
     k_table: &DeviceBuf<u64>,
@@ -2857,13 +2989,14 @@ pub fn nano_sparse_attention_f32(
 ) -> Result<(), String> {
     const DIM: usize = 256;
     const TOP_K: usize = 2048;
+    let indices = indices.into();
     if queries == 0
         || n_head == 0
         || index_stride < TOP_K
         || chunk_size == 0
         || q.len() < queries * n_head * DIM
         || out.len() < queries * n_head * DIM
-        || indices.len() < queries * index_stride
+        || indices.is_some_and(|ids| ids.len() < queries * index_stride)
         || k_table.len() == 0
         || v_table.len() == 0
     {
@@ -2888,7 +3021,7 @@ pub fn nano_sparse_attention_f32(
         unsafe {
             ffi::my_hip_nano_sparse_attention_f32(
                 q.as_ptr(),
-                indices.as_ptr(),
+                indices.map_or(ptr::null(), |ids| ids.as_ptr()),
                 n_selected_ptr,
                 i32::try_from(fixed_n_selected)
                     .map_err(|_| "fixed_n_selected overflow")?,
@@ -3039,10 +3172,14 @@ pub fn nano_moe_relu_sqr_q8k_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_relu_sqr_q8k_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 x.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                1,
                 stream_ptr(stream),
             )
         },
@@ -3067,10 +3204,14 @@ pub fn nano_moe_quantize_q8k_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_quantize_q8k_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 x.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                0,
                 stream_ptr(stream),
             )
         },
@@ -3110,7 +3251,7 @@ pub fn nano_moe_expert_dot_f32(
         .checked_mul(rows)
         .ok_or("nano_moe_expert_dot_f32 output size overflow")?;
     if used == 0
-        || used > n_expert
+        || used > n_expert.min(64)
         || rows == 0
         || n_blocks == 0
         || block_bytes == 0
@@ -3126,7 +3267,7 @@ pub fn nano_moe_expert_dot_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_f32(
+            ffi::my_hip_nano_expert_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 ids.as_ptr(),
@@ -3135,10 +3276,10 @@ pub fn nano_moe_expert_dot_f32(
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
                 i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
-                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
                 i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
                 i32::try_from(q8_choice_stride_blocks)
                     .map_err(|_| "q8_choice_stride_blocks overflow")?,
+                u64::MAX >> (64 - used),
                 stream_ptr(stream),
             )
         },
@@ -3207,7 +3348,7 @@ pub fn nano_moe_expert_dot_masked_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_masked_f32(
+            ffi::my_hip_nano_expert_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 ids.as_ptr(),
@@ -3216,7 +3357,6 @@ pub fn nano_moe_expert_dot_masked_f32(
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
                 i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
-                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
                 i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
                 i32::try_from(q8_choice_stride_blocks)
                     .map_err(|_| "q8_choice_stride_blocks overflow")?,
@@ -3291,146 +3431,6 @@ pub fn nano_moe_router_f32(
     )
 }
 
-/// Split router for Task 17: multi-block gate matvec plus deterministic top-k.
-/// `logits` and `probs` are persistent scratch buffers of at least `n_expert`
-/// values.  The output is bitwise identical to [`nano_moe_router_f32`].
-#[allow(clippy::too_many_arguments)]
-pub fn nano_moe_router_split_f32(
-    x: &DeviceBuf<f32>,
-    gate: &DeviceBuf<f32>,
-    bias: &DeviceBuf<f32>,
-    logits: &mut DeviceBuf<f32>,
-    probs: &mut DeviceBuf<f32>,
-    topk_probs: &mut DeviceBuf<f32>,
-    topk_ids: &mut DeviceBuf<u32>,
-    n_embd: usize,
-    n_expert: usize,
-    used: usize,
-    bias_on_logits: bool,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if n_embd == 0
-        || n_embd % 4 != 0
-        || n_expert == 0
-        || n_expert > 512
-        || used == 0
-        || used > n_expert
-        || x.len() < n_embd
-        || gate.len() < n_embd * n_expert
-        || bias.len() < n_expert
-        || logits.len() < n_expert
-        || probs.len() < n_expert
-        || topk_probs.len() < used
-        || topk_ids.len() < used
-    {
-        return Err(format!(
-            "nano_moe_router_split_f32 size mismatch (n_embd={n_embd}, n_expert={n_expert}, used={used})"
-        ));
-    }
-    if let Some(s) = stream {
-        crate::nano_profile::span_begin("router_logits", s);
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_router_logits_f32(
-                x.as_ptr(),
-                gate.as_ptr(),
-                logits.as_mut_ptr(),
-                probs.as_mut_ptr(),
-                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
-                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_router_logits_f32",
-    )?;
-    if let Some(s) = stream {
-        crate::nano_profile::span_end(s);
-    }
-    if let Some(s) = stream {
-        crate::nano_profile::span_begin("router_topk", s);
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_router_topk_f32(
-                logits.as_ptr(),
-                probs.as_ptr(),
-                bias.as_ptr(),
-                topk_probs.as_mut_ptr(),
-                topk_ids.as_mut_ptr(),
-                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
-                i32::try_from(used).map_err(|_| "used overflow")?,
-                bias_on_logits as i32,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_router_topk_f32",
-    )?;
-    if let Some(s) = stream {
-        crate::nano_profile::span_end(s);
-    }
-    Ok(())
-}
-
-/// Coalesced multi-token MoE router for 1..=8 verify tokens.  Bitwise
-/// identical to [`nano_moe_router_f32`] while reading `gate` once across all
-/// tokens.
-#[allow(clippy::too_many_arguments)]
-pub fn nano_moe_router_batch_fast_f32(
-    x: &DeviceBuf<f32>,
-    gate: &DeviceBuf<f32>,
-    bias: &DeviceBuf<f32>,
-    scratch_sel: &mut DeviceBuf<f32>,
-    scratch_prob: &mut DeviceBuf<f32>,
-    topk_probs: &mut DeviceBuf<f32>,
-    topk_ids: &mut DeviceBuf<u32>,
-    tokens: usize,
-    n_embd: usize,
-    n_expert: usize,
-    used: usize,
-    bias_on_logits: bool,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if tokens == 0
-        || n_embd == 0
-        || n_expert == 0
-        || n_expert > 512
-        || used == 0
-        || used > n_expert
-        || x.len() < tokens * n_embd
-        || gate.len() < n_embd * n_expert
-        || bias.len() < n_expert
-        || scratch_sel.len() < tokens * n_expert
-        || scratch_prob.len() < tokens * n_expert
-        || topk_probs.len() < tokens * used
-        || topk_ids.len() < tokens * used
-    {
-        return Err(format!(
-            "nano_moe_router_batch_fast_f32 size mismatch (tokens={tokens}, n_embd={n_embd}, n_expert={n_expert}, used={used})"
-        ));
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_router_batch_fast_f32(
-                x.as_ptr(),
-                gate.as_ptr(),
-                bias.as_ptr(),
-                scratch_sel.as_mut_ptr(),
-                scratch_prob.as_mut_ptr(),
-                topk_probs.as_mut_ptr(),
-                topk_ids.as_mut_ptr(),
-                i32::try_from(tokens).map_err(|_| "tokens overflow")?,
-                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
-                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
-                i32::try_from(used).map_err(|_| "used overflow")?,
-                bias_on_logits as i32,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_router_batch_fast_f32",
-    )
-}
-
 /// Grouped, warp-coalesced, bitwise-exact Q8_K expert dot kernel for verify
 /// batches (1..=8 tokens sharing unique experts).
 #[allow(clippy::too_many_arguments)]
@@ -3473,7 +3473,7 @@ pub fn nano_moe_expert_dot_grouped_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+            ffi::my_hip_nano_expert_grouped_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 group_expert_ids.as_ptr(),
@@ -3558,7 +3558,7 @@ pub fn nano_moe_expert_dot_grouped_packed_f32(
     };
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+            ffi::my_hip_nano_expert_grouped_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 gids_ptr,
@@ -3618,63 +3618,6 @@ pub fn nano_moe_combine_batch_f32(
     )
 }
 
-/// Warp-coalesced bitwise-exact Q8_K quantizer (1 warp per 256-elem block).
-pub fn nano_moe_quantize_q8k_warp_f32(
-    x: &DeviceBuf<f32>,
-    out: &mut DeviceBuf<u8>,
-    n_blocks: usize,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if n_blocks == 0
-        || x.len() < n_blocks * 256
-        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
-    {
-        return Err(format!(
-            "nano_moe_quantize_q8k_warp_f32 size mismatch (blocks={n_blocks})"
-        ));
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_quantize_q8k_warp_f32(
-                x.as_ptr(),
-                out.as_mut_ptr(),
-                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_quantize_q8k_warp_f32",
-    )
-}
-
-/// Fused clamped `relu(16*tanh(x/16))^2` + warp-coalesced bitwise-exact Q8_K
-/// quantizer (1 warp per 256-elem block).
-pub fn nano_moe_relu_sqr_q8k_warp_f32(
-    up: &DeviceBuf<f32>,
-    out: &mut DeviceBuf<u8>,
-    n_blocks: usize,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if n_blocks == 0
-        || up.len() < n_blocks * 256
-        || out.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
-    {
-        return Err(format!(
-            "nano_moe_relu_sqr_q8k_warp_f32 size mismatch (blocks={n_blocks})"
-        ));
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_relu_sqr_q8k_warp_f32(
-                up.as_ptr(),
-                out.as_mut_ptr(),
-                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_relu_sqr_q8k_warp_f32",
-    )
-}
-
 /// Combine top-k expert down outputs in top-k order.
 pub fn nano_moe_combine_f32(
     down: &DeviceBuf<f32>,
@@ -3706,54 +3649,6 @@ pub fn nano_moe_combine_f32(
             )
         },
         "nano_moe_combine_f32",
-    )
-}
-
-/// Batch router.  One block per token and the same per-token scalar
-/// accumulation order as [`nano_moe_router_f32`].
-#[allow(clippy::too_many_arguments)]
-pub fn nano_moe_router_batch_f32(
-    x: &DeviceBuf<f32>,
-    gate: &DeviceBuf<f32>,
-    bias: &DeviceBuf<f32>,
-    topk_probs: &mut DeviceBuf<f32>,
-    topk_ids: &mut DeviceBuf<u32>,
-    tokens: usize,
-    n_embd: usize,
-    n_expert: usize,
-    used: usize,
-    bias_on_logits: bool,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if tokens == 0 || n_embd == 0 || n_expert == 0 || n_expert > 512
-        || used == 0 || used > n_expert
-        || x.len() < tokens * n_embd
-        || gate.len() < n_embd * n_expert
-        || bias.len() < n_expert
-        || topk_probs.len() < tokens * used
-        || topk_ids.len() < tokens * used
-    {
-        return Err(format!(
-            "nano_moe_router_batch_f32 size mismatch (tokens={tokens}, n_embd={n_embd}, n_expert={n_expert}, used={used})"
-        ));
-    }
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_router_batch_f32(
-                x.as_ptr(),
-                gate.as_ptr(),
-                bias.as_ptr(),
-                topk_probs.as_mut_ptr(),
-                topk_ids.as_mut_ptr(),
-                i32::try_from(tokens).map_err(|_| "tokens overflow")?,
-                i32::try_from(n_embd).map_err(|_| "n_embd overflow")?,
-                i32::try_from(n_expert).map_err(|_| "n_expert overflow")?,
-                i32::try_from(used).map_err(|_| "used overflow")?,
-                bias_on_logits as i32,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_router_batch_f32",
     )
 }
 
@@ -4006,69 +3901,6 @@ pub fn matmul_wmma_i8_blk256_f32_i8(
             )
         },
         "matmul_wmma_i8_blk256_f32_i8",
-    )
-}
-
-/// Combine packed GPU down outputs with CPU down outputs in mapped pinned
-/// memory, in the original top-k order.  The kernel acquires the CPU flag and
-/// waits for `expected_flag` when any choice is CPU-computed.
-#[allow(clippy::too_many_arguments)]
-pub fn nano_moe_combine_split_f32(
-    gpu_down: &DeviceBuf<f32>,
-    cpu_down: *const f32,
-    weights: &DeviceBuf<f32>,
-    out: &mut DeviceBuf<f32>,
-    gpu_mask: u64,
-    used: usize,
-    d: usize,
-    cpu_flag: Option<*mut i32>,
-    expected_flag: i32,
-    max_spins: i32,
-    status: Option<*mut i32>,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    if used == 0 || used > 64 || d == 0 || weights.len() < used || out.len() < d {
-        return Err(format!(
-            "nano_moe_combine_split_f32 size mismatch (used={used}, d={d})"
-        ));
-    }
-    let all_bits = if used == 64 {
-        u64::MAX
-    } else {
-        (1u64 << used) - 1
-    };
-    if gpu_mask & !all_bits != 0 {
-        return Err("nano_moe_combine_split_f32 mask exceeds used".into());
-    }
-    if cpu_down.is_null() && (all_bits & !gpu_mask) != 0 {
-        return Err("nano_moe_combine_split_f32 missing CPU output".into());
-    }
-    if (gpu_mask != 0) && gpu_down.len() < (gpu_mask.count_ones() as usize) * d {
-        return Err("nano_moe_combine_split_f32 GPU output too small".into());
-    }
-    if (all_bits & !gpu_mask) != 0 && cpu_flag.is_none() {
-        return Err("nano_moe_combine_split_f32 CPU flag is required".into());
-    }
-    let cpu_flag = cpu_flag.unwrap_or(ptr::null_mut());
-    let status = status.unwrap_or(ptr::null_mut());
-    check_hip(
-        unsafe {
-            ffi::my_hip_nano_moe_combine_split_f32(
-                gpu_down.as_ptr(),
-                cpu_down,
-                weights.as_ptr(),
-                out.as_mut_ptr(),
-                gpu_mask,
-                i32::try_from(used).map_err(|_| "used overflow")?,
-                i32::try_from(d).map_err(|_| "d overflow")?,
-                cpu_flag,
-                expected_flag,
-                max_spins,
-                status,
-                stream_ptr(stream),
-            )
-        },
-        "nano_moe_combine_split_f32",
     )
 }
 

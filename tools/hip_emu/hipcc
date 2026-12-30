@@ -1,0 +1,25 @@
+#!/bin/bash
+# Stand-in for hipcc: compiles a .hip file for the CPU, one fiber per GPU thread.
+# runtime.hip and matmul.hip are replaced by runtime.cc (EMU_MATMUL=1 emulates
+# matmul.hip too, which is slow).
+here=$(dirname "$(readlink -f "$0")")
+while [ $# -gt 0 ]; do
+    case $1 in -o) out=$2; shift ;; *.hip) src=$1 ;; esac
+    shift
+done
+name=$(basename "$src" .hip)
+dir=$(dirname "$out")
+cc="clang++ -fPIC -D__gfx1201__ -O2 -mavx2 -mfma -mf16c -std=c++20 -w -I$here -I$(dirname "$src")"
+# hipcc fuses a * b + c by default; the vectorizers would split it again.
+cc="$cc -ffp-contract=fast -fno-slp-vectorize -fno-vectorize"
+if [ $name = runtime ]; then
+    exec $cc ${EMU_MATMUL:+-DEMU_MATMUL} -c "$here/runtime.cc" -o "$out"
+fi
+if [ $name = matmul ] && [ -z "$EMU_MATMUL" ]; then
+    exec $cc -x c++ -c /dev/null -o "$out"
+fi
+# extern LDS arrays need storage, and one kernel multiplies in GPU assembly.
+sed -e 's/extern __shared__ \([a-z ]*\) \([a-z_]*\)\[\]/static \1 \2[65536]/' \
+    -e 's/asm volatile("v_mul_f32[^;]*;/{ volatile float t_ = a * b; out = t_; }/' \
+    "$src" > "$dir/$name.emu.cc"
+exec $cc -c "$dir/$name.emu.cc" -o "$out"

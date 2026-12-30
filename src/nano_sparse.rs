@@ -16,9 +16,7 @@ use crate::gguf::GgufFile;
 use crate::glimmer_gpu::GpuQuantMatrix;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::config::{KvFormat, NanoConfig};
-use crate::nano::sparse::{
-    PREFILTER_MAX_CANDIDATES, PREFILTER_MIN_CONTEXT, PREFILTER_STRIDE,
-};
+use crate::nano_gpu::NanoNormed;
 use crate::nano_profile;
 use half::f16;
 
@@ -308,17 +306,15 @@ impl SparseKvLayerCache {
         self.refresh_tables(stream)
     }
 
-    /// Append `t` tokens.  `k`, `v` and `idx_k` are FP32 device rows, each
-    /// `[t, width]`.  `idx_k` must already be the LayerNormed indexer key.
-    /// The kernel rounds them to FP16 and stores them at the absolute token
-    /// positions `self.tokens .. self.tokens + t`.
-    pub fn append_device(
+    /// Check one append and make room for it: its rows and the token count
+    /// after it.
+    fn append_begin(
         &mut self,
         k: &DeviceBuf<f32>,
         v: &DeviceBuf<f32>,
         idx_k: &DeviceBuf<f32>,
         stream: &GpuStream,
-    ) -> Result<(), String> {
+    ) -> Result<(usize, usize), String> {
         if k.len() % self.key_length != 0
             || v.len() != (k.len() / self.key_length) * self.value_length
             || idx_k.len() != (k.len() / self.key_length) * self.indexer_length
@@ -334,6 +330,21 @@ impl SparseKvLayerCache {
             .checked_add(t)
             .ok_or("sparse cache token count overflow")?;
         self.ensure_chunks(new_tokens, stream)?;
+        Ok((t, new_tokens))
+    }
+
+    /// Append `t` tokens.  `k`, `v` and `idx_k` are FP32 device rows, each
+    /// `[t, width]`.  `idx_k` must already be the LayerNormed indexer key.
+    /// The kernel rounds them to FP16 and stores them at the absolute token
+    /// positions `self.tokens .. self.tokens + t`.
+    pub fn append_device(
+        &mut self,
+        k: &DeviceBuf<f32>,
+        v: &DeviceBuf<f32>,
+        idx_k: &DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let (t, new_tokens) = self.append_begin(k, v, idx_k, stream)?;
         gpu::nano_sparse_store_kv_f16(
             k,
             v,
@@ -344,6 +355,41 @@ impl SparseKvLayerCache {
             self.tokens,
             t,
             self.chunk_size,
+            Some(stream),
+        )?;
+        self.tokens = new_tokens;
+        Ok(())
+    }
+
+    /// [`Self::append_device`] for indexer keys before their LayerNorm, which
+    /// runs in the same launch.  `idx_out` receives the normalized F32 keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_device_raw(
+        &mut self,
+        k: &DeviceBuf<f32>,
+        v: &DeviceBuf<f32>,
+        idx_k_raw: &DeviceBuf<f32>,
+        norm_w: &DeviceBuf<f32>,
+        norm_b: &DeviceBuf<f32>,
+        eps: f32,
+        idx_out: Option<&mut DeviceBuf<f32>>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let (t, new_tokens) = self.append_begin(k, v, idx_k_raw, stream)?;
+        gpu::nano_sparse_norm_store_kv_f16(
+            k,
+            v,
+            idx_k_raw,
+            norm_w,
+            norm_b,
+            &self.k_table,
+            &self.v_table,
+            &self.idx_table,
+            idx_out,
+            self.tokens,
+            t,
+            self.chunk_size,
+            eps,
             Some(stream),
         )?;
         self.tokens = new_tokens;
@@ -747,6 +793,7 @@ pub struct SparseForwardDebug {
     pub idx_q: Option<DeviceBuf<f32>>,
     pub idx_w: Option<DeviceBuf<f32>>,
     pub scores: Option<DeviceBuf<f32>>,
+    /// Filled by [`NanoSparseModel::forward_debug`] and past top_k tokens.
     pub selected: DeviceBuf<u32>,
     pub n_selected: Vec<i32>,
     pub attn_out: DeviceBuf<f32>,
@@ -952,6 +999,7 @@ impl NanoSparseModel {
         &self,
         layer: usize,
         x: &DeviceBuf<f32>,
+        x_q8: Option<&DeviceBuf<u8>>,
         t: usize,
         cache: &mut SparseKvLayerCache,
         force_indexer: bool,
@@ -994,27 +1042,49 @@ impl NanoSparseModel {
         }
 
         nano_profile::span_begin("sparse_proj", stream);
-        let mut x_q8 = DeviceBuf::<u8>::alloc(t * (e / 32) * 40)?;
-        gpu::quantize_q8_1_f32(x, &mut x_q8, t * e, Some(stream))?;
-        let q = self.quant_matmul_from_q8(&x_q8, &l.q, t, n_head * kd, e, stream)?;
-        let k = self.quant_matmul_from_q8(&x_q8, &l.k, t, kd, e, stream)?;
-        let v = self.quant_matmul_from_q8(&x_q8, &l.v, t, vd, e, stream)?;
-
-        let idx_k_raw = self.quant_matmul_from_q8(&x_q8, &l.idx_k, t, idx_dim, e, stream)?;
+        let quantized;
+        let x_q8 = match x_q8 {
+            Some(q8) => q8,
+            None => {
+                let mut q8 = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(t * e))?;
+                gpu::quantize_q8_1_f32(x, &mut q8, t * e, Some(stream))?;
+                quantized = q8;
+                &quantized
+            }
+        };
+        // The four projections in one launch.
+        let mut q = DeviceBuf::<f32>::alloc(t * n_head * kd)?;
+        let mut k = DeviceBuf::<f32>::alloc(t * kd)?;
+        let mut v = DeviceBuf::<f32>::alloc(t * vd)?;
+        let mut idx_k_raw = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        let mut jobs = [
+            (&l.q, &mut q),
+            (&l.k, &mut k),
+            (&l.v, &mut v),
+            (&l.idx_k, &mut idx_k_raw),
+        ]
+        .map(|(w, y)| gpu::QuantGemv {
+            x_q8,
+            w: &w.data,
+            exec_type: w.exec_type,
+            n: w.rows,
+            k: w.cols,
+            y,
+        });
+        gpu::quant_gemv_multi_f32(&mut jobs, t, Some(stream))?;
         let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
-        gpu::nano_sparse_layernorm_f32(
+        nano_profile::span_end(stream);
+        nano_profile::span_begin("sparse_cache", stream);
+        cache.append_device_raw(
+            &k,
+            &v,
             &idx_k_raw,
             &l.idx_k_norm_w,
             &l.idx_k_norm_b,
-            &mut idx_k,
-            t,
-            idx_dim,
             cfg.layer_norm_eps,
-            Some(stream),
+            Some(&mut idx_k),
+            stream,
         )?;
-        nano_profile::span_end(stream);
-        nano_profile::span_begin("sparse_cache", stream);
-        cache.append_device(&k, &v, &idx_k, stream)?;
         nano_profile::span_end(stream);
         if cache.tokens() != n_total {
             return Err("sparse cache did not advance by the requested tokens".into());
@@ -1022,27 +1092,33 @@ impl NanoSparseModel {
 
         let indexer_active = n_total > top_k;
         let compute_indexer = indexer_active || force_indexer;
-        let any_dense = first_pos + 1 <= top_k;
-        let mut selected = DeviceBuf::<u32>::alloc(t * top_k)?;
+        // Up to top_k tokens every row attends to all its cells, and the
+        // attention kernel needs no list for that.
+        let listed = compute_indexer;
+        let mut selected = DeviceBuf::<u32>::alloc(if listed { t * top_k } else { 1 })?;
         let mut idx_q_norm = None;
         let mut idx_q = None;
         let mut idx_w = None;
         let mut scores = None;
         if compute_indexer {
             nano_profile::span_begin("sparse_indexer", stream);
-            let mut q_norm = DeviceBuf::<f32>::alloc(t * e)?;
-            gpu::nano_sparse_layernorm_f32(
+            if force_indexer {
+                idx_q_norm = Some(DeviceBuf::<f32>::alloc(t * e)?);
+            }
+            let mut q_norm_q8 = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(t * e))?;
+            gpu::nano_sparse_layernorm_q8_f32(
                 x,
                 &l.idx_q_norm_w,
                 &l.idx_q_norm_b,
-                &mut q_norm,
+                idx_q_norm.as_mut(),
+                &mut q_norm_q8,
                 t,
                 e,
                 cfg.layer_norm_eps,
                 Some(stream),
             )?;
-            let iq = self.quant_matmul(
-                &q_norm,
+            let iq = self.quant_matmul_from_q8(
+                &q_norm_q8,
                 &l.idx_q_b,
                 t,
                 idx_heads * idx_dim,
@@ -1064,7 +1140,6 @@ impl NanoSparseModel {
                 self.indexer_scale,
                 Some(stream),
             )?;
-            idx_q_norm = Some(q_norm);
             idx_q = Some(iq);
             idx_w = Some(iw);
             scores = Some(s);
@@ -1128,42 +1203,20 @@ impl NanoSparseModel {
             0
         };
 
-        let mut _candidate_keys_keep: Option<DeviceBuf<u64>> = None;
         nano_profile::span_begin("sparse_select", stream);
         if indexer_active {
-            let scores_ref = scores.as_ref().ok_or("sparse top-k scores are missing")?;
-            if first_pos + 1 > PREFILTER_MIN_CONTEXT {
-                let capacity = PREFILTER_MAX_CANDIDATES;
-                let mut candidate_keys = DeviceBuf::<u64>::alloc(t * capacity)?;
-                gpu::nano_sparse_topk_prefilter_f32(
-                    scores_ref,
-                    n_allowed_ref,
-                    fixed_n,
-                    &mut candidate_keys,
-                    capacity,
-                    &mut selected,
-                    t,
-                    n_total,
-                    top_k,
-                    PREFILTER_STRIDE,
-                    None,
-                    Some(stream),
-                )?;
-                _candidate_keys_keep = Some(candidate_keys);
-            } else {
-                gpu::nano_sparse_topk_f32(
-                    scores_ref,
-                    n_allowed_ref,
-                    fixed_n,
-                    &mut selected,
-                    t,
-                    n_total,
-                    top_k,
-                    Some(stream),
-                )?;
-            }
-        }
-        if any_dense {
+            // Rows of a verify batch with at most top_k cells get all of them.
+            gpu::nano_sparse_topk_f32(
+                scores.as_ref().ok_or("sparse top-k scores are missing")?,
+                n_allowed_ref,
+                fixed_n,
+                &mut selected,
+                t,
+                n_total,
+                top_k,
+                Some(stream),
+            )?;
+        } else if listed {
             gpu::nano_sparse_fill_dense_indices_u32(
                 n_allowed_ref,
                 fixed_n,
@@ -1180,7 +1233,7 @@ impl NanoSparseModel {
         nano_profile::span_begin("sparse_attn_core", stream);
         gpu::nano_sparse_attention_f32(
             &q,
-            &selected,
+            listed.then_some(&selected),
             nsel_ref,
             fixed_n_selected,
             cache.k_table(),
@@ -1325,18 +1378,16 @@ impl NanoSparseModel {
         } else {
             self.quant_matmul(x, &l.idx_k, t, idx_dim, e, stream)?
         };
-        let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
-        gpu::nano_sparse_layernorm_f32(
+        cache.append_device_raw(
+            &k,
+            &v,
             &idx_k_raw,
             &l.idx_k_norm_w,
             &l.idx_k_norm_b,
-            &mut idx_k,
-            t,
-            idx_dim,
             cfg.layer_norm_eps,
-            Some(stream),
+            None,
+            stream,
         )?;
-        cache.append_device(&k, &v, &idx_k, stream)?;
         if cache.tokens() != n_total {
             return Err("sparse prompt cache did not advance by the requested tokens".into());
         }
@@ -1362,7 +1413,6 @@ impl NanoSparseModel {
         prompt_upload.record(Some(stream))?;
         let mut selected = DeviceBuf::<u32>::alloc(t * top_k)?;
         let indexer_active = n_total > top_k;
-        let any_dense = first_pos + 1 <= top_k;
         if indexer_active {
             let mut q_norm = DeviceBuf::<f32>::alloc(t * e)?;
             gpu::nano_sparse_layernorm_f32(
@@ -1437,48 +1487,18 @@ impl NanoSparseModel {
                 )?;
                 prompt_upload.record(Some(stream))?;
                 let mut selected_sub = DeviceBuf::<u32>::alloc(mb * top_k)?;
-                if first_pos + 1 > PREFILTER_MIN_CONTEXT {
-                    let capacity = PREFILTER_MAX_CANDIDATES;
-                    let mut candidate_keys = DeviceBuf::<u64>::alloc(mb * capacity)?;
-                    gpu::nano_sparse_topk_prefilter_f32(
-                        &scores,
-                        Some(&allowed_dev),
-                        0,
-                        &mut candidate_keys,
-                        capacity,
-                        &mut selected_sub,
-                        mb,
-                        n_total,
-                        top_k,
-                        PREFILTER_STRIDE,
-                        None,
-                        Some(stream),
-                    )?;
-                } else {
-                    gpu::nano_sparse_topk_f32(
-                        &scores,
-                        Some(&allowed_dev),
-                        0,
-                        &mut selected_sub,
-                        mb,
-                        n_total,
-                        top_k,
-                        Some(stream),
-                    )?;
-                }
-                if any_dense {
-                    // The real cell count, not the one capped at top_k: rows
-                    // with more than top_k cells keep their selection.
-                    gpu::nano_sparse_fill_dense_indices_u32(
-                        Some(&allowed_dev),
-                        0,
-                        &mut selected_sub,
-                        mb,
-                        top_k,
-                        top_k,
-                        Some(stream),
-                    )?;
-                }
+                // A row with at most top_k cells gets all of them.  Longer
+                // rows of the same micro-chunk keep their selection.
+                gpu::nano_sparse_topk_f32(
+                    &scores,
+                    Some(&allowed_dev),
+                    0,
+                    &mut selected_sub,
+                    mb,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
                 gpu::memcpy_d2d(
                     &mut selected,
                     start * top_k,
@@ -1488,7 +1508,7 @@ impl NanoSparseModel {
                     Some(stream),
                 )?;
             }
-        } else if any_dense {
+        } else {
             gpu::nano_sparse_fill_dense_indices_u32(
                 Some(&nsel_dev),
                 0,
@@ -1535,7 +1555,23 @@ impl NanoSparseModel {
         cache: &mut SparseKvLayerCache,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let all = self.forward_all(layer, x, t, cache, false, stream)?;
+        let all = self.forward_all(layer, x, None, t, cache, false, stream)?;
+        Ok(all.update)
+    }
+
+    /// [`Self::forward_verify`] for rows whose Q8_1 blocks already exist.
+    pub fn forward_normed(
+        &self,
+        layer: usize,
+        x: &NanoNormed,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        if t > 16 {
+            return self.forward_verify(layer, x.f32()?, t, cache, stream);
+        }
+        let all = self.forward_all(layer, x.f32()?, Some(&x.q8), t, cache, false, stream)?;
         Ok(all.update)
     }
 
@@ -1575,6 +1611,6 @@ impl NanoSparseModel {
         cache: &mut SparseKvLayerCache,
         stream: &GpuStream,
     ) -> Result<SparseForwardDebug, String> {
-        self.forward_all(layer, x, t, cache, true, stream)
+        self.forward_all(layer, x, None, t, cache, true, stream)
     }
 }

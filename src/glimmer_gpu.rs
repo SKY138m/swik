@@ -388,7 +388,10 @@ impl GpuQuantMatrix {
             } else {
                 gpu::dequantize_row_f16(&self.data, w_f16_scratch, self.exec_type, n_elems, stream)?;
             }
-            gpu::matmul_wmma(x, w_f16_scratch, y, m, self.rows, self.cols, stream)
+            match stream {
+                Some(s) => gpu::matmul_prompt_f32(x, w_f16_scratch, y, m, self.rows, self.cols, s),
+                None => gpu::matmul_wmma(x, w_f16_scratch, y, m, self.rows, self.cols, stream),
+            }
         } else {
             self.matmul(x, y, m, stream)
         }

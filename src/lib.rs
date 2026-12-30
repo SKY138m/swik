@@ -17,6 +17,8 @@ pub mod nano;
 #[cfg(feature = "hip")]
 pub mod nano_gpu;
 #[cfg(feature = "hip")]
+mod nano_chain;
+#[cfg(feature = "hip")]
 pub mod nano_full;
 #[cfg(feature = "hip")]
 pub mod nano_gdp;
