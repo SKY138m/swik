@@ -103,13 +103,15 @@ Windows 지원은 이 저장소에 구현되어 있습니다. 현재 상태와 �
 
 ## 그래픽카드
 
+지금은 RDNA 4 카드만 지원합니다. RDNA 3는 나중에 지원할 계획입니다.
+
 | 그래픽카드 | 상태 |
 | --- | --- |
-| **RX 9070** | 확인함 |
-| **RX 9070 XT 등 다른 gfx1201** | 확인 못 함 |
-| **RX 9060 XT 16GB (gfx1200)** | 확인 못 함 |
+| **RX 9070** | 사용 가능 (개발에 사용) |
+| **RX 9070 XT 등 gfx1201 카드** | 사용 가능 |
+| **RX 9060 XT 16 GB (gfx1200)** | 빌드 확인, 실행 전 |
 
-확인 못 한 카드를 쓰신다면 [결과를 알려 주세요](https://github.com/SKY138m/swik/issues).
+RX 9070이 아닌 카드로 써 보셨다면 [어땠는지 알려 주세요](https://github.com/SKY138m/swik/issues).
 
 ## 옵션
 
@@ -125,7 +127,7 @@ Windows 지원은 이 저장소에 구현되어 있습니다. 현재 상태와 �
 
 ## 문서
 
-[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [실험 기록](docs/experiments.md) · [Windows](docs/windows.md) · [기여하기](CONTRIBUTING.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
+[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [실험 기록](docs/experiments.md) · [Windows](docs/windows.md) · [기여하기](CONTRIBUTING.md) · [보안](SECURITY.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
 
 ## 감사
 
