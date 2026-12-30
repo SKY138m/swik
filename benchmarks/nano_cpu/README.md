@@ -1972,3 +1972,56 @@ but **neither speed nor GPU output has been measured yet**.
   both finish together.  The copy speed is measured at start-up and the CPU
   speed while running.  CPU and GPU expert results are not bitwise identical on
   every input, so greedy answers can differ from decoding without MTP.
+
+## Decode kernel hillclimb
+
+Five kernel-only attempts to raise Nano non-MTP single-token decode from
+10.949 ms/token (91.3 tok/s) toward 5.000 ms/token (200 tok/s) were measured on
+an RX 9070 (gfx1201, 56 CU) and none moved the median beyond noise.  The
+measurements are kept here so the same ideas are not tried again.
+
+The primary case is the 256-token English `eval-tokens` replay with
+`--expert-slots 5767 --ctx 256 --warmup --no-warm-start`.  A median of five
+runs was 10.949 ms/token (range 10.945-11.055); `--force-resident` was
+7.863 ms/token and `--pinned-ram --ram-experts-gib 20` was 10.977 ms/token.
+The desktop load later drifted the same binary to about 13.0 ms/token, so
+kernel comparisons used alternating A/B runs in one `pclock bench` job with
+`benchmarks/nano_cpu/decode_ab.py`; the same binary against itself gave a
+median delta of -0.004 ms/token (range -0.023 to +0.223).
+
+| Attempt | Change | Result |
+| --- | --- | --- |
+| H1 | `quant_gemv` rows-per-wave 1->2 for medium n; threshold 6144->3072; R=2 for MT=1; gdp_proj rows 2->1 | 10.930, 11.023, 11.199, 12.562 ms/token; no win |
+| H2 | `nano_expert_batch` down rows-per-wave 1->2 and count=1 R=2 | 10.961, 10.949 ms/token; profile down 1.186 -> 1.156 only |
+| H3 | `quant_gemv_act` R=2->4, 512 threads / 16 waves, R=2->1 | 10.961, 11.016, 13.176 (contended); profile shared_up 0.663 -> 0.609 |
+| H4 | `gdp_core` state rows split over 2 blocks per head + separate readout kernel, bit-identical | 13.211 ms/token; profile gdp_core 0.511 -> 0.667 |
+| near-miss combination | H3 R=1 + H2 down rpw2/R=2 | alternating A/B delta -0.066 ms/token (range -0.270 to +0.008); not kept |
+
+All candidates passed `nano_kernel_check 5` and kept the 256-token logits SHA;
+the rejected trees are clean at the base commit.  `SWIK_ORDERED_LAUNCHES=1`
+(no any-order `Beside` launches) measured 13.422 versus 10.949 ms/token, so
+the existing overlap already saves 2.47 ms/token.
+
+Top-only `--gpu-profile` groups for the normal path (ms/token, sum 8.838):
+`moe_expert_up` 1.274, `moe_expert_down` 1.173, `gdp_proj` 1.139,
+`gdp_attention` 0.759, `moe_shared_up` 0.663, `head_logits` 0.634,
+`dense_ffn` 0.528, `gdp_core` 0.511, `moe_out` 0.453, `gdp_proj_out` 0.321,
+`sparse_out` 0.293, `sparse_proj` 0.291, `moe_combine_norm` 0.272,
+`stream_step` 0.167, `sparse_cache` 0.158, `sparse_attn_core` 0.108,
+`sparse_select` 0.095; `nano_step_f32` (73 launches/token) and
+`nano_router_f32` (28) are outside those spans.
+
+The GGUF tensor table gives about 3.08 GB of active weights per token: head
+428 MB (`IQ4_XS`), GDP attention 827 MB, routed experts 584 MB, shared expert
+320 MB, dense FFN 321 MB, sparse attention 271 MB, router 176 MB (F32) and
+latent projections 140 MB.  A scratch GEMV microbenchmark streams large
+matrices at about 690 GB/s, so the weight floor is about 4.5 ms/token before
+the non-weight kernels and host work; 5 ms/token needs nearly all of that
+bandwidth with no accounting loss.  Cold 5-86 MB matrices reached only
+130-350 GB/s in the same microbenchmark, while repeated streaming of the same weights
+(n >= 65,536 rows, above the cache) reached about 690 GB/s.  The remaining gap is therefore
+in the small per-layer kernels and their reads, not one decode-ALU ceiling.
+Reaching 200 tok/s appears to need fewer weight bytes (for example the F32
+router or a smaller output-head representation), a change to the answers, or
+a different layer/round structure such as the expert-side PR.  No code change
+is included because none of the kernel-only attempts beat the noise floor.
