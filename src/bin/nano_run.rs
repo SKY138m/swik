@@ -1105,6 +1105,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
     }
     let last_hidden = last_hidden.or_else(|| prompt_hidden.last());
+    let frees_before = swik::gpu::free_stats();
     let decode_stats_before = if hit_timeline || show_warehouse {
         Some(model.moe.warehouse_stats())
     } else {
@@ -1278,6 +1279,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     rw, eh, mg, mi, model.moe.verify_cpu_computed()
                 );
             }
+            let frees = swik::gpu::free_stats();
+            println!(
+                "[decode-vram] blocking frees={} ({:.3}s)",
+                frees.0 - frees_before.0,
+                frees.1 - frees_before.1
+            );
         }
     }
     let mut mtp_report = serde_json::Value::Null;

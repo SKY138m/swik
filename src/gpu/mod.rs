@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// Upper bound for device buffers kept for reuse.  Per-layer activations are
 /// small; model weights and expert slots are much larger than this and are
@@ -68,6 +70,25 @@ fn device_cache_put(ptr: *mut c_void, bytes: usize) -> bool {
         .push(ptr as usize);
     cache.cached_bytes += bytes;
     true
+}
+
+static FREES: AtomicU64 = AtomicU64::new(0);
+static FREE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `hipFree` calls so far and the seconds they took.  Each one waits for the
+/// GPU to finish its queued work.
+pub fn free_stats() -> (u64, f64) {
+    (
+        FREES.load(Ordering::Relaxed),
+        FREE_NS.load(Ordering::Relaxed) as f64 / 1e9,
+    )
+}
+
+fn free_device(ptr: *mut c_void) {
+    let started = Instant::now();
+    let _ = unsafe { ffi::my_hip_free(ptr) };
+    FREES.fetch_add(1, Ordering::Relaxed);
+    FREE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// Convert a HIP status code into `Result<(), String>`.
@@ -688,7 +709,7 @@ impl<T: GpuScalar> Drop for DeviceBuf<T> {
         if !self.ptr.is_null() {
             let bytes = self.len * std::mem::size_of::<T>();
             if !device_cache_put(self.ptr, bytes) {
-                let _ = unsafe { ffi::my_hip_free(self.ptr) };
+                free_device(self.ptr);
             }
             self.ptr = ptr::null_mut();
         }
