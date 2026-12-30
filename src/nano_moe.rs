@@ -3131,7 +3131,7 @@ impl NanoMoeModel {
                 n_expert,
                 Some(stream),
             )?;
-            gpu::nano_moe_relu_sqr_q8k_warp_f32(
+            gpu::nano_moe_relu_sqr_q8k_f32(
                 &v.hit_up_dev,
                 &mut v.hit_q8_dev,
                 n_hit_items * down_blocks,
@@ -3322,7 +3322,7 @@ impl NanoMoeModel {
                         verify_cap,
                         Some(stream),
                     )?;
-                    gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                    gpu::nano_moe_relu_sqr_q8k_f32(
                         &v.miss_up_dev,
                         &mut v.miss_q8_dev,
                         n_ri * down_blocks,
@@ -3456,7 +3456,7 @@ impl NanoMoeModel {
                         verify_cap,
                         Some(stream),
                     )?;
-                    gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                    gpu::nano_moe_relu_sqr_q8k_f32(
                         &v.miss_up_dev,
                         &mut v.miss_q8_dev,
                         n_si * down_blocks,
@@ -3582,7 +3582,7 @@ impl NanoMoeModel {
                     n_expert,
                     Some(stream),
                 )?;
-                gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                gpu::nano_moe_relu_sqr_q8k_f32(
                     &v.miss_up_dev,
                     &mut v.miss_q8_dev,
                     n_miss_items * down_blocks,

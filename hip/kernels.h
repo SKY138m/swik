@@ -1104,25 +1104,6 @@ int32_t my_hip_nano_moe_expert_dot_f32(
     void* stream
 );
 
-/// Masked routed-expert dot products.  Only choices whose bit is set in
-/// `choice_mask` are computed; their outputs are packed in increasing choice
-/// order.  `used` is still the full top-k count used to index `ids`.
-int32_t my_hip_nano_moe_expert_dot_masked_f32(
-    const uint8_t* q8_blocks,
-    const uint64_t* table,
-    const uint32_t* ids,
-    float* out,
-    int32_t used,
-    int32_t rows,
-    int32_t n_blocks,
-    int32_t weight_type,
-    int32_t block_bytes,
-    int32_t down_offset,
-    int32_t q8_choice_stride_blocks,
-    uint64_t choice_mask,
-    void* stream
-);
-
 /// Router: F32 gate matvec, sigmoid, deterministic top-k (higher score, lower
 /// expert id).  `logits_out` and `probs_out` may be NULL when only the top-k
 /// rows are needed.
@@ -1141,30 +1122,6 @@ int32_t my_hip_nano_moe_router_f32(
     void* stream
 );
 
-/// Split router stages: a multi-block F32 gate matvec and a deterministic
-/// top-k over the resulting logits/probabilities.
-int32_t my_hip_nano_moe_router_logits_f32(
-    const float* x,
-    const float* gate,
-    float* logits,
-    float* probs,
-    int32_t n_embd,
-    int32_t n_expert,
-    void* stream
-);
-
-int32_t my_hip_nano_moe_router_topk_f32(
-    const float* logits,
-    const float* probs,
-    const float* bias,
-    float* topk_probs,
-    uint32_t* topk_ids,
-    int32_t n_expert,
-    int32_t used,
-    int32_t bias_on_logits,
-    void* stream
-);
-
 /// Combine top-k expert down outputs in top-k order.
 int32_t my_hip_nano_moe_combine_f32(
     const float* down,
@@ -1172,28 +1129,6 @@ int32_t my_hip_nano_moe_combine_f32(
     float* out,
     int32_t used,
     int32_t d,
-    void* stream
-);
-
-/// Combine packed GPU down outputs and CPU down outputs from mapped pinned
-/// memory in the original top-k order.  `gpu_mask` selects the GPU choices
-/// (packed in increasing choice order); the other choices come from
-/// `cpu_down` at their original choice index.  When any CPU choice is used,
-/// the kernel acquires `cpu_flag` (system scope) and waits for
-/// `expected_flag`.  `status` is optional mapped host memory for a timeout
-/// error (-1).
-int32_t my_hip_nano_moe_combine_split_f32(
-    const float* gpu_down,
-    const float* cpu_down,
-    const float* weights,
-    float* out,
-    uint64_t gpu_mask,
-    int32_t used,
-    int32_t d,
-    int32_t* cpu_flag,
-    int32_t expected_flag,
-    int32_t max_spins,
-    int32_t* status,
     void* stream
 );
 
@@ -1482,22 +1417,6 @@ int32_t my_hip_compact_rows_f32(
     void*          stream
 );
 
-/// Batch router for prompt chunks.  One block per token; exact
-/// per-token accumulation order matches my_hip_nano_moe_router_f32.
-int32_t my_hip_nano_moe_router_batch_f32(
-    const float* x,
-    const float* gate,
-    const float* bias,
-    float* topk_probs,
-    uint32_t* topk_ids,
-    int32_t tokens,
-    int32_t n_embd,
-    int32_t n_expert,
-    int32_t used,
-    int32_t bias_on_logits,
-    void* stream
-);
-
 /// Gather rows selected by indices: dst[row] = src[indices[row]].
 int32_t my_hip_nano_moe_gather_rows_f32(
     const float* src,
@@ -1523,24 +1442,6 @@ int32_t my_hip_nano_moe_scatter_add_scaled_rows_f32(
 int32_t my_hip_nano_moe_zero_f32(
     float* out,
     int32_t n,
-    void* stream
-);
-
-/// Coalesced multi-token MoE router for 1..=8 verify tokens; reads `gate`
-/// once across all tokens in exact scalar j=0..n_embd order.
-int32_t my_hip_nano_moe_router_batch_fast_f32(
-    const float* x,
-    const float* gate,
-    const float* bias,
-    float* scratch_sel,
-    float* scratch_prob,
-    float* topk_probs,
-    uint32_t* topk_ids,
-    int32_t tokens,
-    int32_t n_embd,
-    int32_t n_expert,
-    int32_t used,
-    int32_t bias_on_logits,
     void* stream
 );
 
@@ -1572,23 +1473,6 @@ int32_t my_hip_nano_moe_combine_batch_f32(
     int32_t tokens,
     int32_t used,
     int32_t d,
-    void* stream
-);
-
-/// Warp-coalesced bitwise-exact Q8_K quantization (1 warp per 256-elem block).
-int32_t my_hip_nano_moe_quantize_q8k_warp_f32(
-    const float* x,
-    uint8_t* out,
-    int32_t n_blocks,
-    void* stream
-);
-
-/// Fused clamped relu(16*tanh(x/16))^2 + warp-coalesced bitwise-exact Q8_K
-/// quantization (1 warp per 256-elem block).
-int32_t my_hip_nano_moe_relu_sqr_q8k_warp_f32(
-    const float* up,
-    uint8_t* out,
-    int32_t n_blocks,
     void* stream
 );
 
@@ -1629,6 +1513,170 @@ int32_t my_hip_nano_mtp_argmax_top2_f32(
     int32_t* out_id,
     float* out_margin,
     void* stream
+);
+
+// Fused Nano kernels.  Each file explains its layout and memory traffic.
+
+/// y[m, n] = X[m, k] * W[n, k]^T.  A token's row has the same bits for every m.
+int32_t my_hip_quant_gemv_f32(
+    const uint8_t* x_q8_1,
+    const uint8_t* w,
+    float*         y,
+    int32_t        ggml_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// `count` independent products in one launch: y[i][m, n[i]] = x[i] * w[i]^T.
+int32_t my_hip_quant_gemv_multi_f32(
+    const uint8_t* const* x_q8_1,
+    const uint8_t* const* w,
+    float* const*         y,
+    const int32_t*        ggml_type,
+    const int32_t*        n,
+    const int32_t*        k,
+    int32_t               count,
+    int32_t               m,
+    void*                 stream
+);
+
+/// Experts whose bit is set in `choice_mask`; outputs and activation rows are
+/// packed in choice order.  `q8_stride_blocks` 0 shares one activation row.
+int32_t my_hip_nano_expert_f32(
+    const uint8_t*  q8_blocks,
+    const uint64_t* table,
+    const uint32_t* ids,
+    float*          out,
+    int32_t         used,
+    int32_t         rows,
+    int32_t         n_blocks,
+    int32_t         weight_type,
+    int32_t         down_offset,
+    int32_t         q8_stride_blocks,
+    uint64_t        choice_mask,
+    void*           stream
+);
+
+int32_t my_hip_nano_expert_grouped_f32(
+    const uint8_t*  q8_blocks,
+    const uint64_t* table,
+    const uint32_t* group_expert_ids,
+    const uint32_t* group_offsets,
+    const uint32_t* group_counts,
+    const uint32_t* item_q8_row,
+    const uint32_t* item_out_slot,
+    float*          out,
+    int32_t         n_groups,
+    int32_t         rows,
+    int32_t         n_blocks,
+    int32_t         weight_type,
+    int32_t         block_bytes_arg,
+    int32_t         down_offset,
+    void*           stream
+);
+
+/// Optional write (`update_a` not null) followed by 0..2 reads (`readN_w` not
+/// null) of the written streams, for `m` tokens.
+int32_t my_hip_nano_step_f32(
+    const float* streams,
+    float*       out,
+    const float* mix,
+    const float* write_w,
+    const float* update_a,
+    const float* update_b,
+    const float* read0_w,
+    const float* read0_norm,
+    uint8_t*     read0_q8,
+    float*       read0_f32,
+    const float* read1_w,
+    const float* read1_norm,
+    uint8_t*     read1_q8,
+    float*       read1_f32,
+    int32_t      m,
+    int32_t      n_streams,
+    int32_t      dim,
+    float        eps,
+    void*        stream
+);
+
+int32_t my_hip_nano_gdp_core_f32(
+    const float* q_raw,
+    const float* k_raw,
+    const float* v_raw,
+    const float* gate,
+    const float* beta_lin,
+    const float* alpha_lin,
+    const float* conv_w,
+    const float* conv_in,
+    float*       conv_out,
+    const float* a,
+    const float* dt_b,
+    const float* ssm_norm,
+    const float* state_in,
+    float*       state_out,
+    uint8_t*     out_q8,
+    int32_t      T,
+    int32_t      h,
+    float        l2_eps,
+    float        decay_min,
+    float        scale,
+    float        rms_eps,
+    void*        stream
+);
+
+int32_t my_hip_nano_router_f32(
+    const float* x,
+    const void*  gate,
+    int32_t      gate_bf16,
+    const float* bias,
+    float*       scratch_sel,
+    float*       scratch_prob,
+    uint32_t*    scratch_done,
+    float*       topk_probs,
+    uint32_t*    topk_ids,
+    float*       host_probs,
+    uint32_t*    host_ids,
+    int32_t      tokens,
+    int32_t      n_embd,
+    int32_t      n_expert,
+    int32_t      used,
+    int32_t      bias_on_logits,
+    void*        stream
+);
+
+/// Either job may be empty (`n_shared` or `q8k_blocks` 0).
+int32_t my_hip_nano_act_f32(
+    const float* x_shared,
+    uint8_t*     out_q81,
+    int32_t      n_shared,
+    const float* x_routed,
+    uint8_t*     out_q8k,
+    int32_t      q8k_blocks,
+    int32_t      relu_routed,
+    void*        stream
+);
+
+/// `cpu_down` null: every choice of every token is in `down`.  Otherwise one
+/// token whose choices outside `gpu_mask` come from host memory once `cpu_flag`
+/// holds `expected_flag`.
+int32_t my_hip_nano_combine_norm_f32(
+    const float*   down,
+    const float*   cpu_down,
+    const float*   weights,
+    const float*   norm,
+    uint8_t*       out_q8,
+    int32_t        tokens,
+    int32_t        used,
+    int32_t        d,
+    float          eps,
+    uint64_t       gpu_mask,
+    const int32_t* cpu_flag,
+    int32_t        expected_flag,
+    int32_t        max_spins,
+    int32_t*       status,
+    void*          stream
 );
 
 #ifdef __cplusplus

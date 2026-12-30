@@ -838,22 +838,6 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_moe_expert_dot_masked_f32(
-        q8_blocks: *const u8,
-        table: *const u64,
-        ids: *const u32,
-        out: *mut f32,
-        used: i32,
-        rows: i32,
-        n_blocks: i32,
-        weight_type: i32,
-        block_bytes: i32,
-        down_offset: i32,
-        q8_choice_stride_blocks: i32,
-        choice_mask: u64,
-        stream: *mut c_void,
-    ) -> i32;
-
     pub fn my_hip_nano_moe_router_f32(
         x: *const f32,
         gate: *const f32,
@@ -862,42 +846,6 @@ unsafe extern "C" {
         topk_ids: *mut u32,
         logits_out: *mut f32,
         probs_out: *mut f32,
-        n_embd: i32,
-        n_expert: i32,
-        used: i32,
-        bias_on_logits: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_router_logits_f32(
-        x: *const f32,
-        gate: *const f32,
-        logits: *mut f32,
-        probs: *mut f32,
-        n_embd: i32,
-        n_expert: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_router_topk_f32(
-        logits: *const f32,
-        probs: *const f32,
-        bias: *const f32,
-        topk_probs: *mut f32,
-        topk_ids: *mut u32,
-        n_expert: i32,
-        used: i32,
-        bias_on_logits: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_router_batch_f32(
-        x: *const f32,
-        gate: *const f32,
-        bias: *const f32,
-        topk_probs: *mut f32,
-        topk_ids: *mut u32,
-        tokens: i32,
         n_embd: i32,
         n_expert: i32,
         used: i32,
@@ -969,22 +917,6 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_moe_router_batch_fast_f32(
-        x: *const f32,
-        gate: *const f32,
-        bias: *const f32,
-        scratch_sel: *mut f32,
-        scratch_prob: *mut f32,
-        topk_probs: *mut f32,
-        topk_ids: *mut u32,
-        tokens: i32,
-        n_embd: i32,
-        n_expert: i32,
-        used: i32,
-        bias_on_logits: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
     pub fn my_hip_nano_moe_expert_dot_grouped_f32(
         q8_blocks: *const u8,
         table: *const u64,
@@ -1010,35 +942,6 @@ unsafe extern "C" {
         tokens: i32,
         used: i32,
         d: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_quantize_q8k_warp_f32(
-        x: *const f32,
-        out: *mut u8,
-        n_blocks: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_relu_sqr_q8k_warp_f32(
-        up: *const f32,
-        out: *mut u8,
-        n_blocks: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_moe_combine_split_f32(
-        gpu_down: *const f32,
-        cpu_down: *const f32,
-        weights: *const f32,
-        out: *mut f32,
-        gpu_mask: u64,
-        used: i32,
-        d: i32,
-        cpu_flag: *mut i32,
-        expected_flag: i32,
-        max_spins: i32,
-        status: *mut i32,
         stream: *mut c_void,
     ) -> i32;
 
