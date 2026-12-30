@@ -864,6 +864,9 @@ pub struct ExpertWarehouse {
     /// buffer for speculative verification SSD misses (remains `None` when
     /// MTP verify is not used).
     verify_ssd: Option<VerifySsdReader>,
+    /// Experts the running load has marked resident before their bytes were
+    /// read.  A failed load takes these marks back.
+    loading: Vec<usize>,
 }
 
 struct AlignedScratch {
@@ -1441,6 +1444,7 @@ impl ExpertWarehouse {
             ram_victim_both: Vec::new(),
             ram_victim_only: Vec::new(),
             verify_ssd: None,
+            loading: Vec::new(),
         };
         if let Some(share) = wh.cfg.kv_share.clone() {
             let n_layers = wh.layers.len();
@@ -2781,7 +2785,23 @@ impl ExpertWarehouse {
         Ok(0)
     }
 
+    /// Read one expert into the freshly allocated `range`.  When the read
+    /// fails the range is given back, so the caller must not use it.
     fn read_expert_into_ram(
+        &mut self,
+        idx: usize,
+        range: RamRange,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let read = self.try_read_expert_into_ram(idx, range, stream);
+        if read.is_err() {
+            // Only the CPU writes here, so no DMA can still be using it.
+            self.ram.free(range);
+        }
+        read
+    }
+
+    fn try_read_expert_into_ram(
         &mut self,
         idx: usize,
         range: RamRange,
@@ -2955,6 +2975,8 @@ impl ExpertWarehouse {
         Ok(())
     }
 
+    /// Copy an expert from its slot into the freshly allocated `range`.  When
+    /// the copy cannot be queued the range is given back.
     fn enqueue_d2h_expert(
         &mut self,
         idx: usize,
@@ -2971,18 +2993,27 @@ impl ExpertWarehouse {
             .range_ptr_mut(range)
             .ok_or("warehouse RAM range is not available")?;
         let stream_ref = stream.ok_or("D2H copy requires a GPU stream")?;
-        gpu::memcpy_d2h_async(
+        let queued = gpu::memcpy_d2h_async(
             dst as *mut c_void,
             slot_addr as *const c_void,
             spec.up.bytes,
             Some(stream_ref),
-        )?;
-        gpu::memcpy_d2h_async(
-            unsafe { dst.add(spec.ram_down_offset()) } as *mut c_void,
-            (slot_addr + geom.down_offset as u64) as *const c_void,
-            spec.down.bytes,
-            Some(stream_ref),
-        )?;
+        )
+        .and_then(|()| {
+            gpu::memcpy_d2h_async(
+                unsafe { dst.add(spec.ram_down_offset()) } as *mut c_void,
+                (slot_addr + geom.down_offset as u64) as *const c_void,
+                spec.down.bytes,
+                Some(stream_ref),
+            )
+        });
+        if let Err(e) = queued {
+            // The first half may still be running into the range.
+            if Self::drain(stream) {
+                self.ram.free(range);
+            }
+            return Err(e);
+        }
         self.stats.d2h_bytes += (spec.up.bytes + spec.down.bytes) as u64;
         Ok(())
     }
@@ -3039,6 +3070,69 @@ impl ExpertWarehouse {
             }
         }
         Ok(())
+    }
+
+    /// Wait for everything queued on `stream`.  `sync` also reports the error
+    /// left behind by an earlier failed call, so ask twice before concluding
+    /// that the stream itself is broken.
+    fn drain(stream: Option<&GpuStream>) -> bool {
+        stream.is_none_or(|s| s.sync().is_ok() || s.sync().is_ok())
+    }
+
+    /// Bring `layer` back to a usable state after a load returned an error
+    /// part-way: experts in `loading` lose their marks, slots and RAM, and the
+    /// whole GPU pointer table is sent again from the CPU state.
+    fn recover_failed_load(&mut self, layer: u32, stream: Option<&GpuStream>) {
+        let loading = std::mem::take(&mut self.loading);
+        let Some(&layer_pos) = self.layer_pos.get(&layer) else {
+            return;
+        };
+        if !self.cfg.dry_run && stream.is_none() {
+            return;
+        }
+        // Queued copies may still use the ranges and slots released below.
+        let drained = Self::drain(stream);
+        if drained {
+            self.staging_busy = false;
+        }
+        for idx in loading {
+            if let Some(slot) = self.states[idx].vram_slot.take() {
+                self.layers[layer_pos].owner[slot as usize] = None;
+            }
+            if let Some(range) = self.states[idx].ram.take()
+                && drained
+            {
+                self.ram.free(range);
+            }
+        }
+        let members: Vec<usize> = (0..self.specs.len())
+            .filter(|&i| self.specs[i].layer == layer)
+            .collect();
+        let l = &self.layers[layer_pos];
+        let table: Vec<(u32, u64)> = members
+            .iter()
+            .map(|&i| {
+                let slot = self.states[i].vram_slot;
+                (self.specs[i].expert, slot.map_or(0, |s| l.slot_addr(s as usize)))
+            })
+            .collect();
+        if drained
+            && self.queue_table_changes(layer_pos, &table, stream).is_ok()
+            && Self::drain(stream)
+        {
+            return;
+        }
+        // The GPU itself is failing.  Forget what this layer has in VRAM, and
+        // in RAM too when copies may be unfinished.  Such a range stays
+        // allocated on purpose: a DMA may still be writing to it.
+        self.layers[layer_pos].owner.fill(None);
+        self.layers[layer_pos].table_host.fill(0);
+        for idx in members {
+            self.states[idx].vram_slot = None;
+            if !drained {
+                self.states[idx].ram = None;
+            }
+        }
     }
 
     fn choose_ram_victim(&mut self, protected: &HashSet<usize>) -> Option<(usize, bool)> {
@@ -3801,6 +3895,34 @@ impl ExpertWarehouse {
         scratch_cap: usize,
         stream: Option<&GpuStream>,
     ) -> Result<(Vec<u64>, usize), String> {
+        let done = self.try_ensure_experts_verify_ram(
+            layer,
+            all_unique_ids,
+            per_token_ids,
+            ram_miss_entries,
+            scratch_base,
+            scratch_stride,
+            scratch_cap,
+            stream,
+        );
+        if done.is_err() {
+            self.recover_failed_load(layer, stream);
+        }
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_ensure_experts_verify_ram(
+        &mut self,
+        layer: u32,
+        all_unique_ids: &[u32],
+        per_token_ids: &[&[u32]],
+        ram_miss_entries: &[(u32, bool)],
+        scratch_base: u64,
+        scratch_stride: usize,
+        scratch_cap: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<(Vec<u64>, usize), String> {
         if !self.cfg.dry_run && stream.is_none() {
             return Err("ensure_experts_verify_ram requires a GPU stream".into());
         }
@@ -4025,6 +4147,35 @@ impl ExpertWarehouse {
         scratch_start: usize,
         stream: Option<&GpuStream>,
     ) -> Result<Vec<u64>, String> {
+        let done = self.try_ensure_experts_verify_ssd(
+            layer,
+            all_unique_ids,
+            ssd_miss_entries,
+            scratch_base,
+            scratch_stride,
+            scratch_cap,
+            scratch_start,
+            stream,
+        );
+        if done.is_err() {
+            self.recover_failed_load(layer, stream);
+        }
+        self.loading.clear();
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_ensure_experts_verify_ssd(
+        &mut self,
+        layer: u32,
+        all_unique_ids: &[u32],
+        ssd_miss_entries: &[(u32, bool)],
+        scratch_base: u64,
+        scratch_stride: usize,
+        scratch_cap: usize,
+        scratch_start: usize,
+        stream: Option<&GpuStream>,
+    ) -> Result<Vec<u64>, String> {
         if ssd_miss_entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -4111,6 +4262,8 @@ impl ExpertWarehouse {
                     continue;
                 }
 
+                // Marked resident below, before the read.
+                self.loading.push(new_idx);
                 let promote_slot: Option<(usize, Option<usize>)> =
                     if let Some(slot) = self.find_free_slot(layer_pos) {
                         Some((slot, None))
@@ -4401,6 +4554,23 @@ impl ExpertWarehouse {
         record_stats: bool,
         sync_after: bool,
     ) -> Result<bool, String> {
+        let done =
+            self.try_ensure_experts_impl(layer, ids, stream, observe, record_stats, sync_after);
+        if done.is_err() {
+            self.recover_failed_load(layer, stream);
+        }
+        done
+    }
+
+    fn try_ensure_experts_impl(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        stream: Option<&GpuStream>,
+        observe: bool,
+        record_stats: bool,
+        sync_after: bool,
+    ) -> Result<bool, String> {
         if !self.cfg.dry_run && stream.is_none() {
             return Err("ensure_experts requires a GPU stream".into());
         }
@@ -4596,6 +4766,20 @@ impl ExpertWarehouse {
     /// from eviction until the next ensure call, so CPU workers can read them
     /// while the GPU works.
     pub fn ensure_experts_overlap(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        gpu_mask: u64,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let done = self.try_ensure_experts_overlap(layer, ids, gpu_mask, stream);
+        if done.is_err() {
+            self.recover_failed_load(layer, stream);
+        }
+        done
+    }
+
+    fn try_ensure_experts_overlap(
         &mut self,
         layer: u32,
         ids: &[u32],
@@ -5346,5 +5530,164 @@ mod tests {
         wh.ensure_experts(0, &[0, 1], None).unwrap();
         let err = wh.ensure_experts(0, &[2], None).unwrap_err();
         assert!(err.contains("frozen"), "{err}");
+    }
+
+    /// CPU marks, slot owners, pointer tables and RAM accounting must agree.
+    /// With a stream the table on the GPU is read back too.
+    fn assert_consistent(wh: &ExpertWarehouse, stream: Option<&GpuStream>) {
+        for (pos, l) in wh.layers.iter().enumerate() {
+            let mut table = vec![0u64; l.table_host.len()];
+            let mut owner = vec![None; l.owner.len()];
+            for (i, st) in wh.states.iter().enumerate() {
+                if wh.layer_pos[&wh.specs[i].layer] != pos {
+                    continue;
+                }
+                if let Some(slot) = st.vram_slot {
+                    table[wh.specs[i].expert as usize] = l.slot_addr(slot as usize);
+                    owner[slot as usize] = Some(i);
+                }
+            }
+            assert_eq!(l.owner, owner);
+            assert_eq!(l.table_host, table);
+            if let Some(dev) = l.table_dev.as_ref() {
+                assert_eq!(dev.to_vec(stream).unwrap(), table);
+            }
+        }
+        let held: u64 = wh
+            .states
+            .iter()
+            .flat_map(|s| [s.ram, s.cpu_copy])
+            .flatten()
+            .map(|r| r.len as u64)
+            .sum();
+        assert_eq!(wh.ram.live_bytes(), held, "RAM ranges leaked");
+    }
+
+    #[test]
+    fn failed_verify_load_takes_its_marks_back() {
+        let mut wh = small_model(64 << 20);
+        wh.ensure_experts(0, &[0, 1, 2], None).unwrap();
+        // Expert 3 takes the last free slot, then expert 4 finds no scratch
+        // room and fails the call before anything was read.
+        let misses = [(3u32, false), (4u32, false)];
+        let all = [0u32, 3, 4];
+        wh.ensure_experts_verify_ssd(0, &all, &misses, 1 << 40, 4 << 20, 0, 0, None)
+            .unwrap_err();
+        assert_eq!(wh.is_ram_or_vram_resident(0, 3), Some(false));
+        assert_eq!(wh.is_ram_or_vram_resident(0, 4), Some(false));
+        assert_eq!(wh.is_vram_resident(0, 0), Some(true));
+        assert_consistent(&wh, None);
+
+        wh.ensure_experts_verify_ssd(0, &all, &misses, 1 << 40, 4 << 20, 1, 0, None)
+            .unwrap();
+        assert_eq!(wh.is_vram_resident(0, 3), Some(true));
+        assert_consistent(&wh, None);
+    }
+
+    #[test]
+    fn failed_verify_ram_pass_keeps_the_table_in_step() {
+        let mut wh = small_model(64 << 20);
+        wh.ensure_experts(0, &[0, 1, 2], None).unwrap();
+        for expert in [3u32, 4] {
+            let idx = wh.lookup[&(0, expert)];
+            wh.states[idx].ram = wh.ram.try_allocate(wh.specs[idx].ram_bytes()).unwrap();
+        }
+        // Expert 3 is copied into the last free slot before expert 4 fails.
+        let misses = [(3u32, false), (4u32, false)];
+        wh.ensure_experts_verify_ram(0, &[3, 4], &[], &misses, 1 << 40, 4 << 20, 0, None)
+            .unwrap_err();
+        assert_eq!(wh.is_vram_resident(0, 3), Some(true));
+        assert_consistent(&wh, None);
+    }
+
+    /// Cut the model file short so that real reads fail, on every load path.
+    /// Uses the real copies, so it is skipped without a GPU.
+    #[test]
+    fn failed_ssd_reads_leave_no_half_loaded_experts() {
+        let Ok(stream) = GpuStream::new() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let stream = Some(&stream);
+        const UP: usize = 3000;
+        const DOWN: usize = 5000;
+        let part = |expert: u32, down: bool, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| (i as u32 * 7 + expert * 31 + down as u32 * 101) as u8)
+                .collect()
+        };
+        let mut data = Vec::new();
+        let mut specs = Vec::new();
+        for expert in 0..8u32 {
+            let mut spec = make_spec(0, expert, UP, DOWN, 0);
+            spec.up.file_offset = data.len() as u64;
+            data.extend(part(expert, false, UP));
+            spec.down.file_offset = data.len() as u64;
+            data.extend(part(expert, true, DOWN));
+            specs.push(spec);
+        }
+        // Expert 7 keeps its up matrix and loses most of its down matrix.
+        let cut = data.len() - DOWN + 100;
+        for path in ["verify_ssd", "verify_ram", "ensure", "overlap", "fill_ram"] {
+            for pinned in [false, true] {
+                let file = std::env::temp_dir().join(format!(
+                    "swik-short-read-{}-{path}-{pinned}.bin",
+                    std::process::id()
+                ));
+                std::fs::write(&file, &data[..cut]).unwrap();
+                let cfg = WarehouseConfig {
+                    ram_limit_bytes: 1 << 20,
+                    pinned_ram: pinned,
+                    ..WarehouseConfig::vram_only()
+                };
+                let layers = vec![LayerConfig { layer: 0, slot_capacity: 4 }];
+                let mut wh =
+                    ExpertWarehouse::new(Some(&file), specs.clone(), layers, cfg, stream).unwrap();
+                let scratch = DeviceBuf::<u8>::alloc(8 << 14).unwrap();
+                let base = scratch.device_ptr() as u64;
+                wh.ensure_experts(0, &[0, 1, 2, 3], stream).unwrap();
+                let load = |wh: &mut ExpertWarehouse| match path {
+                    // Both evict a cold resident; 6 is readable, 7 is not.
+                    "verify_ssd" => {
+                        let miss = [(6u32, true), (7u32, true)];
+                        let all = [0u32, 6, 7];
+                        wh.ensure_experts_verify_ssd(0, &all, &miss, base, 1 << 14, 8, 0, stream)
+                            .map(|_| ())
+                    }
+                    "verify_ram" => {
+                        let miss = [(6u32, true), (7u32, true)];
+                        let all = [0u32, 6, 7];
+                        wh.ensure_experts_verify_ram(0, &all, &[], &miss, base, 1 << 14, 8, stream)
+                            .map(|_| ())
+                    }
+                    "ensure" => wh.ensure_experts(0, &[0, 6, 7], stream),
+                    "overlap" => wh.ensure_experts_overlap(0, &[0, 6, 7], 0b111, stream),
+                    _ => wh.fill_ram_from_order(&[6, 7], stream).map(|_| ()),
+                };
+                wh.reset_conversation_counts();
+                load(&mut wh).unwrap_err();
+                assert_eq!(wh.is_ram_or_vram_resident(0, 7), Some(false), "{path}");
+                assert_consistent(&wh, stream);
+
+                // The file is whole again: the same request now works, and
+                // everything marked resident holds the right bytes.
+                std::fs::write(&file, &data).unwrap();
+                load(&mut wh).unwrap();
+                wh.ensure_experts(0, &[6, 7], stream).unwrap();
+                assert_consistent(&wh, stream);
+                for expert in 0..8u32 {
+                    let want = (part(expert, false, UP), part(expert, true, DOWN));
+                    if wh.is_vram_resident(0, expert) == Some(true) {
+                        let got = wh.read_vram_expert(0, expert, stream.unwrap()).unwrap();
+                        assert!(got == want, "{path}: VRAM expert {expert}");
+                    }
+                    if let Some((up, down)) = wh.ram_expert_bytes(0, expert) {
+                        assert!(up == want.0 && down == want.1, "{path}: RAM expert {expert}");
+                    }
+                }
+                drop(wh);
+                let _ = std::fs::remove_file(&file);
+            }
+        }
     }
 }
