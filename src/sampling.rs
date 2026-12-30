@@ -162,17 +162,29 @@ impl TokenSampler {
             return Ok(argmax_logits(logits));
         }
 
-        // Collect finite candidates, keeping track of the maximum finite logit.
-        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(logits.len());
         let mut max_logit = f32::NEG_INFINITY;
-        for (idx, &v) in logits.iter().enumerate() {
-            if v.is_finite() {
-                if v > max_logit {
-                    max_logit = v;
-                }
-                candidates.push((idx as u32, v));
+        for &v in logits {
+            if v.is_finite() && v > max_logit {
+                max_logit = v;
             }
         }
+        // The vocabulary has 262,144 entries and min-p keeps only a few of
+        // them, so drop the rest before the sort below.  Top-p needs the
+        // probability mass of every token and keeps the full list.
+        let floor = if self.params.min_p > 0.0 && self.params.top_p >= 1.0 {
+            // Slightly below the threshold; step 4 applies it exactly.
+            max_logit as f64
+                + (self.params.min_p as f64).ln() * self.params.temperature as f64
+                - 1e-3 * (1.0 + max_logit.abs() as f64)
+        } else {
+            f64::NEG_INFINITY
+        } as f32;
+        let mut candidates: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite() && **v >= floor)
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -427,6 +439,32 @@ mod tests {
             (480..=620).contains(&hot_zero),
             "hot sampler should be close to uniform: {hot_zero}"
         );
+    }
+
+    #[test]
+    fn min_p_prefilter_keeps_the_same_draws() {
+        // A tiny top_p cut forces the full-vocabulary path without changing
+        // which tokens min-p keeps.
+        let mut rng = SplitMix64::new(5);
+        let params = SamplingParams {
+            min_p: 0.02,
+            top_p: 1.0,
+            seed: Some(3),
+            ..SamplingParams::nano_default()
+        };
+        let mut fast = TokenSampler::new(params).unwrap();
+        let mut full = TokenSampler::new(SamplingParams {
+            top_p: 1.0 - f32::EPSILON / 2.0,
+            ..params
+        })
+        .unwrap();
+        for _ in 0..200 {
+            let logits: Vec<f32> = (0..512).map(|_| rng.next_f64() as f32 * 12.0).collect();
+            assert_eq!(
+                fast.sample_logits(&logits).unwrap(),
+                full.sample_logits(&logits).unwrap()
+            );
+        }
     }
 
     #[test]
