@@ -3,8 +3,6 @@
 <h3 align="center">라데온 한 장으로 30B 모델을 빠르게.</h3>
 <p align="center">RDNA 4만 보고 Rust와 HIP C++로 만든 LLM 엔진입니다.</p>
 
-**진행 중:** Mistral 5 Nano(95B)를 16GB 그래픽카드에서 돌리는 작업. [nightly 최신 커밋 보기](https://github.com/SKY138m/swik/commits/nightly)
-
 <p align="center">
   <a href="#속도">속도</a> · <a href="#모델">모델</a> · <a href="#설치"><b>설치</b></a> ·
   <a href="#그래픽카드">그래픽카드</a> · <a href="#옵션">옵션</a> · <a href="#문서">문서</a>
