@@ -28,12 +28,14 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_opts::{copy_after_drafts, CopyLength, CopyResume, SpecOptions};
+use crate::spec_opts::{copy_after_drafts, CopyLength, CopyResume, SpecOptions, WidthPolicy};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
-/// Longest MTP draft of one round.
+/// Longest MTP draft of one round without `--mtp-wide`.
 pub const MAX_SPEC_WIDTH: usize = 3;
+/// Longest MTP draft with `--mtp-wide`.
+const WIDE_SPEC_WIDTH: usize = 7;
 /// `--mtp-auto` stops a draft chain when the top-1/top-2 margin after step 0
 /// or step 1 is below these values.
 const AUTO_MARGINS: [f32; 2] = [1.5, 2.0];
@@ -399,7 +401,7 @@ pub struct SpecStats {
     /// Ordinary decode tokens and time spent measuring the no-draft baseline.
     pub auto_probe_tokens: u64,
     pub auto_probe_time_s: f64,
-    pub by_width: [SpecWidthStats; MAX_SPEC_WIDTH + 1],
+    pub by_width: [SpecWidthStats; WIDE_SPEC_WIDTH + 1],
     pub auto_baseline_tok_s: Option<f64>,
     pub auto_disabled_mtp_round: Option<u64>,
     pub auto_disable_mtp_rate_tok_s: Option<f64>,
@@ -507,6 +509,8 @@ pub struct SpecSession {
     suffix: Option<SuffixDrafter>,
     /// Present with `--mtp-long-copy`.
     copy_len: Option<CopyLength>,
+    /// Present with `--mtp-wide`.
+    policy: Option<WidthPolicy>,
     /// Present with `--mtp-copy-resume`.
     copy_resume: Option<CopyResume>,
     /// Target hidden state that produced `current`.
@@ -562,6 +566,7 @@ impl SpecSession {
                 ..Default::default()
             },
             copy_len: (cfg.opts.long_copy > 0).then(|| CopyLength::new(cfg.opts.long_copy)),
+            policy: (cfg.auto && cfg.opts.wide > 0).then(WidthPolicy::default),
             copy_resume: cfg.opts.copy_resume.then(CopyResume::default),
             cfg,
             h_pending: last_hidden,
@@ -628,7 +633,7 @@ impl SpecSession {
             return self.probe_step(model, current, sampler, stream);
         }
         let width = if self.cfg.auto && !self.stats.disabled {
-            MAX_SPEC_WIDTH
+            MAX_SPEC_WIDTH.max(self.cfg.opts.wide)
         } else {
             self.cfg.width
         }
@@ -645,7 +650,7 @@ impl SpecSession {
         let suffix_draft = if self.stats.disabled && !suffix_allowed {
             None
         } else {
-            self.suffix_draft(width, limit)
+            self.suffix_draft(width.min(MAX_SPEC_WIDTH), limit)
         };
         if self.stats.disabled && suffix_draft.is_none() {
             let t0 = Instant::now();
@@ -789,7 +794,11 @@ impl SpecSession {
                     break;
                 }
             }
-            if self.cfg.auto && AUTO_MARGINS.get(step).is_some_and(|&t| margin < t) {
+            let go_on = match &self.policy {
+                Some(p) => p.go_on(&margins),
+                None => !self.cfg.auto || AUTO_MARGINS.get(step).is_none_or(|&t| margin >= t),
+            };
+            if !go_on {
                 break;
             }
         }
@@ -891,6 +900,10 @@ impl SpecSession {
             suffix,
         };
         self.stats.record(&record);
+        // Copied tokens after the MTP part say nothing about the MTP block.
+        if let (Some(p), true) = (&mut self.policy, margins.len() == drafts.len()) {
+            p.record(&margins, accepted, draft_s, verify_s);
+        }
         if let (true, Some(c)) = (suffix, self.copy_len.as_mut()) {
             c.update(record.width, accepted);
         }

@@ -1312,8 +1312,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             round_tok_s,
             s.disabled
         );
-        for w in 1..=MAX_SPEC_WIDTH {
-            let ws = &s.by_width[w];
+        for (w, ws) in s.by_width.iter().enumerate().skip(1) {
             if ws.rounds > 0 {
                 let wr = if ws.time_s > 0.0 {
                     ws.emitted as f64 / ws.time_s
@@ -1436,7 +1435,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "auto_suffix_disable_rate_tok_s": s.auto_suffix_disable_rate_tok_s,
             "auto_suffix_disable_baseline_tok_s": s.auto_suffix_disable_baseline_tok_s,
             "suffix_baseline_tok_s": s.suffix_baseline_tok_s,
-            "widths": (1..=MAX_SPEC_WIDTH).map(|w| {
+            "widths": (1..s.by_width.len()).map(|w| {
                 let ws = &s.by_width[w];
                 serde_json::json!({
                     "width": w,
