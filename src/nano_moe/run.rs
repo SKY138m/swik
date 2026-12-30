@@ -757,24 +757,16 @@ impl NanoMoeModel {
             )?;
             let (_, miss) =
                 split_verify_groups_by_residency(&groups, |id| self.warehouse.vram_addr(layer, id).is_some());
-            let all = &groups.group_expert_ids;
-            let mut moves = promotable(&miss);
-            moves.retain(|&(id, ok)| !self.warehouse.verify_copy_is_transient(layer, id, ok, all));
-            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
-            let base = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?.device_ptr() as u64;
             let per_token: Vec<&[u32]> = ids.chunks(used).collect();
-            self.warehouse.note_gpu_fetches(layer, miss.group_expert_ids.len());
-            self.warehouse.ensure_experts_verify_ram(
+            let moved = self.warehouse.settle_gpu_layer(
                 layer,
-                all,
+                &groups.group_expert_ids,
                 &per_token,
-                &moves,
-                base,
-                v.scratch_stride,
-                v.scratch_cap,
+                &promotable(&miss),
                 Some(&self.router_stream),
             )?;
-            self.copies_open |= !moves.is_empty();
+            self.copies_open |= moved > 0;
+            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
             v.prof_miss_groups += miss.group_expert_ids.len() as u64;
             v.prof_miss_items += miss.item_token.len() as u64;
         }
