@@ -93,9 +93,10 @@ pub struct DFlashModel {
     pub output_norm: DeviceBuf<f32>,
     pub layers: Vec<DFlashLayer>,
     /// Precomputed raw BF16->F32 mask embedding (`mask_id = 200018`) from target `token_embd`.
-    pub mask_emb_host: Vec<f32>,
-    /// GPU F16 `selector_hidden` ([rank, n_embd], 3.4 MB) for 0.02ms gate matmul.
-    pub sel_hidden_gpu_f16: DeviceBuf<u16>,
+    /// 16 embedding rows of the mask token; the anchor's replaces the first one.
+    block_input: DeviceBuf<f32>,
+    /// `selector_hidden` ([rank, n_embd]), multiplied together with the LM head.
+    pub sel_hidden: GpuQuantMatrix,
     /// Host-RAM selector tables (`selector_pred`/`selector_succ`: [n_vocab, rank] BF16 raw u16).
     pub sel_pred_bf16: Vec<u16>,
     pub sel_succ_bf16: Vec<u16>,
@@ -143,7 +144,7 @@ impl DFlashModel {
         // The extra IQ-repack budget belongs to the target model. The draft keeps
         // its existing lossless RP2_IQ1 layout so its VRAM stays predictable.
         let mut no_extra_budget = 0usize;
-        let fc_weight = GpuQuantMatrix::upload_with_layout(gguf, "fc.weight", true, false, &mut no_extra_budget, stream)?;
+        let fc_weight = GpuQuantMatrix::upload_with_layout(gguf, "fc.weight", true, true, &mut no_extra_budget, stream)?;
         let enc_output_norm = upload_f32(gguf, "enc.output_norm.weight", stream)?;
         let output_norm = upload_f32(gguf, "output_norm.weight", stream)?;
 
@@ -153,31 +154,33 @@ impl DFlashModel {
             layers.push(DFlashLayer {
                 attn_norm: upload_f32(gguf, &format!("{p}.attn_norm.weight"), stream)?,
                 attn_conv_base: upload_f32(gguf, &format!("{p}.attn_conv_base"), stream)?,
-                attn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_conv_proj.weight"), true, false, &mut no_extra_budget, stream)?,
-                attn_q: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_q.weight"), true, false, &mut no_extra_budget, stream)?,
-                attn_k: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_k.weight"), true, false, &mut no_extra_budget, stream)?,
-                attn_v: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_v.weight"), true, false, &mut no_extra_budget, stream)?,
+                attn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_conv_proj.weight"), true, true, &mut no_extra_budget, stream)?,
+                attn_q: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_q.weight"), true, true, &mut no_extra_budget, stream)?,
+                attn_k: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_k.weight"), true, true, &mut no_extra_budget, stream)?,
+                attn_v: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_v.weight"), true, true, &mut no_extra_budget, stream)?,
                 attn_q_norm: upload_f32(gguf, &format!("{p}.attn_q_norm.weight"), stream)?,
                 attn_k_norm: upload_f32(gguf, &format!("{p}.attn_k_norm.weight"), stream)?,
-                attn_output: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_output.weight"), true, false, &mut no_extra_budget, stream)?,
+                attn_output: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.attn_output.weight"), true, true, &mut no_extra_budget, stream)?,
                 ffn_norm: upload_f32(gguf, &format!("{p}.ffn_norm.weight"), stream)?,
                 ffn_conv_base: upload_f32(gguf, &format!("{p}.ffn_conv_base"), stream)?,
-                ffn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_conv_proj.weight"), true, false, &mut no_extra_budget, stream)?,
-                ffn_gate: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_gate.weight"), true, false, &mut no_extra_budget, stream)?,
-                ffn_up: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_up.weight"), true, false, &mut no_extra_budget, stream)?,
-                ffn_down: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_down.weight"), true, false, &mut no_extra_budget, stream)?,
+                ffn_conv_proj: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_conv_proj.weight"), true, true, &mut no_extra_budget, stream)?,
+                ffn_gate: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_gate.weight"), true, true, &mut no_extra_budget, stream)?,
+                ffn_up: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_up.weight"), true, true, &mut no_extra_budget, stream)?,
+                ffn_down: GpuQuantMatrix::upload_with_layout(gguf, &format!("{p}.ffn_down.weight"), true, true, &mut no_extra_budget, stream)?,
             });
         }
 
-        let mut mask_emb_host = Vec::with_capacity(cfg.n_embd);
-        target.lookup_embeddings_host(&[cfg.mask_id], &mut mask_emb_host);
+        let mut masks = Vec::new();
+        target.lookup_embeddings_host(&vec![cfg.mask_id; cfg.block_size], &mut masks);
+        let block_input = DeviceBuf::from_slice(&masks, Some(stream))?;
 
-        let sel_hidden_bf16 = read_bf16_vec(gguf, "selector_hidden.weight")?;
-        let sel_hidden_f16: Vec<u16> = sel_hidden_bf16
-            .into_iter()
-            .map(|b| half::f16::from_f32(bf16_to_f32(b)).to_bits())
-            .collect();
-        let sel_hidden_gpu_f16 = DeviceBuf::from_slice(&sel_hidden_f16, Some(stream))?;
+        let sel_hidden = {
+            let info = gguf.tensor_info("selector_hidden.weight")?;
+            if info.dtype != GgmlType::BF16 {
+                return Err(format!("expected BF16 for selector_hidden.weight, got {:?}", info.dtype));
+            }
+            GpuQuantMatrix::from_bf16(gguf.tensor_bytes(info), cfg.selector_rank, cfg.n_embd, stream)?
+        };
         let sel_pred_bf16 = read_bf16_vec(gguf, "selector_predecessor.weight")?;
         let sel_succ_bf16 = read_bf16_vec(gguf, "selector_successor.weight")?;
 
@@ -188,8 +191,8 @@ impl DFlashModel {
             enc_output_norm,
             output_norm,
             layers,
-            mask_emb_host,
-            sel_hidden_gpu_f16,
+            block_input,
+            sel_hidden,
             sel_pred_bf16,
             sel_succ_bf16,
             n_vocab: target.cfg.n_vocab,
@@ -217,76 +220,29 @@ impl DFlashModel {
         let kv_dim = n_kv * hd;
         let eps = self.cfg.rms_eps;
 
-        // Chunk in slices of 16 so WMMA16 handles both prefill and decode taps directly.
-        let chunk = 16usize.min(n_tok);
+        // The kernels take 16 rows.  Rows past `n_tok` do no harm: the next
+        // proposal starts at the position after it.
         let mut done = 0;
         while done < n_tok {
-            let m = (n_tok - done).min(chunk);
-            if done == 0 && m == n_tok {
-                gpu::f32_to_f16(taps, &mut state.x_f16_taps, m * tap_dim, s)?;
+            let m = (n_tok - done).min(16);
+            let rows = if done == 0 && taps.len() >= 16 * tap_dim {
+                taps
             } else {
                 gpu::copy_f32(taps, &mut state.taps_chunk, done * tap_dim, m * tap_dim, s)?;
-                gpu::f32_to_f16(&state.taps_chunk, &mut state.x_f16_taps, m * tap_dim, s)?;
-            }
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_taps,
-                &self.fc_weight.data,
-                &mut state.df_ctx,
-                Some(&mut state.splitk_buf),
-                self.fc_weight.exec_type,
-                m,
-                h,
-                tap_dim,
-                s,
-            )?;
-            gpu::rms_norm_f32_inplace(&mut state.df_ctx, &self.enc_output_norm, m, h, eps, s)?;
-            gpu::f32_to_f16(&state.df_ctx, &mut state.x_f16_buf, m * h, s)?;
-
-            for il in 0..self.cfg.n_layer {
-                let layer = &self.layers[il];
-                gpu::matmul_quant_wmma16_f16(
-                    &state.x_f16_buf,
-                    &layer.attn_k.data,
-                    &mut state.k,
-                    Some(&mut state.splitk_buf),
-                    layer.attn_k.exec_type,
-                    m,
-                    kv_dim,
-                    h,
-                    s,
-                )?;
-                gpu::matmul_quant_wmma16_f16(
-                    &state.x_f16_buf,
-                    &layer.attn_v.data,
-                    &mut state.v,
-                    Some(&mut state.splitk_buf),
-                    layer.attn_v.exec_type,
-                    m,
-                    kv_dim,
-                    h,
-                    s,
-                )?;
+                &state.taps_chunk
+            };
+            state.unplanned.clear(stream)?;
+            gpu::glimmer_to_x16(rows, &mut state.x16, tap_dim, s)?;
+            gpu::glimmer_gemm_x16(&state.x16, &mut [self.fc_weight.part(&mut state.df_ctx)], tap_dim, &mut state.unplanned, s)?;
+            gpu::rms_norm_f32_inplace(&mut state.df_ctx, &self.enc_output_norm, 16, h, eps, s)?;
+            gpu::glimmer_to_x16(&state.df_ctx, &mut state.x16, h, s)?;
+            for (il, layer) in self.layers.iter().enumerate() {
+                let mut kv = [layer.attn_k.part(&mut state.k), layer.attn_v.part(&mut state.v)];
+                gpu::glimmer_gemm_x16(&state.x16, &mut kv, h, &mut state.unplanned, s)?;
                 gpu::rms_norm_f32_inplace(&mut state.k, &layer.attn_k_norm, m * n_kv, hd, eps, s)?;
-                gpu::rope_neox_f32(
-                    &mut state.k,
-                    None,
-                    m,
-                    n_kv,
-                    hd,
-                    hd,
-                    pos0 + done,
-                    self.cfg.rope_freq_base,
-                    s,
-                )?;
+                gpu::rope_neox_f32(&mut state.k, None, m, n_kv, hd, hd, pos0 + done, self.cfg.rope_freq_base, s)?;
                 gpu::kv_cache_write_batch_f32(
-                    &state.k,
-                    &state.v,
-                    &mut state.k_caches[il],
-                    &mut state.v_caches[il],
-                    pos0 + done,
-                    m,
-                    kv_dim,
-                    s,
+                    &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il], pos0 + done, m, kv_dim, s,
                 )?;
             }
             done += m;
@@ -294,310 +250,106 @@ impl DFlashModel {
         Ok(())
     }
 
-    /// Propose up to `k_draft` (<= 15) candidate tokens after `anchor_id` at position `df_pos`.
-    fn run_propose_gpu(
-        &self,
-        anchor_id: usize,
-        df_pos: usize,
-        k_draft: usize,
-        target: &GlimmerGpuModel,
-        state: &mut DFlashState,
-        stream: &GpuStream,
-    ) -> Result<(usize, Vec<i32>, Vec<f32>, Vec<f32>), String> {
+    /// Record the graph that proposes, unless it is there.
+    pub fn prepare(&self, target: &GlimmerGpuModel, state: &mut DFlashState, stream: &GpuStream) -> Result<(), String> {
+        if !target.output_weight.is_interleaved {
+            return Err("the target model is not loaded for drafts".into());
+        }
+        let key = (self as *const Self as usize, target.output_weight.data.as_ptr() as usize);
+        if state.propose_graph.is_some() && state.propose_graph_key == key {
+            return Ok(());
+        }
         let m = self.cfg.block_size; // 16
         let h = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff;
         let n_head = self.cfg.n_head;
         let n_kv = self.cfg.n_head_kv;
-        let hd = self.cfg.head_dim;
-        let q_dim = n_head * hd;
-        let kv_dim = n_kv * hd;
+        let q_dim = n_head * self.cfg.head_dim;
         let eps = self.cfg.rms_eps;
         let s = Some(stream);
 
-        // 1. Build [anchor_emb, mask_emb x 15] on host and upload H2D
-        state.host_x_tmp.clear();
-        target.lookup_embeddings_host(&[anchor_id], &mut state.host_x_tmp);
-        for _ in 1..m {
-            state.host_x_tmp.extend_from_slice(&self.mask_emb_host);
-        }
-        gpu::copy_prefix_h2d(&mut state.df_x, &state.host_x_tmp, s)?;
+        stream.sync()?;
+        state.propose_graph = None;
+        state.warmer.clear(stream)?;
+        stream.begin_capture()?;
+        let st = &mut *state;
 
-        let n_rows = k_draft.min(m - 1).max(1);
-        let full_rows = m - 1;
-        let key = (
-            self as *const Self as usize,
-            target.output_weight.data.as_ptr() as usize,
-        );
-        if target.output_weight.is_tile16 {
-            if state.propose_graph.is_none() || state.propose_graph_key != key {
-                stream.sync()?;
-                stream.begin_capture()?;
-
-                gpu::rms_norm_f32(&state.df_x, &self.layers[0].attn_norm, &mut state.df_norm, m, h, eps, s)?;
-                for il in 0..self.cfg.n_layer {
-                    let layer = &self.layers[il];
-
-                    gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, m * h, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.attn_conv_proj.data, &mut state.df_delta,
-                        Some(&mut state.splitk_buf), layer.attn_conv_proj.exec_type, m, 1664, h, s,
-                    )?;
-                    gpu::dflash_conv_f32(&state.df_norm, &state.df_delta, &layer.attn_conv_base, &mut state.df_prep, m, h, 0, s)?;
-
-                    gpu::f32_to_f16(&state.df_prep, &mut state.x_f16_buf, m * h, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.attn_q.data, &mut state.q,
-                        Some(&mut state.splitk_buf), layer.attn_q.exec_type, m, q_dim, h, s,
-                    )?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.attn_k.data, &mut state.k,
-                        Some(&mut state.splitk_buf), layer.attn_k.exec_type, m, kv_dim, h, s,
-                    )?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.attn_v.data, &mut state.v,
-                        Some(&mut state.splitk_buf), layer.attn_v.exec_type, m, kv_dim, h, s,
-                    )?;
-
-                    gpu::rms_norm_f32_inplace(&mut state.q, &layer.attn_q_norm, m * n_head, hd, eps, s)?;
-                    gpu::rms_norm_f32_inplace(&mut state.k, &layer.attn_k_norm, m * n_kv, hd, eps, s)?;
-                    gpu::rope_neox_dev_f32(&mut state.q, None, m, n_head, hd, hd, &state.propose_pos, self.cfg.rope_freq_base, s)?;
-                    gpu::rope_neox_dev_f32(&mut state.k, None, m, n_kv, hd, hd, &state.propose_pos, self.cfg.rope_freq_base, s)?;
-                    gpu::kv_cache_write_batch_dev_f32(
-                        &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il],
-                        &state.propose_pos, m, kv_dim, s,
-                    )?;
-
-                    gpu::attention_dflash_dev_f32(
-                        &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
-                        &state.propose_pos, m, n_head, n_kv, hd, self.cfg.swa_window, s,
-                    )?;
-
-                    gpu::f32_to_f16(&state.attn_out, &mut state.x_f16_buf, m * q_dim, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.attn_output.data, &mut state.branch,
-                        Some(&mut state.splitk_buf), layer.attn_output.exec_type, m, h, q_dim, s,
-                    )?;
-                    gpu::dflash_conv_add_rms_norm_f32(
-                        &mut state.df_x, &state.branch, &state.df_delta, &layer.attn_conv_base,
-                        &layer.ffn_norm, &mut state.df_norm, m, h, 1, eps, 0, s,
-                    )?;
-
-                    gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, m * h, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.ffn_conv_proj.data, &mut state.df_delta,
-                        Some(&mut state.splitk_buf), layer.ffn_conv_proj.exec_type, m, 1664, h, s,
-                    )?;
-                    gpu::dflash_conv_f32(&state.df_norm, &state.df_delta, &layer.ffn_conv_base, &mut state.df_prep, m, h, 0, s)?;
-
-                    gpu::f32_to_f16(&state.df_prep, &mut state.x_f16_buf, m * h, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.ffn_gate.data, &mut state.ffn_gate,
-                        None, layer.ffn_gate.exec_type, m, n_ff, h, s,
-                    )?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_buf, &layer.ffn_up.data, &mut state.ffn_up,
-                        None, layer.ffn_up.exec_type, m, n_ff, h, s,
-                    )?;
-                    gpu::swiglu_to_f16(&state.ffn_gate, &state.ffn_up, &mut state.x_f16_ffn, m * n_ff, s)?;
-                    gpu::matmul_quant_wmma16_f16(
-                        &state.x_f16_ffn, &layer.ffn_down.data, &mut state.branch,
-                        Some(&mut state.splitk_buf), layer.ffn_down.exec_type, m, h, n_ff, s,
-                    )?;
-
-                    let last = il + 1 == self.cfg.n_layer;
-                    let next_w = if last { &self.output_norm } else { &self.layers[il + 1].attn_norm };
-                    let norm_start = if last { 1 } else { 0 };
-                    gpu::dflash_conv_add_rms_norm_f32(
-                        &mut state.df_x, &state.branch, &state.df_delta, &layer.ffn_conv_base,
-                        next_w, &mut state.df_norm, m, h, 1, eps, norm_start, s,
-                    )?;
-                }
-
-                gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, full_rows * h, s)?;
-                gpu::matmul_wmma_f16_f32(
-                    &state.x_f16_buf,
-                    &self.sel_hidden_gpu_f16,
-                    &mut state.sel_gates,
-                    full_rows,
-                    self.cfg.selector_rank,
-                    h,
-                    s,
-                )?;
-                gpu::matmul_quant_wmma16_f16(
-                    &state.x_f16_buf,
-                    &target.output_weight.data,
-                    &mut state.logits,
-                    None,
-                    target.output_weight.exec_type,
-                    full_rows,
-                    self.n_vocab,
-                    h,
-                    s,
-                )?;
-                gpu::topk16_logits_f32(
-                    &state.logits,
-                    &mut state.cand_ids,
-                    &mut state.cand_scores,
-                    full_rows,
-                    self.n_vocab,
-                    1.0,
-                    0.0,
-                    s,
-                )?;
-
-                state.propose_graph = Some(stream.end_capture_instantiate()?);
-                state.propose_graph_key = key;
-            }
-
-            let pos_i32 = [df_pos as i32];
-            gpu::copy_prefix_h2d(&mut state.propose_pos, &pos_i32, s)?;
-            state.propose_graph.as_ref().unwrap().launch(stream)?;
-        } else {
-        gpu::rms_norm_f32(&state.df_x, &self.layers[0].attn_norm, &mut state.df_norm, m, h, eps, s)?;
-
-        // 2. 5 bidirectional DFlash-2 layers (FP16 WMMA16 over Tile16)
-        for il in 0..self.cfg.n_layer {
-            let layer = &self.layers[il];
-
-            // Pre-attention dynamic grouped conv (side = 0)
-            gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, m * h, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.attn_conv_proj.data, &mut state.df_delta,
-                Some(&mut state.splitk_buf), layer.attn_conv_proj.exec_type, m, 1664, h, s,
-            )?;
-            gpu::dflash_conv_f32(&state.df_norm, &state.df_delta, &layer.attn_conv_base, &mut state.df_prep, m, h, 0, s)?;
-
-            // Q, K, V projections
-            gpu::f32_to_f16(&state.df_prep, &mut state.x_f16_buf, m * h, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.attn_q.data, &mut state.q,
-                Some(&mut state.splitk_buf), layer.attn_q.exec_type, m, q_dim, h, s,
-            )?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.attn_k.data, &mut state.k,
-                Some(&mut state.splitk_buf), layer.attn_k.exec_type, m, kv_dim, h, s,
-            )?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.attn_v.data, &mut state.v,
-                Some(&mut state.splitk_buf), layer.attn_v.exec_type, m, kv_dim, h, s,
-            )?;
-
-            // QK-Norm + NeoX RoPE + write to DFlash KV cache at [df_pos .. df_pos + 16)
-            gpu::rms_norm_f32_inplace(&mut state.q, &layer.attn_q_norm, m * n_head, hd, eps, s)?;
-            gpu::rms_norm_f32_inplace(&mut state.k, &layer.attn_k_norm, m * n_kv, hd, eps, s)?;
-            gpu::rope_neox_f32(&mut state.q, None, m, n_head, hd, hd, df_pos, self.cfg.rope_freq_base, s)?;
-            gpu::rope_neox_f32(&mut state.k, None, m, n_kv, hd, hd, df_pos, self.cfg.rope_freq_base, s)?;
-            gpu::kv_cache_write_batch_f32(
-                &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il],
-                df_pos, m, kv_dim, s,
-            )?;
-
-            // Non-causal GQA 4:1 attention over [0 .. df_pos + 16) (window 2048)
-            gpu::attention_dflash_f32(
-                &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
-                df_pos + m, m, n_head, n_kv, hd, self.cfg.swa_window, s,
-            )?;
-
-            // Output projection + post-attn conv (side = 1) + residual add + FFN RMSNorm
-            gpu::f32_to_f16(&state.attn_out, &mut state.x_f16_buf, m * q_dim, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.attn_output.data, &mut state.branch,
-                Some(&mut state.splitk_buf), layer.attn_output.exec_type, m, h, q_dim, s,
-            )?;
-            gpu::dflash_conv_add_rms_norm_f32(
-                &mut state.df_x, &state.branch, &state.df_delta, &layer.attn_conv_base,
-                &layer.ffn_norm, &mut state.df_norm, m, h, 1, eps, 0, s,
-            )?;
-
-            // FFN pre-conv (side = 0) + SwiGLU FFN
-            gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, m * h, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.ffn_conv_proj.data, &mut state.df_delta,
-                Some(&mut state.splitk_buf), layer.ffn_conv_proj.exec_type, m, 1664, h, s,
-            )?;
-            gpu::dflash_conv_f32(&state.df_norm, &state.df_delta, &layer.ffn_conv_base, &mut state.df_prep, m, h, 0, s)?;
-
-            gpu::f32_to_f16(&state.df_prep, &mut state.x_f16_buf, m * h, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.ffn_gate.data, &mut state.ffn_gate,
-                None, layer.ffn_gate.exec_type, m, n_ff, h, s,
-            )?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf, &layer.ffn_up.data, &mut state.ffn_up,
-                None, layer.ffn_up.exec_type, m, n_ff, h, s,
-            )?;
-            gpu::swiglu_to_f16(&state.ffn_gate, &state.ffn_up, &mut state.x_f16_ffn, m * n_ff, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_ffn, &layer.ffn_down.data, &mut state.branch,
-                Some(&mut state.splitk_buf), layer.ffn_down.exec_type, m, h, n_ff, s,
-            )?;
-
-            // Post-FFN conv (side = 1) + residual add + next attn_norm (or output_norm rows 1..15)
-            let last = il + 1 == self.cfg.n_layer;
-            let next_w = if last { &self.output_norm } else { &self.layers[il + 1].attn_norm };
-            let norm_start = if last { 1 } else { 0 };
-            gpu::dflash_conv_add_rms_norm_f32(
-                &mut state.df_x, &state.branch, &state.df_delta, &layer.ffn_conv_base,
-                next_w, &mut state.df_norm, m, h, 1, eps, norm_start, s,
-            )?;
-        }
-
-        // 3. Score 15 rows (or k_draft rows) against target LM head -> Top-16 candidates per row
-        let n_rows = k_draft.min(m - 1).max(1);
-        if target.output_weight.is_tile16 {
-            gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, n_rows * h, s)?;
-            gpu::matmul_quant_wmma16_f16(
-                &state.x_f16_buf,
-                &target.output_weight.data,
-                &mut state.logits,
+        gpu::copy_f32(&self.block_input, &mut st.df_x, 0, m * h, s)?;
+        st.io.record_input(&mut st.propose_pos, None, &mut st.df_x, s)?;
+        gpu::rms_norm_f32(&st.df_x, &self.layers[0].attn_norm, &mut st.df_norm, m, h, eps, s)?;
+        gpu::glimmer_to_x16(&st.df_norm, &mut st.x16, h, s)?;
+        for (il, layer) in self.layers.iter().enumerate() {
+            gpu::glimmer_gemm_x16(&st.x16, &mut [layer.attn_conv_proj.part(&mut st.df_delta)], h, &mut st.warmer, s)?;
+            gpu::glimmer_draft_conv(&st.df_norm, &st.df_delta, &layer.attn_conv_base, &mut st.x16, h, s)?;
+            let mut qkv = [layer.attn_q.part(&mut st.q), layer.attn_k.part(&mut st.k), layer.attn_v.part(&mut st.v)];
+            gpu::glimmer_gemm_x16(&st.x16, &mut qkv, h, &mut st.warmer, s)?;
+            gpu::glimmer_tree_attention(
+                [&st.q, &st.k, &st.v],
                 None,
-                target.output_weight.exec_type,
-                n_rows,
-                self.n_vocab,
-                h,
+                &layer.attn_q_norm,
+                &layer.attn_k_norm,
+                &mut st.k_caches[il],
+                &mut st.v_caches[il],
+                &mut st.x16,
+                &st.propose_pos,
+                None,
+                n_head,
+                n_kv,
+                Some(self.cfg.swa_window),
+                self.cfg.rope_freq_base,
+                eps,
                 s,
             )?;
-        } else {
-            gpu::quantize_q8_1_f32(&state.df_norm, &mut state.q8_1_buf, n_rows * h, s)?;
-            gpu::matmul_quant_q8_1_batch_f32(
-                &state.q8_1_buf,
-                &target.output_weight.data,
-                &mut state.logits,
-                target.output_weight.exec_type,
-                n_rows,
-                self.n_vocab,
-                h,
-                s,
+            gpu::glimmer_gemm_x16(&st.x16, &mut [layer.attn_output.part(&mut st.branch)], q_dim, &mut st.warmer, s)?;
+            gpu::glimmer_draft_post(
+                &mut st.df_x, &st.branch, &st.df_delta, &layer.attn_conv_base, &layer.ffn_norm, &mut st.df_norm,
+                &mut st.x16, h, eps, 0, s,
             )?;
-        }
-        gpu::f32_to_f16(&state.df_norm, &mut state.x_f16_buf, n_rows * h, s)?;
-        gpu::matmul_wmma_f16_f32(
-            &state.x_f16_buf,
-            &self.sel_hidden_gpu_f16,
-            &mut state.sel_gates,
-            n_rows,
-            self.cfg.selector_rank,
-            h,
-            s,
-        )?;
-        gpu::topk16_logits_f32(
-            &state.logits,
-            &mut state.cand_ids,
-            &mut state.cand_scores,
-            n_rows,
-            self.n_vocab,
-            1.0,
-            0.0,
-            s,
-        )?;
-        }
 
-        // 4. Host-RAM Markov chain selector (rank 256, top-16; gate already computed on GPU!)
-        let cand_ids = state.cand_ids.to_vec(s)?;
-        let cand_scores = state.cand_scores.to_vec(s)?;
-        let gates_host = state.sel_gates.to_vec(s)?;
-        Ok((n_rows, cand_ids, cand_scores, gates_host))
+            gpu::glimmer_gemm_x16(&st.x16, &mut [layer.ffn_conv_proj.part(&mut st.df_delta)], h, &mut st.warmer, s)?;
+            gpu::glimmer_draft_conv(&st.df_norm, &st.df_delta, &layer.ffn_conv_base, &mut st.x16, h, s)?;
+            let mut ffn = [layer.ffn_gate.part(&mut st.ffn_gate), layer.ffn_up.part(&mut st.ffn_up)];
+            gpu::glimmer_gemm_x16(&st.x16, &mut ffn, h, &mut st.warmer, s)?;
+            gpu::glimmer_mul_to_x16(&st.ffn_gate, &st.ffn_up, &mut st.x16, n_ff, false, s)?;
+            gpu::glimmer_gemm_x16(&st.x16, &mut [layer.ffn_down.part(&mut st.branch)], n_ff, &mut st.warmer, s)?;
+            // The anchor needs no candidates: the last norm starts at the first mask.
+            let next = self.layers.get(il + 1);
+            gpu::glimmer_draft_post(
+                &mut st.df_x, &st.branch, &st.df_delta, &layer.ffn_conv_base,
+                next.map_or(&self.output_norm, |l| &l.attn_norm), &mut st.df_norm, &mut st.x16, h, eps,
+                usize::from(next.is_none()), s,
+            )?;
+        }
+        let mut last = [target.output_weight.part(&mut st.logits), self.sel_hidden.part(&mut st.sel_gates)];
+        gpu::glimmer_gemm_x16(&st.x16, &mut last, h, &mut st.warmer, s)?;
+        let (rows, rank) = (m - 1, self.cfg.selector_rank);
+        st.io.record_top16(&st.logits, rows, self.n_vocab, s)?;
+        st.io.record_copy(&st.sel_gates, rows * rank, rows * 32, s)?;
+        state.propose_graph = Some(stream.end_capture_instantiate()?);
+        state.propose_graph_key = key;
+        Ok(())
+    }
+
+    /// Run the drafter on `anchor_id` at position `df_pos`.  Returns for each of the
+    /// 15 positions after it 16 candidates, their logits and the selector's gates.
+    fn run_propose_gpu(
+        &self,
+        anchor_id: usize,
+        df_pos: usize,
+        target: &GlimmerGpuModel,
+        state: &mut DFlashState,
+        stream: &GpuStream,
+    ) -> Result<(Vec<i32>, Vec<f32>, Vec<f32>), String> {
+        self.prepare(target, state, stream)?;
+        target.lookup_embeddings_host(&[anchor_id], &mut state.host_x_tmp);
+        state.io.set_input(df_pos as i32, None, &state.host_x_tmp)?;
+        let graph = state.propose_graph.as_ref().ok_or("propose graph was not captured")?;
+        graph.launch(stream)?;
+        state.warmer.launch()?;
+        let out = state.io.results(stream)?;
+        let n = (self.cfg.block_size - 1) * 16;
+        let floats = |r: &[u32]| r.iter().map(|&v| f32::from_bits(v)).collect::<Vec<_>>();
+        Ok((out[..n].iter().map(|&v| v as i32).collect(), floats(&out[n..2 * n]), floats(&out[2 * n..])))
     }
 
     pub fn propose(
@@ -609,8 +361,8 @@ impl DFlashModel {
         state: &mut DFlashState,
         stream: &GpuStream,
     ) -> Result<Vec<usize>, String> {
-        let (n_rows, cand_ids, cand_scores, gates_host) =
-            self.run_propose_gpu(anchor_id, df_pos, k_draft, target, state, stream)?;
+        let n_rows = k_draft.min(self.cfg.block_size - 1).max(1);
+        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, state, stream)?;
 
         let rank = self.cfg.selector_rank;
         let mut pred_id = anchor_id.min(self.n_vocab - 1);
@@ -656,21 +408,18 @@ impl DFlashModel {
         stream: &GpuStream,
     ) -> Result<DraftTree, String> {
         let max_d = max_depth.min(self.cfg.block_size - 1).max(1);
-        let (_n_rows, cand_ids, cand_scores, gates_host) =
-            self.run_propose_gpu(anchor_id, df_pos, max_d, target, state, stream)?;
+        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, state, stream)?;
         let rank = self.cfg.selector_rank;
 
         let mut tokens = Vec::with_capacity(16);
         let mut parents = Vec::with_capacity(16);
         let mut depths = Vec::with_capacity(16);
         let mut masks = Vec::with_capacity(16);
-        let mut node_lp = Vec::with_capacity(16);
 
         tokens.push(anchor_id);
         parents.push(-1);
         depths.push(0);
         masks.push(1i32);
-        node_lp.push(0.0f32);
 
         // Frontier entries: (cum_log_prob, parent_idx, token_id, depth)
         let mut frontier: Vec<(f32, usize, usize, usize)> = Vec::with_capacity(128);
@@ -718,7 +467,7 @@ impl DFlashModel {
                 sum_exp += (scored[i].1 - max_sc).exp();
             }
             let lse = max_sc + sum_exp.ln();
-            // Sort descending and push top-4 children (with reasonable probability)
+            // Sort descending and push the best children (with reasonable probability).
             scored[..n_valid].sort_by(|a, b| b.1.total_cmp(&a.1));
             let branch_cap = if parent_depth == 0 { 6 } else { 4 };
             for i in 0..n_valid.min(branch_cap) {
@@ -731,8 +480,7 @@ impl DFlashModel {
 
         expand_node(0, anchor_id, 0, 0.0, &mut frontier);
 
-        let target_nodes = if max_d >= 15 { 16 } else { max_d + 1 };
-        while tokens.len() < target_nodes && !frontier.is_empty() {
+        while tokens.len() < 16 && !frontier.is_empty() {
             // Pop highest cumulative log-prob candidate
             let mut best_pos = 0usize;
             for i in 1..frontier.len() {
@@ -754,7 +502,6 @@ impl DFlashModel {
             parents.push(p_idx as i32);
             depths.push(dep as i32);
             masks.push(masks[p_idx] | (1i32 << idx));
-            node_lp.push(clp);
             expand_node(idx, tok, dep, clp, &mut frontier);
         }
 
@@ -771,32 +518,25 @@ pub struct DFlashState {
     pub max_ingest_batch: usize,
     pub host_x_tmp: Vec<f32>,
     pub taps_chunk: DeviceBuf<f32>,
-    pub q8_1_taps: DeviceBuf<u8>,
     pub df_ctx: DeviceBuf<f32>,
     pub df_x: DeviceBuf<f32>,
     pub df_norm: DeviceBuf<f32>,
     pub df_delta: DeviceBuf<f32>,
-    pub df_prep: DeviceBuf<f32>,
     pub branch: DeviceBuf<f32>,
     pub q: DeviceBuf<f32>,
     pub k: DeviceBuf<f32>,
     pub v: DeviceBuf<f32>,
-    pub attn_out: DeviceBuf<f32>,
     pub ffn_gate: DeviceBuf<f32>,
     pub ffn_up: DeviceBuf<f32>,
-    pub ffn_hidden: DeviceBuf<f32>,
-    pub q8_1_buf: DeviceBuf<u8>,
-    pub q8_1_ffn: DeviceBuf<u8>,
-    pub x_f16_taps: DeviceBuf<u16>,
-    pub x_f16_buf: DeviceBuf<u16>,
-    pub x_f16_ffn: DeviceBuf<u16>,
-    pub splitk_buf: DeviceBuf<f32>,
+    /// The input of the next weight product.
+    pub x16: DeviceBuf<u8>,
     pub logits: DeviceBuf<f32>,
-    pub cand_ids: DeviceBuf<i32>,
-    pub cand_scores: DeviceBuf<f32>,
     pub sel_gates: DeviceBuf<f32>,
     pub propose_pos: DeviceBuf<i32>,
     pub propose_graph: Option<GpuGraphExec>,
+    warmer: gpu::GlimmerWarmer,
+    io: gpu::GlimmerStepIo,
+    unplanned: gpu::GlimmerWarmer,
     pub propose_graph_key: (usize, usize),
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
@@ -818,37 +558,28 @@ impl DFlashState {
             v_caches.push(DeviceBuf::alloc((max_seq_len + m) * kv_dim)?);
         }
 
-        let max_q8_elems = (max_ingest_batch * h).max(m * h).max(m * q_dim);
         Ok(Self {
             max_ingest_batch,
-            host_x_tmp: Vec::with_capacity(m * h),
+            host_x_tmp: Vec::with_capacity(h),
             taps_chunk: DeviceBuf::alloc(max_ingest_batch * tap_dim)?,
-            q8_1_taps: DeviceBuf::alloc((max_ingest_batch * tap_dim / 32) * 40)?,
             df_ctx: DeviceBuf::alloc(max_ingest_batch * h)?,
             df_x: DeviceBuf::alloc(m * h)?,
             df_norm: DeviceBuf::alloc(m * h)?,
             df_delta: DeviceBuf::alloc(m * 1664)?,
-            df_prep: DeviceBuf::alloc(m * h)?,
             branch: DeviceBuf::alloc(m * h)?,
             q: DeviceBuf::alloc(m * q_dim)?,
             k: DeviceBuf::alloc(max_ingest_batch.max(m) * kv_dim)?,
             v: DeviceBuf::alloc(max_ingest_batch.max(m) * kv_dim)?,
-            attn_out: DeviceBuf::alloc(m * q_dim)?,
             ffn_gate: DeviceBuf::alloc(m * cfg.n_ff)?,
             ffn_up: DeviceBuf::alloc(m * cfg.n_ff)?,
-            ffn_hidden: DeviceBuf::alloc(m * cfg.n_ff)?,
-            q8_1_buf: DeviceBuf::alloc((max_q8_elems / 32) * 40)?,
-            q8_1_ffn: DeviceBuf::alloc((m * cfg.n_ff / 32) * 40)?,
-            x_f16_taps: DeviceBuf::alloc(m * tap_dim)?,
-            x_f16_buf: DeviceBuf::alloc(m * h.max(q_dim))?,
-            x_f16_ffn: DeviceBuf::alloc(m * cfg.n_ff)?,
-            splitk_buf: DeviceBuf::alloc(8 * m * 8192)?,
-            logits: DeviceBuf::alloc((m - 1) * n_vocab)?,
-            cand_ids: DeviceBuf::alloc((m - 1) * 16)?,
-            cand_scores: DeviceBuf::alloc((m - 1) * 16)?,
-            sel_gates: DeviceBuf::alloc((m - 1) * cfg.selector_rank)?,
+            x16: DeviceBuf::alloc(tap_dim.max(cfg.n_ff).max(q_dim) / 256 * gpu::X16_BYTES)?,
+            logits: DeviceBuf::alloc(m * n_vocab)?,
+            sel_gates: DeviceBuf::alloc(m * cfg.selector_rank)?,
             propose_pos: DeviceBuf::alloc(1)?,
             propose_graph: None,
+            warmer: gpu::GlimmerWarmer::new(6 * cfg.n_layer + 1, 4)?,
+            io: gpu::GlimmerStepIo::new(h, (m - 1) * (32 + cfg.selector_rank))?,
+            unplanned: gpu::GlimmerWarmer::new(cfg.n_layer + 1, 1)?,
             propose_graph_key: (0, 0),
             k_caches,
             v_caches,

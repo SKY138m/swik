@@ -40,6 +40,7 @@ impl<'m, 'g> GlimmerModel<'m, 'g> {
         match draft {
             Some(d) => {
                 model.prepare_verify(&mut run, Some((&mut d.taps, &d.model.cfg.target_layers)), stream)?;
+                d.model.prepare(model, &mut d.state, stream)?;
                 Ok(())
             }
             None if model.output_weight.for_draft() => model.prepare_verify(&mut run, None, stream),
