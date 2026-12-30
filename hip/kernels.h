@@ -1599,6 +1599,26 @@ int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
     void* stream
 );
 
+/// Compute normalized/scaled MoE combine weights on GPU directly from router
+/// `probs[used]` without a mid-step host round-trip.
+int32_t my_hip_nano_mtp_combine_weights_f32(
+    const float* probs,
+    float* weights,
+    int32_t used,
+    int32_t do_norm,
+    float scale,
+    void* stream
+);
+
+/// Single-block GPU argmax + top-2 logit margin (`best1 - best2`).
+int32_t my_hip_nano_mtp_argmax_top2_f32(
+    const float* logits,
+    int32_t n,
+    int32_t* out_id,
+    float* out_margin,
+    void* stream
+);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

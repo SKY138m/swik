@@ -3456,6 +3456,91 @@ pub fn nano_moe_expert_dot_grouped_f32(
     )
 }
 
+/// Packed-metadata variant of [`nano_moe_expert_dot_grouped_f32`] that reads
+/// `group_expert_ids`, `group_offsets`, `group_counts`, `item_token`, and
+/// `item_out_slot` from contiguous `slot_stride`-spaced slices of a single
+/// `meta_dev` device buffer so the caller uploads all 5 arrays in one DMA.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_moe_expert_dot_grouped_packed_f32(
+    q8_blocks: &DeviceBuf<u8>,
+    table: &DeviceBuf<u64>,
+    meta_dev: &DeviceBuf<u32>,
+    seq_idx_dev: &DeviceBuf<u32>,
+    base_slot: usize,
+    slot_stride: usize,
+    use_seq_gids: bool,
+    is_down: bool,
+    out: &mut DeviceBuf<f32>,
+    n_groups: usize,
+    total_items: usize,
+    rows: usize,
+    n_blocks: usize,
+    weight_type: u32,
+    block_bytes: usize,
+    down_offset: usize,
+    n_expert: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if n_groups == 0
+        || total_items == 0
+        || rows == 0
+        || n_blocks == 0
+        || block_bytes == 0
+        || table.len() < n_expert
+        || meta_dev.len() < (base_slot + 5) * slot_stride
+        || seq_idx_dev.len() < total_items.max(n_groups)
+        || n_groups > slot_stride
+        || total_items > slot_stride
+        || out.len() < total_items * rows
+        || q8_blocks.len() < n_blocks * NANO_MOE_Q8K_BLOCK_BYTES
+    {
+        return Err(format!(
+            "nano_moe_expert_dot_grouped_packed_f32 size mismatch (groups={n_groups}, items={total_items}, rows={rows}, blocks={n_blocks})"
+        ));
+    }
+    let meta_base = meta_dev.as_ptr();
+    let gids_ptr = if use_seq_gids {
+        seq_idx_dev.as_ptr()
+    } else {
+        unsafe { meta_base.add(base_slot * slot_stride) }
+    };
+    let offs_ptr = unsafe { meta_base.add((base_slot + 1) * slot_stride) };
+    let counts_ptr = unsafe { meta_base.add((base_slot + 2) * slot_stride) };
+    let (q8_row_ptr, out_slot_ptr) = if is_down {
+        (
+            seq_idx_dev.as_ptr(),
+            unsafe { meta_base.add((base_slot + 4) * slot_stride) },
+        )
+    } else {
+        (
+            unsafe { meta_base.add((base_slot + 3) * slot_stride) },
+            seq_idx_dev.as_ptr(),
+        )
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+                q8_blocks.as_ptr(),
+                table.as_ptr(),
+                gids_ptr,
+                offs_ptr,
+                counts_ptr,
+                q8_row_ptr,
+                out_slot_ptr,
+                out.as_mut_ptr(),
+                i32::try_from(n_groups).map_err(|_| "n_groups overflow")?,
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
+                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
+                i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_moe_expert_dot_grouped_f32",
+    )
+}
+
 /// Batched top-k expert combine across `tokens` rows in exact choice order.
 #[allow(clippy::too_many_arguments)]
 pub fn nano_moe_combine_batch_f32(
@@ -3757,6 +3842,58 @@ pub fn nano_mtp_mxfp4_expert_dot_f32(
             )
         },
         "nano_mtp_mxfp4_expert_dot_f32",
+    )
+}
+
+/// Compute normalized/scaled MoE combine weights on GPU directly from router
+/// `probs[used]`.
+pub fn nano_mtp_combine_weights_f32(
+    probs: &DeviceBuf<f32>,
+    weights: &mut DeviceBuf<f32>,
+    used: usize,
+    do_norm: bool,
+    scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if used == 0 || probs.len() < used || weights.len() < used {
+        return Err("nano_mtp_combine_weights_f32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_mtp_combine_weights_f32(
+                probs.as_ptr(),
+                weights.as_mut_ptr(),
+                i32::try_from(used).map_err(|_| "used overflow")?,
+                do_norm as i32,
+                scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_mtp_combine_weights_f32",
+    )
+}
+
+/// Single-block GPU argmax + top-2 logit margin (`best1 - best2`).
+pub fn nano_mtp_argmax_top2_f32(
+    logits: &DeviceBuf<f32>,
+    out_id: &mut DeviceBuf<i32>,
+    out_margin: &mut DeviceBuf<f32>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if logits.len() == 0 || out_id.len() < 1 || out_margin.len() < 1 {
+        return Err("nano_mtp_argmax_top2_f32 invalid buffer lengths".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_mtp_argmax_top2_f32(
+                logits.as_ptr(),
+                i32::try_from(logits.len()).map_err(|_| "logits len overflow")?,
+                out_id.as_mut_ptr(),
+                out_margin.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "nano_mtp_argmax_top2_f32",
     )
 }
 

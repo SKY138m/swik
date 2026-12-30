@@ -3911,9 +3911,15 @@ impl ExpertWarehouse {
                                     (s_new.fast + 1.0) + 0.5 * (s_new.slow + 1.0);
                                 let new_key = post_score
                                     / self.specs[new_idx].total_bytes().max(1) as f64;
-                                let seen_before = (s_new.fast + s_new.slow) > 0.0;
+                                let victim_has_ram = self.states[victim].ram.is_some();
+                                let hot_enough = if victim_has_ram {
+                                    (s_new.fast + s_new.slow) > 0.0
+                                } else {
+                                    (s_new.fast + s_new.slow) >= 1.0
+                                };
+                                let min_ratio = if victim_has_ram { 1.0 } else { 1.75 };
                                 if victim_key == 0.0
-                                    || (seen_before && new_key > victim_key)
+                                    || (hot_enough && new_key > victim_key * min_ratio)
                                 {
                                     Some((slot, Some(victim)))
                                 } else {
@@ -4119,9 +4125,15 @@ impl ExpertWarehouse {
                                         (s_new.fast + 1.0) + 0.5 * (s_new.slow + 1.0);
                                     let new_key = post_score
                                         / self.specs[new_idx].total_bytes().max(1) as f64;
-                                    let seen_before = (s_new.fast + s_new.slow) > 0.0;
+                                    let victim_has_ram = self.states[victim].ram.is_some();
+                                    let hot_enough = if victim_has_ram {
+                                        (s_new.fast + s_new.slow) > 0.0
+                                    } else {
+                                        (s_new.fast + s_new.slow) >= 1.0
+                                    };
+                                    let min_ratio = if victim_has_ram { 1.0 } else { 1.75 };
                                     if victim_key == 0.0
-                                        || (seen_before && new_key > victim_key)
+                                        || (hot_enough && new_key > victim_key * min_ratio)
                                     {
                                         Some((slot, Some(victim)))
                                     } else {

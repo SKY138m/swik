@@ -436,23 +436,9 @@ struct VerifyRuntime {
     copy_done: GpuEvent,
     pending_router: Option<(usize, usize)>,
     seq_idx_dev: DeviceBuf<u32>,
-    hit_group_ids_dev: DeviceBuf<u32>,
-    hit_group_offs_dev: DeviceBuf<u32>,
-    hit_group_counts_dev: DeviceBuf<u32>,
-    hit_item_token_dev: DeviceBuf<u32>,
-    hit_item_slot_dev: DeviceBuf<u32>,
-    miss_group_ids_dev: DeviceBuf<u32>,
-    miss_group_offs_dev: DeviceBuf<u32>,
-    miss_group_counts_dev: DeviceBuf<u32>,
-    miss_item_token_dev: DeviceBuf<u32>,
-    miss_item_slot_dev: DeviceBuf<u32>,
+    meta_dev: DeviceBuf<u32>,
     miss_ptrs_pinned: HostPinnedBuf,
     miss_ptrs_dev: DeviceBuf<u64>,
-    ssd_group_ids_dev: DeviceBuf<u32>,
-    ssd_group_offs_dev: DeviceBuf<u32>,
-    ssd_group_counts_dev: DeviceBuf<u32>,
-    ssd_item_token_dev: DeviceBuf<u32>,
-    ssd_item_slot_dev: DeviceBuf<u32>,
     ssd_ptrs_pinned: HostPinnedBuf,
     ssd_ptrs_dev: DeviceBuf<u64>,
     scratch_slots: Option<DeviceBuf<u8>>,
@@ -503,23 +489,9 @@ impl VerifyRuntime {
             copy_done: GpuEvent::new()?,
             pending_router: None,
             seq_idx_dev: gpu::upload_slice_pinned(&seq_idx, Some(stream))?,
-            hit_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            hit_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            hit_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            hit_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            hit_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            miss_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            miss_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            miss_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            miss_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            miss_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            meta_dev: DeviceBuf::<u32>::alloc(16 * verify_cap)?,
             miss_ptrs_pinned: HostPinnedBuf::alloc(verify_cap * 8, false)?,
             miss_ptrs_dev: DeviceBuf::<u64>::alloc(verify_cap)?,
-            ssd_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            ssd_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            ssd_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            ssd_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
-            ssd_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
             ssd_ptrs_pinned: HostPinnedBuf::alloc(verify_cap * 8, false)?,
             ssd_ptrs_dev: DeviceBuf::<u64>::alloc(verify_cap)?,
             scratch_slots: None,
@@ -2944,33 +2916,10 @@ impl NanoMoeModel {
                     );
                 }
                 gpu::memcpy_h2d_async(
-                    v.hit_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { (v.meta_dev.device_ptr_mut() as *mut u8).add(stride_bytes) }
+                        as *mut c_void,
                     unsafe { meta_ptr.add(stride_bytes) } as *const c_void,
-                    n_hit_groups * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.hit_group_offs_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(2 * stride_bytes) } as *const c_void,
-                    n_hit_groups * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.hit_group_counts_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(3 * stride_bytes) } as *const c_void,
-                    n_hit_groups * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.hit_item_token_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(4 * stride_bytes) } as *const c_void,
-                    n_hit_items * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.hit_item_slot_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(5 * stride_bytes) } as *const c_void,
-                    n_hit_items * 4,
+                    5 * stride_bytes,
                     Some(stream),
                 )?;
             }
@@ -2978,14 +2927,15 @@ impl NanoMoeModel {
             let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
             let l = self.layers[layer].as_ref().unwrap();
             let v = self.verify.as_mut().unwrap();
-            gpu::nano_moe_expert_dot_grouped_f32(
+            gpu::nano_moe_expert_dot_grouped_packed_f32(
                 &v.q8_latent_dev,
                 table_dev,
-                &v.hit_group_ids_dev,
-                &v.hit_group_offs_dev,
-                &v.hit_group_counts_dev,
-                &v.hit_item_token_dev,
+                &v.meta_dev,
                 &v.seq_idx_dev,
+                1,
+                verify_cap,
+                false,
+                false,
                 &mut v.hit_up_dev,
                 n_hit_groups,
                 n_hit_items,
@@ -3003,14 +2953,15 @@ impl NanoMoeModel {
                 n_hit_items * down_blocks,
                 Some(stream),
             )?;
-            gpu::nano_moe_expert_dot_grouped_f32(
+            gpu::nano_moe_expert_dot_grouped_packed_f32(
                 &v.hit_q8_dev,
                 table_dev,
-                &v.hit_group_ids_dev,
-                &v.hit_group_offs_dev,
-                &v.hit_group_counts_dev,
+                &v.meta_dev,
                 &v.seq_idx_dev,
-                &v.hit_item_slot_dev,
+                1,
+                verify_cap,
+                false,
+                true,
                 &mut v.down_out_dev,
                 n_hit_groups,
                 n_hit_items,
@@ -3162,33 +3113,10 @@ impl NanoMoeModel {
                     );
                 }
                 gpu::memcpy_h2d_async(
-                    v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { (v.meta_dev.device_ptr_mut() as *mut u8).add(6 * stride_bytes) }
+                        as *mut c_void,
                     unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
-                    n_rg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
-                    n_rg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
-                    n_rg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
-                    n_ri * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
-                    n_ri * 4,
+                    5 * stride_bytes,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
@@ -3197,14 +3125,15 @@ impl NanoMoeModel {
                     n_rg * 8,
                     Some(stream),
                 )?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.q8_latent_dev,
                     &v.miss_ptrs_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
-                    &v.miss_group_offs_dev,
-                    &v.miss_group_counts_dev,
-                    &v.miss_item_token_dev,
-                    &v.seq_idx_dev,
+                    6,
+                    verify_cap,
+                    true,
+                    false,
                     &mut v.miss_up_dev,
                     n_rg,
                     n_ri,
@@ -3222,14 +3151,15 @@ impl NanoMoeModel {
                     n_ri * down_blocks,
                     Some(stream),
                 )?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.miss_q8_dev,
                     &v.miss_ptrs_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
-                    &v.miss_group_offs_dev,
-                    &v.miss_group_counts_dev,
-                    &v.seq_idx_dev,
-                    &v.miss_item_slot_dev,
+                    6,
+                    verify_cap,
+                    true,
+                    true,
                     &mut v.down_out_dev,
                     n_rg,
                     n_ri,
@@ -3310,33 +3240,10 @@ impl NanoMoeModel {
                     );
                 }
                 gpu::memcpy_h2d_async(
-                    v.ssd_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { (v.meta_dev.device_ptr_mut() as *mut u8).add(11 * stride_bytes) }
+                        as *mut c_void,
                     unsafe { meta_ptr.add(11 * stride_bytes) } as *const c_void,
-                    n_sg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.ssd_group_offs_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(12 * stride_bytes) } as *const c_void,
-                    n_sg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.ssd_group_counts_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(13 * stride_bytes) } as *const c_void,
-                    n_sg * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.ssd_item_token_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(14 * stride_bytes) } as *const c_void,
-                    n_si * 4,
-                    Some(stream),
-                )?;
-                gpu::memcpy_h2d_async(
-                    v.ssd_item_slot_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(15 * stride_bytes) } as *const c_void,
-                    n_si * 4,
+                    5 * stride_bytes,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
@@ -3345,14 +3252,15 @@ impl NanoMoeModel {
                     n_sg * 8,
                     Some(stream),
                 )?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.q8_latent_dev,
                     &v.ssd_ptrs_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
-                    &v.ssd_group_offs_dev,
-                    &v.ssd_group_counts_dev,
-                    &v.ssd_item_token_dev,
-                    &v.seq_idx_dev,
+                    11,
+                    verify_cap,
+                    true,
+                    false,
                     &mut v.miss_up_dev,
                     n_sg,
                     n_si,
@@ -3370,14 +3278,15 @@ impl NanoMoeModel {
                     n_si * down_blocks,
                     Some(stream),
                 )?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.miss_q8_dev,
                     &v.ssd_ptrs_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
-                    &v.ssd_group_offs_dev,
-                    &v.ssd_group_counts_dev,
-                    &v.seq_idx_dev,
-                    &v.ssd_item_slot_dev,
+                    11,
+                    verify_cap,
+                    true,
+                    true,
                     &mut v.down_out_dev,
                     n_sg,
                     n_si,
@@ -3456,33 +3365,10 @@ impl NanoMoeModel {
                         );
                     }
                     gpu::memcpy_h2d_async(
-                        v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { (v.meta_dev.device_ptr_mut() as *mut u8).add(6 * stride_bytes) }
+                            as *mut c_void,
                         unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
-                        n_miss_groups * 4,
-                        Some(stream),
-                    )?;
-                    gpu::memcpy_h2d_async(
-                        v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
-                        unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
-                        n_miss_groups * 4,
-                        Some(stream),
-                    )?;
-                    gpu::memcpy_h2d_async(
-                        v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
-                        unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
-                        n_miss_groups * 4,
-                        Some(stream),
-                    )?;
-                    gpu::memcpy_h2d_async(
-                        v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
-                        unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
-                        n_miss_items * 4,
-                        Some(stream),
-                    )?;
-                    gpu::memcpy_h2d_async(
-                        v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
-                        unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
-                        n_miss_items * 4,
+                        5 * stride_bytes,
                         Some(stream),
                     )?;
                 }
@@ -3491,14 +3377,15 @@ impl NanoMoeModel {
                 let l = self.layers[layer].as_ref().unwrap();
                 let v = self.verify.as_mut().unwrap();
                 let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.q8_latent_dev,
                     table_dev,
-                    &v.miss_group_ids_dev,
-                    &v.miss_group_offs_dev,
-                    &v.miss_group_counts_dev,
-                    &v.miss_item_token_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
+                    6,
+                    verify_cap,
+                    false,
+                    false,
                     &mut v.miss_up_dev,
                     n_miss_groups,
                     n_miss_items,
@@ -3516,14 +3403,15 @@ impl NanoMoeModel {
                     n_miss_items * down_blocks,
                     Some(stream),
                 )?;
-                gpu::nano_moe_expert_dot_grouped_f32(
+                gpu::nano_moe_expert_dot_grouped_packed_f32(
                     &v.miss_q8_dev,
                     table_dev,
-                    &v.miss_group_ids_dev,
-                    &v.miss_group_offs_dev,
-                    &v.miss_group_counts_dev,
+                    &v.meta_dev,
                     &v.seq_idx_dev,
-                    &v.miss_item_slot_dev,
+                    6,
+                    verify_cap,
+                    false,
+                    true,
                     &mut v.down_out_dev,
                     n_miss_groups,
                     n_miss_items,

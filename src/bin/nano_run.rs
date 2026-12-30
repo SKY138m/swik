@@ -1381,60 +1381,13 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         return Err("MTP drafting needs the final prompt hidden state".into());
     }
     if model.mtp.is_some() && mtp_width > 0 {
-        // --mtp-auto measures ordinary decode for a few tokens first, then
-        // switches to drafting.  It uses that measured speed to turn MTP off
-        // if speculative rounds are slower.
-        if mtp_auto {
-            let probe_target = 8usize.min(n_gen);
-            let mut probe_tokens = 0usize;
-            let mut probe_time = 0.0f64;
-            while probe_tokens < probe_target && answer_tokens.len() < n_gen {
-                if eos.is_some_and(|e| current == e) {
-                    stopped_on_eog = true;
-                    stop_reason = "eog";
-                    break;
-                }
-                if let Some(s) = suffix_drafter.as_mut() {
-                    s.push(current, true);
-                }
-                answer_tokens.push(current);
-                if answer_tokens.len() >= n_gen {
-                    break;
-                }
-                let token = u32::try_from(current)
-                    .map_err(|_| "answer token id overflows u32")?;
-                let h_before = h_pending
-                    .clone()
-                    .ok_or("MTP hidden state is missing")?;
-                let t0 = Instant::now();
-                let step = model.forward_token_hidden(token, false, true, timing, &stream)?;
-                probe_time += t0.elapsed().as_secs_f64();
-                if timing {
-                    decode_timings.add(&step.timings);
-                }
-                decode_steps += 1;
-                probe_tokens += 1;
-                current = step
-                    .next_token
-                    .ok_or("generation produced no next token")?
-                    as usize;
-                let next_hidden = step.hidden;
-                if !mtp_suffix_only {
-                    let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-                    mtp.forward_kv_only(&model.cpu.gguf, &h_before, token, &stream)?;
-                }
-                if let Some(h) = next_hidden {
-                    h_pending = Some(h);
-                }
-            }
-            if probe_time > 0.0 {
-                auto_baseline_tok_s = Some(probe_tokens as f64 / probe_time);
-                spec_stats.auto_probe_tokens += probe_tokens as u64;
-                spec_stats.auto_probe_time_s += probe_time;
-            }
-        }
-        let mut auto_width = 2usize;
-        let auto_margin_threshold = 1.5f32;
+        // --mtp-auto uses per-step GPU confidence margins (width 1..=3) from
+        // the very first round, and periodically runs a short ordinary probe
+        // to disable MTP only if sustained speculative throughput trails it.
+        let auto_width = 3usize;
+        let auto_margin_step0 = 1.5f32;
+        let auto_margin_step1 = 2.0f32;
+        let mut auto_slow_streak = 0u32;
         while answer_tokens.len() < n_gen {
             if eos.is_some_and(|e| current == e) {
                 stopped_on_eog = true;
@@ -1494,18 +1447,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             let target_width = if suffix_only {
                 mtp_width.max(1).min(3)
             } else if mtp_auto {
-                if spec_stats.mtp_rounds < 6 {
-                    match spec_stats.mtp_rounds {
-                        0 => 2,
-                        1 => 1,
-                        2 => 3,
-                        3 => 2,
-                        4 => 1,
-                        _ => 3,
-                    }
-                } else {
-                    auto_width
-                }
+                auto_width
             } else {
                 mtp_width
             };
@@ -1548,40 +1490,65 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 }
             }
             if !suffix_used && !suffix_only {
-                let need_draft_logits = mtp_auto || mtp_debug;
+                let use_fast_gpu_chain = !mtp_debug && !mtp_calibration;
                 for step_idx in 0..target_width {
-                    let step = {
+                    let (draft, margin) = if use_fast_gpu_chain {
                         let mtp = model
                             .mtp
                             .as_mut()
                             .ok_or("MTP model is missing")?;
-                        mtp.forward_step_with_options(
+                        let h_host = if step_idx == 0 {
+                            Some(h_mtp.as_slice())
+                        } else {
+                            None
+                        };
+                        mtp.forward_draft_step_gpu(
                             &model.gpu,
                             &model.cpu.gguf,
-                            &h_mtp,
+                            h_host,
                             token_for_mtp,
-                            need_draft_logits,
-                            true,
+                            mtp_auto,
                             &stream,
                         )?
+                    } else {
+                        let need_draft_logits = mtp_auto || mtp_debug;
+                        let step = {
+                            let mtp = model
+                                .mtp
+                                .as_mut()
+                                .ok_or("MTP model is missing")?;
+                            mtp.forward_step_with_options(
+                                &model.gpu,
+                                &model.cpu.gguf,
+                                &h_mtp,
+                                token_for_mtp,
+                                need_draft_logits,
+                                true,
+                                &stream,
+                            )?
+                        };
+                        let draft = step.next_token.ok_or("MTP produced no draft token")?;
+                        let margin = step
+                            .logits
+                            .as_ref()
+                            .map(|logits| top2_margin(logits).1)
+                            .unwrap_or(0.0);
+                        h_mtp = step.hidden;
+                        (draft, margin)
                     };
-                    let draft = step.next_token.ok_or("MTP produced no draft token")?;
-                    let margin = step
-                        .logits
-                        .as_ref()
-                        .map(|logits| top2_margin(logits).1)
-                        .unwrap_or(0.0);
                     drafts.push(draft);
                     draft_margins.push(margin);
-                    h_mtp = step.hidden;
                     token_for_mtp = draft;
-                    if mtp_auto
-                        && spec_stats.mtp_rounds >= 6
-                        && step_idx + 1 < target_width
-                        && margin < auto_margin_threshold
-                    {
-                        early_stop = true;
-                        break;
+                    if mtp_auto && step_idx + 1 < target_width {
+                        let threshold = if step_idx == 0 {
+                            auto_margin_step0
+                        } else {
+                            auto_margin_step1
+                        };
+                        if margin < threshold {
+                            early_stop = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1729,27 +1696,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             current = bonus as usize;
 
             if mtp_auto && !suffix_only {
-                if spec_stats.mtp_rounds >= 6 && (spec_stats.mtp_rounds - 6) % 4 == 0 {
-                    let mut best_width = auto_width;
-                    let mut best_rate = 0.0f64;
-                    for w in 1..=3 {
-                        let s = &spec_stats.by_width[w];
-                        if s.rounds > 0 && s.time_s > 0.0 {
-                            let rate = s.emitted as f64 / s.time_s;
-                            if rate > best_rate {
-                                best_rate = rate;
-                                best_width = w;
-                            }
-                        }
-                    }
-                    auto_width = best_width;
-                }
-                // The first ordinary probe runs while the cache is still
-                // cold, so its rate understates steady-state decode.  Repeat
-                // a short ordinary probe every 32 rounds and compare it with
-                // the speculative rate since the previous probe.
+                // Repeat a short ordinary probe every 128 rounds and smooth it
+                // with an EMA so a single lucky 4-token cache-hit burst never
+                // falsely disables a faster speculative loop.
                 let probe_due =
-                    spec_stats.mtp_rounds >= 12 && (spec_stats.mtp_rounds - 12) % 32 == 0;
+                    spec_stats.mtp_rounds >= 64 && (spec_stats.mtp_rounds - 64) % 128 == 0;
                 if probe_due && !spec_stats.disabled {
                     let mut probe_tokens = 0u64;
                     let mut probe_time = 0.0f64;
@@ -1792,26 +1743,35 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     spec_stats.auto_probe_tokens += probe_tokens;
                     spec_stats.auto_probe_time_s += probe_time;
                     if probe_tokens >= 2 && probe_time > 0.0 {
-                        let probe_rate = probe_tokens as f64 / probe_time;
+                        let sample_rate = probe_tokens as f64 / probe_time;
+                        let probe_rate = match auto_baseline_tok_s {
+                            Some(prev) => 0.7 * prev + 0.3 * sample_rate,
+                            None => sample_rate,
+                        };
                         auto_baseline_tok_s = Some(probe_rate);
                         let spec_rate = if spec_stats.window_time_s > 0.0 {
                             spec_stats.window_emitted as f64 / spec_stats.window_time_s
                         } else {
                             0.0
                         };
-                        if spec_rate > 0.0 && spec_rate < probe_rate * 0.98 {
-                            spec_stats.disabled = true;
-                            auto_suffix_disabled = false;
-                            auto_disabled_mtp_round = Some(spec_stats.mtp_rounds);
-                            auto_disable_mtp_rate_tok_s = Some(spec_rate);
-                            suffix_baseline_tok_s = probe_rate;
-                            suffix_trial_rounds = 0;
-                            suffix_trial_emitted = 0;
-                            suffix_trial_time_s = 0.0;
-                            println!(
-                                "[mtp] auto disabled MTP after {} MTP rounds: recent width {} {:.3} tok/s < ordinary probe {:.3} tok/s",
-                                spec_stats.mtp_rounds, auto_width, spec_rate, probe_rate
-                            );
+                        if spec_rate > 0.0 && spec_rate < probe_rate * 0.92 {
+                            auto_slow_streak += 1;
+                            if auto_slow_streak >= 2 {
+                                spec_stats.disabled = true;
+                                auto_suffix_disabled = false;
+                                auto_disabled_mtp_round = Some(spec_stats.mtp_rounds);
+                                auto_disable_mtp_rate_tok_s = Some(spec_rate);
+                                suffix_baseline_tok_s = probe_rate;
+                                suffix_trial_rounds = 0;
+                                suffix_trial_emitted = 0;
+                                suffix_trial_time_s = 0.0;
+                                println!(
+                                    "[mtp] auto disabled MTP after {} MTP rounds: recent width {} {:.3} tok/s < ordinary probe {:.3} tok/s",
+                                    spec_stats.mtp_rounds, auto_width, spec_rate, probe_rate
+                                );
+                            }
+                        } else {
+                            auto_slow_streak = 0;
                         }
                     }
                     spec_stats.window_emitted = 0;

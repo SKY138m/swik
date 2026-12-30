@@ -166,6 +166,7 @@ pub struct NanoMtpModel {
     eh_proj: GpuQuantMatrix,
     enorm_host: Vec<f32>,
     hnorm_host: Vec<f32>,
+    hnorm_dev: DeviceBuf<f32>,
     attn_norm: DeviceBuf<f32>,
     ffn_norm: DeviceBuf<f32>,
     ffn_pre_exp_norm: DeviceBuf<f32>,
@@ -218,8 +219,12 @@ pub struct NanoMtpModel {
     weights_pinned: HostPinnedBuf,
     weights_dev: DeviceBuf<f32>,
     next_idx_dev: DeviceBuf<i32>,
+    margin_dev: DeviceBuf<f32>,
     hidden_pinned: HostPinnedBuf,
     next_idx_pinned: HostPinnedBuf,
+    margin_pinned: HostPinnedBuf,
+    h_chain_dev: DeviceBuf<f32>,
+    h_norm_tmp_dev: DeviceBuf<f32>,
     // optional own head
     own_output_matrix: Option<GpuQuantMatrix>,
     pub own_head_bytes: u64,
@@ -395,6 +400,7 @@ impl NanoMtpModel {
         let hnorm_host = load_host_vec(&gguf, &format!("{p}nextn.hnorm.weight"))?;
         check_len(&format!("{p}nextn.enorm.weight"), enorm_host.len(), e)?;
         check_len(&format!("{p}nextn.hnorm.weight"), hnorm_host.len(), e)?;
+        let hnorm_dev = gpu::upload_slice_pinned(&hnorm_host, Some(stream))?;
         let attn_norm = load_vec(&gguf, &format!("{p}attn_norm.weight"), stream)?;
         let ffn_norm = load_vec(&gguf, &format!("{p}ffn_norm.weight"), stream)?;
         let ffn_pre_exp_norm = load_vec(&gguf, &format!("{p}ffn_pre_exp_norm.weight"), stream)?;
@@ -669,8 +675,12 @@ impl NanoMtpModel {
         let weights_pinned = HostPinnedBuf::alloc(used * 4, false)?;
         let weights_dev = DeviceBuf::<f32>::alloc(used)?;
         let next_idx_dev = DeviceBuf::<i32>::alloc(1)?;
+        let margin_dev = DeviceBuf::<f32>::alloc(1)?;
         let hidden_pinned = HostPinnedBuf::alloc(e * 4, false)?;
         let next_idx_pinned = HostPinnedBuf::alloc(4, false)?;
+        let margin_pinned = HostPinnedBuf::alloc(4, false)?;
+        let h_chain_dev = DeviceBuf::<f32>::alloc(e)?;
+        let h_norm_tmp_dev = DeviceBuf::<f32>::alloc(e)?;
 
         Ok(Self {
             cfg,
@@ -686,6 +696,7 @@ impl NanoMtpModel {
             eh_proj,
             enorm_host,
             hnorm_host,
+            hnorm_dev,
             attn_norm,
             ffn_norm,
             ffn_pre_exp_norm,
@@ -735,8 +746,12 @@ impl NanoMtpModel {
             weights_pinned,
             weights_dev,
             next_idx_dev,
+            margin_dev,
             hidden_pinned,
             next_idx_pinned,
+            margin_pinned,
+            h_chain_dev,
+            h_norm_tmp_dev,
             own_output_matrix,
             own_head_bytes,
         })
@@ -826,10 +841,12 @@ impl NanoMtpModel {
     /// Embed `token`, fuse `[enorm(embed), hnorm(h_prev)]` through `eh_proj`,
     /// run `attn_norm`, project `k`, `v`, and `idx_k` (with `idx_k_norm`),
     /// trim the rolling KV window if full, and append to the sparse KV cache.
-    fn append_kv_step(
+    /// When `h_prev` is `None`, reads the previous step's GPU-resident
+    /// `self.h_chain_dev` directly on GPU (zero host round-trip).
+    fn append_kv_step_inner(
         &mut self,
         main_gguf: &GgufFile,
-        h_prev: &[f32],
+        h_prev: Option<&[f32]>,
         token: u32,
         stream: &GpuStream,
     ) -> Result<(DeviceBuf<f32>, DeviceBuf<f32>, DeviceBuf<u8>, usize), String> {
@@ -838,21 +855,13 @@ impl NanoMtpModel {
         let kd = cfg.key_length;
         let vd = cfg.value_length;
         let idx_dim = cfg.indexer_head_size;
-        if h_prev.len() != e {
-            return Err(format!(
-                "MTP h_prev length {} does not match embedding width {e}",
-                h_prev.len()
-            ));
-        }
         let embedding_gguf = if self.own_embedding {
             &self.gguf
         } else {
             main_gguf
         };
         let embed = nano_embedding_row(embedding_gguf, e, token)?;
-
         let e_norm = rms_norm_host(&embed, &self.enorm_host, cfg.rms_eps);
-        let h_norm = rms_norm_host(h_prev, &self.hnorm_host, cfg.rms_eps);
         if self.concat_pending {
             self.concat_done.synchronize()?;
             self.concat_pending = false;
@@ -861,13 +870,46 @@ impl NanoMtpModel {
             std::slice::from_raw_parts_mut(self.concat_pinned.as_mut_ptr() as *mut f32, 2 * e)
         };
         pinned_f32[..e].copy_from_slice(&e_norm);
-        pinned_f32[e..2 * e].copy_from_slice(&h_norm);
-        gpu::memcpy_h2d_async(
-            self.concat_dev.device_ptr_mut() as *mut c_void,
-            self.concat_pinned.as_ptr() as *const c_void,
-            2 * e * 4,
-            Some(stream),
-        )?;
+        if let Some(h_host) = h_prev {
+            if h_host.len() != e {
+                return Err(format!(
+                    "MTP h_prev length {} does not match embedding width {e}",
+                    h_host.len()
+                ));
+            }
+            let h_norm = rms_norm_host(h_host, &self.hnorm_host, cfg.rms_eps);
+            pinned_f32[e..2 * e].copy_from_slice(&h_norm);
+            gpu::memcpy_h2d_async(
+                self.concat_dev.device_ptr_mut() as *mut c_void,
+                self.concat_pinned.as_ptr() as *const c_void,
+                2 * e * 4,
+                Some(stream),
+            )?;
+        } else {
+            gpu::memcpy_h2d_async(
+                self.concat_dev.device_ptr_mut() as *mut c_void,
+                self.concat_pinned.as_ptr() as *const c_void,
+                e * 4,
+                Some(stream),
+            )?;
+            gpu::rms_norm_f32(
+                &self.h_chain_dev,
+                &self.hnorm_dev,
+                &mut self.h_norm_tmp_dev,
+                1,
+                e,
+                cfg.rms_eps,
+                Some(stream),
+            )?;
+            gpu::memcpy_d2d(
+                &mut self.concat_dev,
+                e,
+                &self.h_norm_tmp_dev,
+                0,
+                e,
+                Some(stream),
+            )?;
+        }
         self.concat_done.record(Some(stream))?;
         self.concat_pending = true;
         let x_dev = qmatmul(&self.concat_dev, &self.eh_proj, e, 2 * e, stream)?;
@@ -901,6 +943,16 @@ impl NanoMtpModel {
         let first_pos = self.cache.tokens();
         self.cache.append_device(&k, &v, &idx_k, stream)?;
         Ok((x_dev, attn_in, attn_in_q8, first_pos))
+    }
+
+    fn append_kv_step(
+        &mut self,
+        main_gguf: &GgufFile,
+        h_prev: &[f32],
+        token: u32,
+        stream: &GpuStream,
+    ) -> Result<(DeviceBuf<f32>, DeviceBuf<f32>, DeviceBuf<u8>, usize), String> {
+        self.append_kv_step_inner(main_gguf, Some(h_prev), token, stream)
     }
 
     /// Populate only the MTP sparse KV cache (`k`, `v`, `idx_k`) for one
@@ -939,6 +991,329 @@ impl NanoMtpModel {
             want_logits,
             stream,
         )
+    }
+
+    /// Fast single-sync MTP draft step keeping `h_out` resident on GPU across
+    /// chained draft steps (`h_prev_host = Some(h)` on step 0, `None` on steps
+    /// `1..width`).  Returns `(next_token, top2_margin)` without copying full
+    /// logits or hidden vectors to host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_draft_step_gpu(
+        &mut self,
+        gpu: &NanoGpuModel,
+        main_gguf: &GgufFile,
+        h_prev_host: Option<&[f32]>,
+        token: u32,
+        want_margin: bool,
+        stream: &GpuStream,
+    ) -> Result<(u32, f32), String> {
+        if self.calibration {
+            let h_host = h_prev_host
+                .ok_or("calibration mode requires host h_prev on every MTP step")?;
+            let step = self.forward_step_with_options(
+                gpu,
+                main_gguf,
+                h_host,
+                token,
+                want_margin,
+                true,
+                stream,
+            )?;
+            let next = step.next_token.ok_or("MTP produced no draft token")?;
+            let margin = if let Some(logits) = step.logits.as_ref() {
+                let mut v1 = f32::NEG_INFINITY;
+                let mut v2 = f32::NEG_INFINITY;
+                for &v in logits {
+                    if v > v1 {
+                        v2 = v1;
+                        v1 = v;
+                    } else if v > v2 {
+                        v2 = v;
+                    }
+                }
+                if v1.is_finite() && v2.is_finite() {
+                    v1 - v2
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            return Ok((next, margin));
+        }
+
+        let cfg = self.cfg.clone();
+        let e = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let kd = cfg.key_length;
+        let vd = cfg.value_length;
+        let d = cfg.moe_latent_size;
+        let f = self.n_ff_exp;
+        let used = cfg.n_expert_used;
+        let idx_heads = cfg.indexer_n_head;
+        let idx_dim = cfg.indexer_head_size;
+        let top_k = cfg.indexer_top_k;
+
+        let (x_dev, attn_in, attn_in_q8, first_pos) =
+            self.append_kv_step_inner(main_gguf, h_prev_host, token, stream)?;
+        let q = qmatmul_from_q8(&attn_in_q8, &self.attn_q, n_head * kd, e, stream)?;
+        let n_total = self.cache.tokens();
+        let indexer_active = n_total > top_k;
+        let any_dense = first_pos + 1 <= top_k;
+
+        let mut selected = DeviceBuf::<u32>::alloc(top_k)?;
+        if indexer_active {
+            let mut q_norm = DeviceBuf::<f32>::alloc(e)?;
+            gpu::nano_sparse_layernorm_f32(
+                &attn_in,
+                &self.idx_q_norm_w,
+                &self.idx_q_norm_b,
+                &mut q_norm,
+                1,
+                e,
+                cfg.layer_norm_eps,
+                Some(stream),
+            )?;
+            let iq = qmatmul(&q_norm, &self.idx_q_b, idx_heads * idx_dim, e, stream)?;
+            let mut iw = DeviceBuf::<f32>::alloc(idx_heads)?;
+            gpu::matmul_f32(
+                &attn_in,
+                &self.idx_proj,
+                &mut iw,
+                1,
+                idx_heads,
+                e,
+                Some(stream),
+            )?;
+            let mut scores = DeviceBuf::<f32>::alloc(n_total)?;
+            gpu::nano_sparse_indexer_scores_f32(
+                &iq,
+                &iw,
+                self.cache.idx_table(),
+                &mut scores,
+                1,
+                n_total,
+                n_total,
+                self.cache.chunk_size(),
+                self.indexer_scale,
+                Some(stream),
+            )?;
+            if first_pos + 1 > PREFILTER_MIN_CONTEXT {
+                let mut candidate_keys = DeviceBuf::<u64>::alloc(PREFILTER_MAX_CANDIDATES)?;
+                gpu::nano_sparse_topk_prefilter_f32(
+                    &scores,
+                    None,
+                    n_total,
+                    &mut candidate_keys,
+                    PREFILTER_MAX_CANDIDATES,
+                    &mut selected,
+                    1,
+                    n_total,
+                    top_k,
+                    PREFILTER_STRIDE,
+                    None,
+                    Some(stream),
+                )?;
+            } else {
+                gpu::nano_sparse_topk_f32(
+                    &scores,
+                    None,
+                    n_total,
+                    &mut selected,
+                    1,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            }
+        }
+        if any_dense {
+            gpu::nano_sparse_fill_dense_indices_u32(
+                None,
+                n_total,
+                &mut selected,
+                1,
+                top_k,
+                top_k,
+                Some(stream),
+            )?;
+        }
+        let mut attn_out = DeviceBuf::<f32>::alloc(n_head * vd)?;
+        gpu::nano_sparse_attention_f32(
+            &q,
+            &selected,
+            None,
+            n_total.min(top_k),
+            self.cache.k_table(),
+            self.cache.v_table(),
+            &mut attn_out,
+            1,
+            n_head,
+            top_k,
+            self.cache.chunk_size(),
+            self.attention_scale,
+            Some(stream),
+        )?;
+        let attn_update = qmatmul(&attn_out, &self.attn_output, e, n_head * vd, stream)?;
+        let mut residual = DeviceBuf::<f32>::alloc(e)?;
+        gpu::memcpy_d2d(&mut residual, 0, &x_dev, 0, e, Some(stream))?;
+        gpu::add_inplace_f32(&mut residual, &attn_update, Some(stream))?;
+
+        let ffn_in = gpu_rms_norm(&residual, &self.ffn_norm, e, cfg.rms_eps, stream)?;
+        let routed_in = gpu_rms_norm(&x_dev, &self.ffn_pre_exp_norm, e, cfg.rms_eps, stream)?;
+
+        gpu::nano_moe_router_split_f32(
+            &routed_in,
+            &self.gate,
+            &self.bias,
+            &mut self.router_logits_dev,
+            &mut self.router_probs_dev,
+            &mut self.topk_probs_dev,
+            &mut self.topk_ids_dev,
+            e,
+            self.n_expert_router,
+            used,
+            cfg.router_bias_on_logits,
+            Some(stream),
+        )?;
+        // Compute combine weights directly on GPU (eliminates mid-step sync!)
+        // and copy topk_ids asynchronously for end-of-step accounting.
+        gpu::nano_mtp_combine_weights_f32(
+            &self.topk_probs_dev,
+            &mut self.weights_dev,
+            used,
+            cfg.expert_weights_norm,
+            cfg.expert_weights_scale,
+            Some(stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            self.topk_ids_pinned.as_mut_ptr() as *mut c_void,
+            self.topk_ids_dev.device_ptr() as *const c_void,
+            used * 4,
+            Some(stream),
+        )?;
+
+        let latent = qmatmul(&routed_in, &self.latent_down, d, e, stream)?;
+        let mut up_out = DeviceBuf::<f32>::alloc(used * f)?;
+        gpu::nano_mtp_mxfp4_expert_dot_f32(
+            &latent,
+            &self.up_table,
+            &self.topk_ids_dev,
+            &mut up_out,
+            used,
+            f,
+            d / 32,
+            true,
+            0,
+            Some(stream),
+        )?;
+        let mut down_out = DeviceBuf::<f32>::alloc(used * d)?;
+        gpu::nano_mtp_mxfp4_expert_dot_f32(
+            &up_out,
+            &self.down_table,
+            &self.topk_ids_dev,
+            &mut down_out,
+            used,
+            d,
+            f / 32,
+            false,
+            f,
+            Some(stream),
+        )?;
+        let mut routed_result = DeviceBuf::<f32>::alloc(d)?;
+        gpu::nano_moe_combine_f32(
+            &down_out,
+            &self.weights_dev,
+            &mut routed_result,
+            used,
+            d,
+            Some(stream),
+        )?;
+        let routed_normed = gpu_rms_norm(&routed_result, &self.routed_norm, d, cfg.rms_eps, stream)?;
+        let latent_up = qmatmul(&routed_normed, &self.latent_up, e, d, stream)?;
+
+        let shared_up = qmatmul(&ffn_in, &self.up_shexp, f, e, stream)?;
+        let mut q8_act = DeviceBuf::<u8>::alloc((f / 32) * 40)?;
+        gpu::nano_relu_sqr_q8_1_f32(&shared_up, &mut q8_act, f, Some(stream))?;
+        let mut shared_down = DeviceBuf::<f32>::alloc(e)?;
+        gpu::matmul_quant_q8_1_batch_consistent_f32(
+            &q8_act,
+            &self.down_shexp.data,
+            &mut shared_down,
+            self.down_shexp.exec_type,
+            1,
+            e,
+            f,
+            Some(stream),
+        )?;
+        gpu::add_inplace_f32(&mut shared_down, &latent_up, Some(stream))?;
+        gpu::add_inplace_f32(&mut residual, &shared_down, Some(stream))?;
+
+        gpu::rms_norm_f32(
+            &residual,
+            &self.shared_head_norm,
+            &mut self.h_chain_dev,
+            1,
+            e,
+            cfg.rms_eps,
+            Some(stream),
+        )?;
+        let logits_dev = if let Some(own) = self.own_output_matrix.as_ref() {
+            qmatmul(&self.h_chain_dev, own, cfg.n_vocab, e, stream)?
+        } else {
+            gpu.output_logits(&self.h_chain_dev, 1, stream)?
+        };
+        if want_margin {
+            gpu::nano_mtp_argmax_top2_f32(
+                &logits_dev,
+                &mut self.next_idx_dev,
+                &mut self.margin_dev,
+                Some(stream),
+            )?;
+            gpu::memcpy_d2h_async(
+                self.next_idx_pinned.as_mut_ptr() as *mut c_void,
+                self.next_idx_dev.device_ptr(),
+                4,
+                Some(stream),
+            )?;
+            gpu::memcpy_d2h_async(
+                self.margin_pinned.as_mut_ptr() as *mut c_void,
+                self.margin_dev.device_ptr(),
+                4,
+                Some(stream),
+            )?;
+        } else {
+            gpu::argmax_f32(&logits_dev, &mut self.next_idx_dev, Some(stream))?;
+            gpu::memcpy_d2h_async(
+                self.next_idx_pinned.as_mut_ptr() as *mut c_void,
+                self.next_idx_dev.device_ptr(),
+                4,
+                Some(stream),
+            )?;
+        }
+        // Single stream sync for the entire draft step!
+        stream.sync()?;
+        self.concat_pending = false;
+
+        let router_ids = unsafe {
+            std::slice::from_raw_parts(self.topk_ids_pinned.as_ptr() as *const u32, used)
+        };
+        for &slot in router_ids {
+            if let Some(&id) = self.expert_ids.get(slot as usize) {
+                if (id as usize) < self.expert_selection_counts.len() {
+                    self.expert_selection_counts[id as usize] += 1;
+                }
+            }
+        }
+        self.calls += 1;
+
+        let next_id = unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) } as u32;
+        let margin = if want_margin {
+            unsafe { *(self.margin_pinned.as_ptr() as *const f32) }
+        } else {
+            0.0
+        };
+        Ok((next_id, margin))
     }
 
     /// Like [`Self::forward_step`], allowing greedy `next_token` via GPU
@@ -1281,6 +1656,7 @@ impl NanoMtpModel {
                     Some(stream),
                 )?;
                 stream.sync()?;
+                self.concat_pending = false;
                 let hidden = unsafe {
                     std::slice::from_raw_parts(self.hidden_pinned.as_ptr() as *const f32, e)
                 }

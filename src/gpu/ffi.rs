@@ -943,6 +943,23 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_mtp_combine_weights_f32(
+        probs: *const f32,
+        weights: *mut f32,
+        used: i32,
+        do_norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_mtp_argmax_top2_f32(
+        logits: *const f32,
+        n: i32,
+        out_id: *mut i32,
+        out_margin: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_combine_f32(
         down: *const f32,
         weights: *const f32,

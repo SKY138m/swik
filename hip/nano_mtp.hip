@@ -82,6 +82,81 @@ __global__ __launch_bounds__(256) void nano_mtp_mxfp4_dot_kernel(
     }
 }
 
+__global__ void nano_mtp_combine_weights_kernel(
+    const float* __restrict__ probs,
+    float* __restrict__ weights,
+    int32_t used,
+    int32_t do_norm,
+    float scale
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+    float sum = 0.0f;
+    if (do_norm) {
+        for (int32_t i = 0; i < used; ++i) {
+            sum += probs[i];
+        }
+    }
+    const float denom = (do_norm && sum > 0.0f) ? sum : 1.0f;
+    for (int32_t i = 0; i < used; ++i) {
+        weights[i] = (probs[i] / denom) * scale;
+    }
+}
+
+__global__ void __launch_bounds__(256) nano_mtp_argmax_top2_kernel(
+    const float* __restrict__ logits,
+    int32_t n,
+    int32_t* __restrict__ out_id,
+    float* __restrict__ out_margin
+) {
+    __shared__ float s_v1[256];
+    __shared__ int32_t s_i1[256];
+    __shared__ float s_v2[256];
+
+    const int32_t tid = threadIdx.x;
+    float v1 = -INFINITY;
+    int32_t i1 = 0;
+    float v2 = -INFINITY;
+    for (int32_t i = tid; i < n; i += 256) {
+        const float v = logits[i];
+        if (v > v1 || (v == v1 && i < i1)) {
+            v2 = v1;
+            v1 = v;
+            i1 = i;
+        } else if (v > v2) {
+            v2 = v;
+        }
+    }
+    s_v1[tid] = v1;
+    s_i1[tid] = i1;
+    s_v2[tid] = v2;
+    __syncthreads();
+
+    for (int32_t stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float ov1 = s_v1[tid + stride];
+            const int32_t oi1 = s_i1[tid + stride];
+            const float ov2 = s_v2[tid + stride];
+            if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+                v2 = fmaxf(v1, ov2);
+                v1 = ov1;
+                i1 = oi1;
+            } else {
+                v2 = fmaxf(v2, ov1);
+            }
+            s_v1[tid] = v1;
+            s_i1[tid] = i1;
+            s_v2[tid] = v2;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_id[0] = i1;
+        out_margin[0] = (n >= 2 && isfinite(v1) && isfinite(v2)) ? (v1 - v2) : 0.0f;
+    }
+}
+
 extern "C" {
 
 int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
@@ -117,6 +192,56 @@ int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
         n_blocks,
         relu_sqr,
         x_expert_stride
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_mtp_combine_weights_f32(
+    const float* probs,
+    float* weights,
+    int32_t used,
+    int32_t do_norm,
+    float scale,
+    void* stream
+) {
+    if (probs == nullptr || weights == nullptr || used <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_mtp_combine_weights_kernel,
+        dim3(1),
+        dim3(1),
+        0,
+        static_cast<hipStream_t>(stream),
+        probs,
+        weights,
+        used,
+        do_norm,
+        scale
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_mtp_argmax_top2_f32(
+    const float* logits,
+    int32_t n,
+    int32_t* out_id,
+    float* out_margin,
+    void* stream
+) {
+    if (logits == nullptr || out_id == nullptr || out_margin == nullptr || n <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_mtp_argmax_top2_kernel,
+        dim3(1),
+        dim3(256),
+        0,
+        static_cast<hipStream_t>(stream),
+        logits,
+        n,
+        out_id,
+        out_margin
     );
     return static_cast<int32_t>(hipGetLastError());
 }
