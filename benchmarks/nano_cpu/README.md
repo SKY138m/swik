@@ -81,9 +81,9 @@ smoke prompt used by the examples above.
 Generated files under `runs/` and `smoke/` are local and ignored by git. See
 [THIRD_PARTY.md](../../THIRD_PARTY.md) for llama.cpp and model notices.
 
-## Task 17: Kernel fusion and HIP graphs
+## Kernel fusion and HIP graphs
 
-Task 17's first cut found that the router was the largest GPU group, not the
+The first measurement found that the router was the largest GPU group, not the
 expert materialization copies.  Splitting and parallelizing the router cut the
 router from 12.58 to 1.95 ms/token.  Fusing the routed relu-square activation
 with Q8_K quantization removed 28 launches/token and was 2.1% faster in an
@@ -168,7 +168,7 @@ are:
 | `nano_moe_router_logits_f32` / `topk` | 28 each |
 | `nano_moe_quantize_q8k_f32` / `relu_sqr_q8k` | 28 each |
 
-The router is now 1.95 ms of the 21.61 ms; the baseline before Task 17 had the
+The router is now 1.95 ms of the 21.61 ms; the baseline before this change had the
 same 1,265 launches and 31.415 ms of GPU groups, with `moe_router` at
 12.577 ms/token.
 
@@ -267,7 +267,7 @@ offset the launch savings.  It is therefore off by default and kept behind
 overlap runtime or CPU expert path, and `generate --moe-graph` is rejected
 with MTP drafting, because the MTP/draft paths use their own expert tables.
 Per-width draft graphs were not implemented: the current MTP
-cap is width 3 (Task 16), widths 2-4 would need the batch MTP verification
+cap is width 3, widths 2-4 would need the batch MTP verification
 path, and MTP was slower than ordinary decode at every width.  Width-1
 ordinary decode is covered by the per-layer graphs above.
 
@@ -305,19 +305,19 @@ real misses; it was not randomized.
 
 ### Deferred work
 
-- **Output two-stage read (Task 17 item 5):** `head_logits` is 1.311 ms/token
+- **Output two-stage read:** `head_logits` is 1.311 ms/token
   and 427.8 MB of weights (326 GB/s effective).  The conditional test would
   spend about 100 expert slots on a 2-bit copy and need a per-block error
   certificate; the expected 3-4% GPU-time gain is not established.  This is
-  left for Task 28's output-layer work, which has the same requirement.
-- **Per-width draft graphs (Task 17 item 4):** see the graph section above.
+  left for later output-layer work, which has the same requirement.
+- **Per-width draft graphs:** see the graph section above.
 - **Further graph copy removal or multi-stream graphs:** not attempted because
   the single-stream result was already negative and `docs/speed.md` records a
   48% regression for multi-stream graphs.
-- **Next bottleneck after Task 17 (Task 20):** 3.095 GB/token of weights at
+- **Next bottleneck after this change:** 3.095 GB/token of weights at
   520 GB/s would be 5.95 ms.  The 256-token actual wall is about 29.8 ms/token
   while GPU groups are about 20 ms, so roughly 10 ms/token is host-side wait,
-  dominated by the per-layer router D2H sync.  Task 20 starts there rather
+  dominated by the per-layer router D2H sync.  The next step starts there rather
   than with more launch-count reduction.
 
 ### Files and checks
@@ -342,12 +342,12 @@ Final checks:
   maximum cannot occur after relu-square; the negative-input blocks test the
   zero path.)
 - `nano_moe_check layer`: completes with the same CPU-vs-capture result as
-  Task 16 (worst relL2 2.889e-2 at layer 25; the GPU path is not bitwise to
+  before this change (worst relL2 2.889e-2 at layer 25; the GPU path is not bitwise to
   this CPU capture).
 - `nano_mtp_check verify --tokens .../t16_parity_en_base/tokens.json`: four
   batch rows and hidden rows bitwise equal, zero argmax mismatches,
   after-commit next token 3236 matches.
-- Generated 64-token and 128-token answers match the Task 16 baselines; the
+- Generated 64-token and 128-token answers match the earlier baselines; the
   64-token eval logits file is byte-for-byte identical across fusion and
   graph builds.
 - `git diff --check`: clean.
@@ -356,12 +356,12 @@ Final checks:
 
 | Criterion | Result |
 | --- | --- |
-| Answers bitwise equal at each stage | **Met:** split-router logits/probabilities/top-k are bitwise equal to the old router on all 224 capture cases; fused relu-square+Q8_K is byte-for-byte equal to the separate kernels (`nano_moe_check fusion`: 1,560 bytes, 0 mismatches, plus the 64-token logits file); graph replay is bitwise equal to the no-graph path (64-token logits file); generated 64/128-token answers match the Task 16 baselines. |
+| Answers bitwise equal at each stage | **Met:** split-router logits/probabilities/top-k are bitwise equal to the old router on all 224 capture cases; fused relu-square+Q8_K is byte-for-byte equal to the separate kernels (`nano_moe_check fusion`: 1,560 bytes, 0 mismatches, plus the 64-token logits file); graph replay is bitwise equal to the no-graph path (64-token logits file); generated 64/128-token answers match the earlier baselines. |
 | Launch/FFI count and GPU time per token before/after | **Provided, with both counts:** baseline and final default both execute 1,265 actual kernel dispatches and 1,265 FFI calls; GPU groups fall 31.415 -> 21.609 ms (router 12.577 -> 1.954 ms).  The router split adds 28 dispatches and fusion removes 28, so the net actual dispatch count is unchanged.  Graph opt-in reduces FFI calls to 873 but still dispatches 1,265 kernels plus 84 D2D copies and is about 1.5% slower unprofiled, so it is off by default. |
 | Difference between 100% hit upper bound and actual | **Provided:** actual 90.35% VRAM hits (64,764/71,680); upper bound skipped all expert copies (4,738 replacements); three 256-token runs gave actual median 29.87 ms/token and upper median 26.50 ms/token (3.37 ms/token, 11.3% difference); clean-pair GPU groups are unchanged within noise, so the gain is host copy wait. |
 | Fuse adjacent small kernels; report what helped | **Provided:** routed relu-square+Q8_K kept (bitwise; faster in all three A/B pairs, 2.1% mean, treated as a no-loss cleanup); read+RMSNorm bitwise but slower (reverted); transposed router slower (reverted); router+top-k was split into two parallel kernels because the fused single-block version was the largest bottleneck. |
 | HIP graph per block; address table means no rebuild on placement changes | **Implemented but off by default:** one graph per MoE layer, captured after residency; table addresses are read on each replay; bitwise-identical; launch count 873; unprofiled result slightly slower. |
-| Per-width draft graphs and output two-stage read | **Not completed:** documented above; left for Task 28 / the batch-verification work. |
+| Per-width draft graphs and output two-stage read | **Not completed:** documented above; left for later batch-verification work. |
 
 ## Single-token decode speed
 
@@ -599,7 +599,7 @@ events, nested/top-only spans, host notes).
 
 | Criterion | Result |
 | --- | --- |
-| Korean, English and code conversations average 100 tok/s over 1,000+ tokens; report draft on and off | **Not met:** new path measured 48.54/46.25/36.90 tok/s (old 33.51/31.14/27.69); 256-token actual 62.51 tok/s and 100%-hit result 76.46 tok/s.  Drafting was excluded by instruction, so only draft-off values exist. |
+| Korean, English and code conversations average 100 tok/s over 1,000+ tokens; report draft on and off | **Not met:** new path measured 48.54/46.25/36.90 tok/s (old 33.51/31.14/27.69); 256-token actual 62.51 tok/s and 100%-hit result 76.46 tok/s.  Drafting was not measured, so only draft-off values exist. |
 | One-token time table before and after; sum explains at least 95% of total | **Met:** before/after raw profile tables sum to 28.120/19.097 ms/token (100% of profile wall); unprofiled walls are 24.447/15.969 ms and the 100%-hit post-change wall is 13.078 ms. |
 | Answers are the same | **Met:** 408,576 expert outputs bitwise equal; router protocol passes; 64-token and 1,000-token Korean/English/code generations token-for-token equal to the old binary. |
 | If short of 100 tok/s, report the blocker and upper bound | **Met:** current 100%-hit schedule measures 76.5 tok/s at 13.08 ms/token and is not a hard hardware bound; main items and the long-run RAM/SSD churn are quantified above. |
@@ -817,11 +817,11 @@ the measured times after model load were:
 | 256,000 | 1,000 | 32,768 | 476.680 | 537.0 | 320.047 | 799.9 | 1.49x |
 
 The "before" rows are the pre-change prompt path measured on the same
-machine with the binary saved before these changes.  The published task-15
+machine with the binary saved before these changes.  The earlier published
 values at those 1,000-slot conditions were 15.302 s (8K), 50.757 s (32K) and
 569.081 s (256K); the pre-change binary measured 15.382 s, 50.513 s and
 476.680 s.  The 256K difference is mostly long-context attention that was
-already lower in the pre-change binary (166.653 s in the task-15 table and
+already lower in the pre-change binary (166.653 s in the earlier table and
 93.253 s in the pre-change run); the cause of that earlier difference was not
 isolated, and it is not counted in the gain below.
 
@@ -999,7 +999,7 @@ on the final pinned-staging binary.
 ### Answers
 
 The next token after reading was 1073 at 8K, 1073 at 32K and 7435 at 256K,
-the same as the pre-change binary and the task-15 results.  The prompt dense
+the same as the pre-change binary and the earlier results.  The prompt dense
 FFN, shared expert and latent projections now use the FP16 WMMA path instead
 of the Q8_1 quantized matmul; that changes the arithmetic order and therefore
 can change logits, but the selected next token is unchanged on all three
@@ -1083,7 +1083,7 @@ pool is the largest that fits with 16 GiB of RAM.
 | Criterion | Result |
 | --- | --- |
 | Stage times sum to at least 95% of the total at 8K, 32K and 256K | **Met:** the stage rows sum to 100% of the instrumented totals (10.561 s, 30.105 s, 319.411 s), which are within 0.3% of wall time (10.579 s, 30.174 s, 320.047 s). |
-| Before/after table for each fix | **Partially met:** the WMMA projection path, transposed router, in-place write and pinned host staging each have a cumulative 8K row; the first four changes (buffer reuse, dequantize once per expert, group cap and fused reads) were applied and measured as one step.  All three lengths have a before/after stage table.  The 32K before row is the pre-change binary at the same slots; the 256K before row is the pre-change binary, with the published task-15 baseline noted separately. |
+| Before/after table for each fix | **Partially met:** the WMMA projection path, transposed router, in-place write and pinned host staging each have a cumulative 8K row; the first four changes (buffer reuse, dequantize once per expert, group cap and fused reads) were applied and measured as one step.  All three lengths have a before/after stage table.  The 32K before row is the pre-change binary at the same slots; the 256K before row is the pre-change binary, with the earlier published baseline noted separately. |
 | 1K, 2K and 4K appended after 30K: tok/s and time to first token | **Met:** append 118.6 / 247.0 / 466.6 tok/s, append TTFT 8.634 / 8.290 / 8.778 s; total prompt TTFT 37.714 / 36.610 / 36.629 s after model load. |
 | Answers after reading are the same, or differences are explained | **Partially met:** next tokens 1073 / 1073 / 7435, append next tokens 1046 / 22362 / 69242 and the 211-token generated text match the pre-change binary.  Old/new logits differ slightly at 8K and 32K (max 0.64, mean <=0.11); chunk-size logits differ more (max ~6.3) but the old binary shows the same difference.  The reason is the FP16 WMMA/grouped-expert arithmetic order.  The 256K old/new logits were not compared (only the next token); see Checks. |
 | 3,000 tok/s at 8K, 32K and 256K, or the blocker and upper bound | **Partially met:** 774.3 / 1,086.0 / 799.9 tok/s at the matched before/after settings (the best observed 32K run was 1,110.1 tok/s at 2,000 slots, before the pinned-staging event fix).  The blockers and per-stage upper bounds are above: 8K copy 2,604 tok/s, 32K GDP+attention 2,316 tok/s, 256K GDP+attention 1,585 tok/s (attention alone would still cap 256K at 2,784 tok/s). |
