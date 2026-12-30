@@ -703,6 +703,35 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_layernorm_q8_f32(
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        out_q8: *mut u8,
+        rows: i32,
+        n: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_sparse_norm_store_kv_f16(
+        k: *const f32,
+        v: *const f32,
+        idx_k_raw: *const f32,
+        norm_w: *const f32,
+        norm_b: *const f32,
+        k_table: *const u64,
+        v_table: *const u64,
+        idx_table: *const u64,
+        idx_out: *mut f32,
+        token_start: i32,
+        t: i32,
+        chunk_size: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_sparse_store_kv_f16(
         k: *const f32,
         v: *const f32,

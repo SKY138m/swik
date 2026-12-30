@@ -2525,6 +2525,117 @@ pub fn nano_sparse_layernorm_f32(
     )
 }
 
+/// [`nano_sparse_layernorm_f32`] that writes its rows as Q8_1 blocks, and as F32
+/// too when `out` is given.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_layernorm_q8_f32(
+    x: &DeviceBuf<f32>,
+    weight: &DeviceBuf<f32>,
+    bias: &DeviceBuf<f32>,
+    out: Option<&mut DeviceBuf<f32>>,
+    out_q8: &mut DeviceBuf<u8>,
+    rows: usize,
+    n: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if rows == 0
+        || n == 0
+        || n % 32 != 0
+        || !(eps >= 0.0)
+        || x.len() < rows * n
+        || weight.len() < n
+        || bias.len() < n
+        || out.as_ref().is_some_and(|o| o.len() < rows * n)
+        || out_q8.len() < q8_1_bytes(rows * n)
+    {
+        return Err(format!(
+            "nano_sparse_layernorm_q8_f32 buffer size mismatch (rows={rows}, n={n})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_layernorm_q8_f32(
+                x.as_ptr(),
+                weight.as_ptr(),
+                bias.as_ptr(),
+                out.map_or(ptr::null_mut(), |o| o.as_mut_ptr()),
+                out_q8.as_mut_ptr(),
+                i32::try_from(rows).map_err(|_| "rows overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_layernorm_q8_f32",
+    )
+}
+
+/// [`nano_sparse_store_kv_f16`] for indexer keys that still need their
+/// LayerNorm.  `idx_out` receives the normalized F32 keys.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_norm_store_kv_f16(
+    k: &DeviceBuf<f32>,
+    v: &DeviceBuf<f32>,
+    idx_k_raw: &DeviceBuf<f32>,
+    norm_w: &DeviceBuf<f32>,
+    norm_b: &DeviceBuf<f32>,
+    k_table: &DeviceBuf<u64>,
+    v_table: &DeviceBuf<u64>,
+    idx_table: &DeviceBuf<u64>,
+    idx_out: Option<&mut DeviceBuf<f32>>,
+    token_start: usize,
+    t: usize,
+    chunk_size: usize,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const KD: usize = 256;
+    const VD: usize = 256;
+    const ID: usize = 128;
+    let last = token_start
+        .checked_add(t)
+        .ok_or("sparse KV token range overflow")?;
+    if t == 0
+        || chunk_size == 0
+        || !(eps >= 0.0)
+        || k.len() < t * KD
+        || v.len() < t * VD
+        || idx_k_raw.len() < t * ID
+        || norm_w.len() < ID
+        || norm_b.len() < ID
+        || idx_out.as_ref().is_some_and(|o| o.len() < t * ID)
+        || [k_table, v_table, idx_table]
+            .iter()
+            .any(|table| table.len() <= (last - 1) / chunk_size)
+    {
+        return Err(format!(
+            "nano_sparse_norm_store_kv_f16 buffer size mismatch (start={token_start}, t={t})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_norm_store_kv_f16(
+                k.as_ptr(),
+                v.as_ptr(),
+                idx_k_raw.as_ptr(),
+                norm_w.as_ptr(),
+                norm_b.as_ptr(),
+                k_table.as_ptr(),
+                v_table.as_ptr(),
+                idx_table.as_ptr(),
+                idx_out.map_or(ptr::null_mut(), |o| o.as_mut_ptr()),
+                i32::try_from(token_start).map_err(|_| "token_start overflow")?,
+                i32::try_from(t).map_err(|_| "t overflow")?,
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_norm_store_kv_f16",
+    )
+}
+
 /// Store `t` tokens of FP16 K/V/indexer keys at absolute positions starting
 /// at `token_start`.  The three tables contain device addresses of 4096-token
 /// chunks; see `SparseKvLayerCache`.
@@ -2817,10 +2928,11 @@ pub fn nano_sparse_fill_dense_indices_u32(
 
 /// Attention over selected cache cells for one query per row and 16 query
 /// heads.  `indices` is [queries, index_stride] and is read up to
-/// `n_selected`.  `n_selected` may be NULL to use `fixed_n_selected`.
-pub fn nano_sparse_attention_f32(
+/// `n_selected`; None stands for the cells `0..n`, which needs no index list.
+/// `n_selected` may be NULL to use `fixed_n_selected`.
+pub fn nano_sparse_attention_f32<'a>(
     q: &DeviceBuf<f32>,
-    indices: &DeviceBuf<u32>,
+    indices: impl Into<Option<&'a DeviceBuf<u32>>>,
     n_selected: Option<&DeviceBuf<i32>>,
     fixed_n_selected: usize,
     k_table: &DeviceBuf<u64>,
@@ -2835,13 +2947,14 @@ pub fn nano_sparse_attention_f32(
 ) -> Result<(), String> {
     const DIM: usize = 256;
     const TOP_K: usize = 2048;
+    let indices = indices.into();
     if queries == 0
         || n_head == 0
         || index_stride < TOP_K
         || chunk_size == 0
         || q.len() < queries * n_head * DIM
         || out.len() < queries * n_head * DIM
-        || indices.len() < queries * index_stride
+        || indices.is_some_and(|ids| ids.len() < queries * index_stride)
         || k_table.len() == 0
         || v_table.len() == 0
     {
@@ -2866,7 +2979,7 @@ pub fn nano_sparse_attention_f32(
         unsafe {
             ffi::my_hip_nano_sparse_attention_f32(
                 q.as_ptr(),
-                indices.as_ptr(),
+                indices.map_or(ptr::null(), |ids| ids.as_ptr()),
                 n_selected_ptr,
                 i32::try_from(fixed_n_selected)
                     .map_err(|_| "fixed_n_selected overflow")?,

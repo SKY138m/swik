@@ -940,6 +940,39 @@ int32_t my_hip_nano_sparse_layernorm_f32(
     void*        stream
 );
 
+/// The same LayerNorm that also writes its rows as Q8_1 blocks.  `out` may be
+/// NULL and `n` must be a multiple of 32.
+int32_t my_hip_nano_sparse_layernorm_q8_f32(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float*       out,
+    uint8_t*     out_q8,
+    int32_t      rows,
+    int32_t      n,
+    float        eps,
+    void*        stream
+);
+
+/// LayerNorm of the raw indexer keys and `my_hip_nano_sparse_store_kv_f16` in
+/// one launch.  `idx_out` receives the F32 normalized keys and may be NULL.
+int32_t my_hip_nano_sparse_norm_store_kv_f16(
+    const float* k,
+    const float* v,
+    const float* idx_k_raw,
+    const float* norm_w,
+    const float* norm_b,
+    const uint64_t* k_table,
+    const uint64_t* v_table,
+    const uint64_t* idx_table,
+    float*       idx_out,
+    int32_t      token_start,
+    int32_t      T,
+    int32_t      chunk_size,
+    float        eps,
+    void*        stream
+);
+
 /// Convert K/V/indexer-key rows to FP16 and store them at absolute token
 /// positions through the supplied chunk-pointer tables.
 int32_t my_hip_nano_sparse_store_kv_f16(
