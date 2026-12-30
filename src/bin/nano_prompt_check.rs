@@ -4,7 +4,7 @@
 //! Usage: nano_prompt_check [tokens] [timing runs]
 
 use std::time::Instant;
-use swik::gpu::{self, DeviceBuf, ExpertPrompt, ExpertRows, ExpertShape, GpuStream};
+use swik::gpu::{self, DeviceBuf, ExpertPrompt, ExpertRows, ExpertShape, GpuStream, PromptLists};
 
 type R<T> = Result<T, String>;
 
@@ -164,9 +164,10 @@ fn check_experts(
         gpu::nano_moe_zero_f32(&mut a, tokens * D, Some(s))?;
         experts_one_by_one(&latent, shape, &experts, &mut a, s)
     })?;
+    let mut lists = PromptLists::default();
     let new_ms = time(s, runs, || {
         gpu::nano_moe_zero_f32(&mut b, tokens * D, Some(s))?;
-        ExpertPrompt::new(&latent, tokens, items, shape, s)?.run(&experts, &mut b, s)
+        ExpertPrompt::new(&latent, tokens, items, shape, &mut lists, s)?.run(&experts, &mut b, s)
     })?;
     let (a, b) = (a.to_vec(Some(s))?, b.to_vec(Some(s))?);
     Ok(report(&format!("{} experts {name}, {items} items", experts.len()), &a, &b, old_ms, new_ms))

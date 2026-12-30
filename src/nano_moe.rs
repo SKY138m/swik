@@ -490,6 +490,8 @@ pub struct NanoMoeModel {
     topk_ids_dev: DeviceBuf<u32>,
     /// Pinned host mirror for the force-resident diagnostic's H2D copy.
     topk_ids_host: HostPinnedBuf,
+    /// Pinned lists of the prompt's expert batches.
+    prompt_lists: gpu::PromptLists,
     /// Persistent scratch for the split router's full logits/probabilities.
     /// Scratch of the router launches on the compute stream and on the side
     /// stream; the two may be in flight together.
@@ -939,6 +941,7 @@ impl NanoMoeModel {
             topk_probs_dev,
             topk_ids_dev,
             topk_ids_host,
+            prompt_lists: gpu::PromptLists::default(),
             router_scratch,
             router_side_scratch,
             combine_weights_host,
@@ -2821,7 +2824,7 @@ impl NanoMoeModel {
         }
 
         let NanoMoeModel {
-            layers, warehouse, ..
+            layers, warehouse, prompt_lists, ..
         } = self;
         let l = layers
             .get(layer)
@@ -2936,6 +2939,7 @@ impl NanoMoeModel {
                 down_type: l.down_dtype.to_u32(),
                 down_offset: l.down_offset,
             },
+            prompt_lists,
             stream,
         )?;
 

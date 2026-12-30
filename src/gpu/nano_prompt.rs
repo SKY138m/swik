@@ -144,12 +144,51 @@ pub struct ExpertRows<'a> {
     pub rows: &'a [(u32, f32)],
 }
 
+/// Pinned host copies of the batch lists.  Pinned memory takes milliseconds to
+/// allocate and free, more than the experts of a short prompt, so the model
+/// keeps one of these for all layers and chunks.
+#[derive(Default)]
+pub struct PromptLists {
+    /// Buffer, event after its upload, and whether that event is pending.
+    copies: Vec<(HostPinnedBuf, GpuEvent, bool)>,
+    turn: usize,
+}
+
+impl PromptLists {
+    /// The oldest copy, once the GPU has read it.
+    fn next(&mut self) -> Result<&mut (HostPinnedBuf, GpuEvent, bool), String> {
+        if self.copies.is_empty() {
+            let bytes = list_words(MAX_EXPERTS, MAX_ITEMS) * 4;
+            self.copies = (0..HOST_COPIES)
+                .map(|_| Ok((HostPinnedBuf::alloc(bytes, false)?, GpuEvent::new()?, false)))
+                .collect::<Result<Vec<_>, String>>()?;
+        }
+        self.turn = (self.turn + 1) % self.copies.len();
+        let copy = &mut self.copies[self.turn];
+        if std::mem::take(&mut copy.2) {
+            copy.1.synchronize()?;
+        }
+        Ok(copy)
+    }
+}
+
+impl Drop for PromptLists {
+    fn drop(&mut self) {
+        // The GPU may still be reading them.
+        for (_, event, pending) in &self.copies {
+            if *pending {
+                let _ = event.synchronize();
+            }
+        }
+    }
+}
+
 /// Runs the routed experts of a prompt chunk in batches of several experts.
 ///
 /// A batch takes five launches: decode the up weights, up product with
 /// activation, decode the down weights, down product, and the sum into the
 /// token rows. The result has the same bits as running the experts one by one.
-pub struct ExpertPrompt {
+pub struct ExpertPrompt<'a> {
     shape: ExpertShape,
     tokens: usize,
     max_experts: usize,
@@ -165,8 +204,7 @@ pub struct ExpertPrompt {
     /// Addresses, tiles and item lists of the current batch. Stream order
     /// protects the device copy; each host copy waits for its own event.
     lists: DeviceBuf<u32>,
-    host_lists: Vec<(HostPinnedBuf, GpuEvent, bool)>,
-    turn: usize,
+    host_lists: &'a mut PromptLists,
     /// Per token: its slot in the batch's token list, valid if `seen` matches.
     slot: Vec<u32>,
     seen: Vec<u32>,
@@ -183,7 +221,7 @@ fn list_words(experts: usize, items: usize) -> usize {
     2 * experts + 4 * (items / TILE_ITEMS + experts) + 5 * items + 1
 }
 
-impl ExpertPrompt {
+impl<'a> ExpertPrompt<'a> {
     /// Allocate the buffers and convert the latent rows, shared by all experts,
     /// to int8. `items` is the number of (expert, token) pairs of the chunk.
     pub fn new(
@@ -191,6 +229,7 @@ impl ExpertPrompt {
         tokens: usize,
         items: usize,
         shape: ExpertShape,
+        host_lists: &'a mut PromptLists,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let ExpertShape { d, f, .. } = shape;
@@ -242,9 +281,6 @@ impl ExpertPrompt {
             }
         };
         let words = list_words(max_experts, max_items);
-        let host_lists = (0..HOST_COPIES)
-            .map(|_| Ok((HostPinnedBuf::alloc(words * 4, false)?, GpuEvent::new()?, false)))
-            .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             shape,
             tokens,
@@ -259,7 +295,6 @@ impl ExpertPrompt {
             down,
             lists: DeviceBuf::alloc(words)?,
             host_lists,
-            turn: 0,
             slot: vec![0; tokens],
             seen: vec![0; tokens],
             round: 0,
@@ -307,12 +342,7 @@ impl ExpertPrompt {
         }
         let ExpertShape { d, f, up_type, down_type, down_offset } = self.shape;
 
-        // The oldest host copy: wait until the GPU has read it.
-        self.turn = (self.turn + 1) % self.host_lists.len();
-        let (host, event, pending) = &mut self.host_lists[self.turn];
-        if std::mem::take(pending) {
-            event.synchronize()?;
-        }
+        let (host, event, pending) = self.host_lists.next()?;
         let n_tiles: usize = batch.iter().map(|e| e.rows.len().div_ceil(TILE_ITEMS)).sum();
         let tiles_at = 2 * batch.len();
         let rows_at = tiles_at + 4 * n_tiles;
@@ -490,16 +520,5 @@ impl ExpertPrompt {
             )?;
         }
         Ok(())
-    }
-}
-
-impl Drop for ExpertPrompt {
-    fn drop(&mut self) {
-        // The GPU may still be reading the pinned lists.
-        for (_, event, pending) in &self.host_lists {
-            if *pending {
-                let _ = event.synchronize();
-            }
-        }
     }
 }
