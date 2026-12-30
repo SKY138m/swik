@@ -1347,7 +1347,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             last_hidden = Some(prompt_hidden_rows[(rows - 1) * e..rows * e].to_vec());
         }
     }
-    let decode_stats_before = if hit_timeline {
+    let decode_stats_before = if hit_timeline || show_warehouse {
         Some(model.moe.warehouse_stats())
     } else {
         None
@@ -1910,7 +1910,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         .unwrap_or(prompt_secs + prompt_boundary_secs);
     let refill_status = model.moe.prompt_refill_status();
     let (answer_hits, answer_requests, answer_hit_pct) = if let (Some(before), Some(after)) =
-        (decode_stats_before, if hit_timeline { Some(model.moe.warehouse_stats()) } else { None })
+        (decode_stats_before.as_ref(), if hit_timeline { Some(model.moe.warehouse_stats()) } else { None })
     {
         let hits = after.vram_hits.saturating_sub(before.vram_hits);
         let calls = after.ensure_calls.saturating_sub(before.ensure_calls);
@@ -1921,6 +1921,36 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     };
     if hit_timeline {
         println!("[hit] answer: {answer_hits}/{answer_requests} = {answer_hit_pct:.2}%");
+    }
+    if show_warehouse {
+        if let Some(before) = decode_stats_before.as_ref() {
+            let after = model.moe.warehouse_stats();
+            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+            let dhits = after.vram_hits.saturating_sub(before.vram_hits);
+            let dloads = after.vram_loads.saturating_sub(before.vram_loads);
+            let hit_pct = if dhits + dloads > 0 {
+                100.0 * dhits as f64 / (dhits + dloads) as f64
+            } else {
+                0.0
+            };
+            println!(
+                "[decode-warehouse] hits={dhits} loads={dloads} ({hit_pct:.2}%) h2d={:.3} GiB d2h={:.3} GiB ssd={:.3} GiB ({} reads, ssd_read={:.3}s, staging_wait={:.3}s) ram_ev={}",
+                gib(after.h2d_bytes.saturating_sub(before.h2d_bytes)),
+                gib(after.d2h_bytes.saturating_sub(before.d2h_bytes)),
+                gib(after.ssd_bytes.saturating_sub(before.ssd_bytes)),
+                after.ssd_reads.saturating_sub(before.ssd_reads),
+                (after.ssd_read_s - before.ssd_read_s).max(0.0),
+                (after.staging_wait_s - before.staging_wait_s).max(0.0),
+                after.ram_evictions.saturating_sub(before.ram_evictions),
+            );
+            let (rw, eh, mg, mi) = model.moe.verify_prof_stats();
+            if mg > 0 || rw > 0.0 {
+                println!(
+                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={}",
+                    rw, eh, mg, mi
+                );
+            }
+        }
     }
     let mut mtp_report = serde_json::Value::Null;
     if let Some(mtp) = model.mtp.as_ref().filter(|_| mtp_width > 0) {

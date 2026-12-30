@@ -157,6 +157,8 @@ pub struct FullVerifyPlan {
 struct FullVerifyRuntime {
     argmax_dev: DeviceBuf<i32>,
     streams_pinned: HostPinnedBuf,
+    hidden_pinned: HostPinnedBuf,
+    argmax_pinned: HostPinnedBuf,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -1123,6 +1125,11 @@ impl NanoFullModel {
                     8 * n_stream * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
+                hidden_pinned: HostPinnedBuf::alloc(
+                    8 * n_embd * std::mem::size_of::<f32>(),
+                    false,
+                )?,
+                argmax_pinned: HostPinnedBuf::alloc(8 * std::mem::size_of::<i32>(), false)?,
             });
         }
 
@@ -1274,10 +1281,36 @@ impl NanoFullModel {
                 cfg.n_vocab,
                 Some(stream),
             )?;
-            let mut hidden = vec![0.0f32; result_norm.len()];
-            result_norm.copy_to_host(&mut hidden, Some(stream))?;
-            let argmax_raw = verify_argmax_dev.to_vec_prefix(n_tokens, Some(stream))?;
-            let argmax_ids: Vec<u32> = argmax_raw.into_iter().map(|id| id as u32).collect();
+            let hidden_elems = result_norm.len();
+            gpu::memcpy_d2h_async(
+                vrt.hidden_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                result_norm.device_ptr(),
+                hidden_elems * std::mem::size_of::<f32>(),
+                Some(stream),
+            )?;
+            gpu::memcpy_d2h_async(
+                vrt.argmax_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                verify_argmax_dev.device_ptr(),
+                n_tokens * std::mem::size_of::<i32>(),
+                Some(stream),
+            )?;
+            stream.sync()?;
+            let hidden: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(
+                    vrt.hidden_pinned.as_ptr() as *const f32,
+                    hidden_elems,
+                )
+            }
+            .to_vec();
+            let argmax_ids: Vec<u32> = unsafe {
+                std::slice::from_raw_parts(
+                    vrt.argmax_pinned.as_ptr() as *const i32,
+                    n_tokens,
+                )
+            }
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
             let logits = if want_logits {
                 logits_dev.to_vec(Some(stream))?
             } else {

@@ -218,6 +218,8 @@ pub struct NanoMtpModel {
     weights_pinned: HostPinnedBuf,
     weights_dev: DeviceBuf<f32>,
     next_idx_dev: DeviceBuf<i32>,
+    hidden_pinned: HostPinnedBuf,
+    next_idx_pinned: HostPinnedBuf,
     // optional own head
     own_output_matrix: Option<GpuQuantMatrix>,
     pub own_head_bytes: u64,
@@ -667,6 +669,8 @@ impl NanoMtpModel {
         let weights_pinned = HostPinnedBuf::alloc(used * 4, false)?;
         let weights_dev = DeviceBuf::<f32>::alloc(used)?;
         let next_idx_dev = DeviceBuf::<i32>::alloc(1)?;
+        let hidden_pinned = HostPinnedBuf::alloc(e * 4, false)?;
+        let next_idx_pinned = HostPinnedBuf::alloc(4, false)?;
 
         Ok(Self {
             cfg,
@@ -731,6 +735,8 @@ impl NanoMtpModel {
             weights_pinned,
             weights_dev,
             next_idx_dev,
+            hidden_pinned,
+            next_idx_pinned,
             own_output_matrix,
             own_head_bytes,
         })
@@ -1247,10 +1253,18 @@ impl NanoMtpModel {
             } else {
                 gpu.output_logits(&h_out, 1, stream)?
             };
-            let mut hidden = vec![0.0f32; e];
-            h_out.copy_to_host(&mut hidden, Some(stream))?;
+            gpu::memcpy_d2h_async(
+                self.hidden_pinned.as_mut_ptr() as *mut c_void,
+                h_out.device_ptr(),
+                e * 4,
+                Some(stream),
+            )?;
             if want_logits {
                 let logits = logits_dev.to_vec(Some(stream))?;
+                let hidden = unsafe {
+                    std::slice::from_raw_parts(self.hidden_pinned.as_ptr() as *const f32, e)
+                }
+                .to_vec();
                 let mut best = 0usize;
                 for (i, &v) in logits.iter().enumerate() {
                     if v > logits[best] {
@@ -1260,11 +1274,32 @@ impl NanoMtpModel {
                 (hidden, Some(logits), Some(best as u32))
             } else {
                 gpu::argmax_f32(&logits_dev, &mut self.next_idx_dev, Some(stream))?;
-                let ids = self.next_idx_dev.to_vec(Some(stream))?;
-                (hidden, None, Some(ids[0] as u32))
+                gpu::memcpy_d2h_async(
+                    self.next_idx_pinned.as_mut_ptr() as *mut c_void,
+                    self.next_idx_dev.device_ptr(),
+                    4,
+                    Some(stream),
+                )?;
+                stream.sync()?;
+                let hidden = unsafe {
+                    std::slice::from_raw_parts(self.hidden_pinned.as_ptr() as *const f32, e)
+                }
+                .to_vec();
+                let next_id = unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) } as u32;
+                (hidden, None, Some(next_id))
             }
         } else {
-            let hidden = h_out.to_vec(Some(stream))?;
+            gpu::memcpy_d2h_async(
+                self.hidden_pinned.as_mut_ptr() as *mut c_void,
+                h_out.device_ptr(),
+                e * 4,
+                Some(stream),
+            )?;
+            stream.sync()?;
+            let hidden = unsafe {
+                std::slice::from_raw_parts(self.hidden_pinned.as_ptr() as *const f32, e)
+            }
+            .to_vec();
             (hidden, None, None)
         };
         Ok(MtpStep {

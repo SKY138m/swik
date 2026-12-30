@@ -4675,6 +4675,26 @@ pub fn add_inplace_f32(
     if src.len() != n {
         return Err("add_inplace_f32 length mismatch".into());
     }
+    add_inplace_prefix_f32(dst, src, n, stream)
+}
+
+/// Residual addition over the first `n` elements: `dst[i] += src[i]`.
+pub fn add_inplace_prefix_f32(
+    dst: &mut DeviceBuf<f32>,
+    src: &DeviceBuf<f32>,
+    n: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if dst.len() < n || src.len() < n {
+        return Err(format!(
+            "add_inplace_prefix_f32 length mismatch: dst={} src={} need={n}",
+            dst.len(),
+            src.len()
+        ));
+    }
+    if n == 0 {
+        return Ok(());
+    }
     check_hip(
         unsafe {
             ffi::my_hip_add_inplace_f32(

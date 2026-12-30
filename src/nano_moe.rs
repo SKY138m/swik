@@ -432,6 +432,7 @@ struct VerifyRuntime {
     /// metadata, [6..11] miss metadata.
     meta_pinned: HostPinnedBuf,
     router_done: GpuEvent,
+    ram_copy_done: GpuEvent,
     copy_done: GpuEvent,
     pending_router: Option<(usize, usize)>,
     seq_idx_dev: DeviceBuf<u32>,
@@ -447,21 +448,47 @@ struct VerifyRuntime {
     miss_item_slot_dev: DeviceBuf<u32>,
     miss_ptrs_pinned: HostPinnedBuf,
     miss_ptrs_dev: DeviceBuf<u64>,
+    ssd_group_ids_dev: DeviceBuf<u32>,
+    ssd_group_offs_dev: DeviceBuf<u32>,
+    ssd_group_counts_dev: DeviceBuf<u32>,
+    ssd_item_token_dev: DeviceBuf<u32>,
+    ssd_item_slot_dev: DeviceBuf<u32>,
+    ssd_ptrs_pinned: HostPinnedBuf,
+    ssd_ptrs_dev: DeviceBuf<u64>,
     scratch_slots: Option<DeviceBuf<u8>>,
     scratch_stride: usize,
     scratch_cap: usize,
     scratch_init: bool,
     weights_dev: DeviceBuf<f32>,
+    latent_dev: DeviceBuf<f32>,
+    q8_latent_dev: DeviceBuf<u8>,
+    down_out_dev: DeviceBuf<f32>,
+    hit_up_dev: DeviceBuf<f32>,
+    hit_q8_dev: DeviceBuf<u8>,
+    miss_up_dev: DeviceBuf<f32>,
+    miss_q8_dev: DeviceBuf<u8>,
+    routed_result_dev: DeviceBuf<f32>,
+    routed_norm_out_dev: DeviceBuf<f32>,
+    latent_up_out_dev: DeviceBuf<f32>,
+    prof_router_wait_s: f64,
+    prof_ensure_host_s: f64,
+    prof_miss_groups: u64,
+    prof_miss_items: u64,
 }
 
 impl VerifyRuntime {
     fn new(
+        n_embd: usize,
         n_expert: usize,
         used: usize,
+        d: usize,
+        max_f: usize,
         scratch_stride: usize,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let verify_cap = 8 * used;
+        let up_blocks = d / 256;
+        let max_down_blocks = max_f / 256;
         let seq_idx: Vec<u32> = (0..verify_cap as u32).collect();
         Ok(Self {
             router_sel_dev: DeviceBuf::<f32>::alloc(8 * n_expert)?,
@@ -470,8 +497,9 @@ impl VerifyRuntime {
             topk_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
             topk_ids_pinned: HostPinnedBuf::alloc(verify_cap * 4, false)?,
             topk_probs_pinned: HostPinnedBuf::alloc(verify_cap * 4, false)?,
-            meta_pinned: HostPinnedBuf::alloc(11 * verify_cap * 4, false)?,
+            meta_pinned: HostPinnedBuf::alloc(16 * verify_cap * 4, false)?,
             router_done: GpuEvent::new()?,
+            ram_copy_done: GpuEvent::new()?,
             copy_done: GpuEvent::new()?,
             pending_router: None,
             seq_idx_dev: gpu::upload_slice_pinned(&seq_idx, Some(stream))?,
@@ -487,11 +515,36 @@ impl VerifyRuntime {
             miss_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
             miss_ptrs_pinned: HostPinnedBuf::alloc(verify_cap * 8, false)?,
             miss_ptrs_dev: DeviceBuf::<u64>::alloc(verify_cap)?,
+            ssd_group_ids_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            ssd_group_offs_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            ssd_group_counts_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            ssd_item_token_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            ssd_item_slot_dev: DeviceBuf::<u32>::alloc(verify_cap)?,
+            ssd_ptrs_pinned: HostPinnedBuf::alloc(verify_cap * 8, false)?,
+            ssd_ptrs_dev: DeviceBuf::<u64>::alloc(verify_cap)?,
             scratch_slots: None,
             scratch_stride,
             scratch_cap: 0,
             scratch_init: false,
             weights_dev: DeviceBuf::<f32>::alloc(verify_cap)?,
+            latent_dev: DeviceBuf::<f32>::alloc(8 * d)?,
+            q8_latent_dev: DeviceBuf::<u8>::alloc(8 * up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?,
+            down_out_dev: DeviceBuf::<f32>::alloc(verify_cap * d)?,
+            hit_up_dev: DeviceBuf::<f32>::alloc(verify_cap * max_f)?,
+            hit_q8_dev: DeviceBuf::<u8>::alloc(
+                verify_cap * max_down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
+            )?,
+            miss_up_dev: DeviceBuf::<f32>::alloc(verify_cap * max_f)?,
+            miss_q8_dev: DeviceBuf::<u8>::alloc(
+                verify_cap * max_down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
+            )?,
+            routed_result_dev: DeviceBuf::<f32>::alloc(8 * d)?,
+            routed_norm_out_dev: DeviceBuf::<f32>::alloc(8 * d)?,
+            latent_up_out_dev: DeviceBuf::<f32>::alloc(8 * n_embd)?,
+            prof_router_wait_s: 0.0,
+            prof_ensure_host_s: 0.0,
+            prof_miss_groups: 0,
+            prof_miss_items: 0,
         })
     }
 }
@@ -2580,6 +2633,22 @@ impl NanoMoeModel {
         Ok(out)
     }
 
+    /// Cumulative speculative-verify host profiling counters (router event
+    /// wait, `ensure_experts_verify_*` host time, miss groups, miss items).
+    pub fn verify_prof_stats(&self) -> (f64, f64, u64, u64) {
+        self.verify
+            .as_ref()
+            .map(|v| {
+                (
+                    v.prof_router_wait_s,
+                    v.prof_ensure_host_s,
+                    v.prof_miss_groups,
+                    v.prof_miss_items,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0, 0))
+    }
+
     /// Drain the shared router/copy stream used by speculative verification.
     /// Called on verify error cleanup before discarding deferred observations.
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
@@ -2616,9 +2685,13 @@ impl NanoMoeModel {
             ));
         }
         if self.verify.is_none() {
+            let max_f = self.cfg.n_ff_exp.iter().copied().max().unwrap_or(256).max(256);
             self.verify = Some(VerifyRuntime::new(
+                n_embd,
                 n_expert,
                 used,
+                self.cfg.moe_latent_size,
+                max_f,
                 self.verify_scratch_stride,
                 stream,
             )?);
@@ -2738,23 +2811,21 @@ impl NanoMoeModel {
         // Overlap independent GPU work (shared expert + latent_down + Q8_K
         // quantization) with CPU router wait, grouping, and warehouse loads.
         let mut out = gpu.shared_expert(layer, x_shared, tokens, true, stream)?;
-        let mut q8_latent =
-            DeviceBuf::<u8>::alloc(tokens * up_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
         {
             let l = self.layers[layer].as_ref().unwrap();
-            let mut latent = DeviceBuf::<f32>::alloc(tokens * d)?;
+            let v = self.verify.as_mut().unwrap();
             quant_matmul_q8_1_consistent(
                 routed,
                 &l.latent_down,
-                &mut latent,
+                &mut v.latent_dev,
                 tokens,
                 d,
                 n_embd,
                 stream,
             )?;
             gpu::nano_moe_quantize_q8k_warp_f32(
-                &latent,
-                &mut q8_latent,
+                &v.latent_dev,
+                &mut v.q8_latent_dev,
                 tokens * up_blocks,
                 Some(stream),
             )?;
@@ -2770,6 +2841,7 @@ impl NanoMoeModel {
             let v = self.verify.as_mut().unwrap();
             v.pending_router = None;
             v.router_done.synchronize()?;
+            v.prof_router_wait_s += t_rwait.elapsed().as_secs_f64();
         }
         if measure {
             tm.router_s += t_rwait.elapsed().as_secs_f64();
@@ -2834,10 +2906,6 @@ impl NanoMoeModel {
                 Some(stream),
             )?;
         }
-
-        let mut down_out = DeviceBuf::<f32>::alloc(total_items * d)?;
-        let mut hit_up_keep: Option<DeviceBuf<f32>> = None;
-        let mut hit_q8_keep: Option<DeviceBuf<u8>> = None;
 
         // 2. Launch already-resident hit experts on `stream` immediately,
         //    overlapping with warehouse miss loads on `router_stream`.
@@ -2909,17 +2977,16 @@ impl NanoMoeModel {
 
             let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
             let l = self.layers[layer].as_ref().unwrap();
-            let v = self.verify.as_ref().unwrap();
-            let mut hit_up = DeviceBuf::<f32>::alloc(n_hit_items * f)?;
+            let v = self.verify.as_mut().unwrap();
             gpu::nano_moe_expert_dot_grouped_f32(
-                &q8_latent,
+                &v.q8_latent_dev,
                 table_dev,
                 &v.hit_group_ids_dev,
                 &v.hit_group_offs_dev,
                 &v.hit_group_counts_dev,
                 &v.hit_item_token_dev,
                 &v.seq_idx_dev,
-                &mut hit_up,
+                &mut v.hit_up_dev,
                 n_hit_groups,
                 n_hit_items,
                 f,
@@ -2930,24 +2997,21 @@ impl NanoMoeModel {
                 n_expert,
                 Some(stream),
             )?;
-            let mut hit_q8 = DeviceBuf::<u8>::alloc(
-                n_hit_items * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
-            )?;
             gpu::nano_moe_relu_sqr_q8k_warp_f32(
-                &hit_up,
-                &mut hit_q8,
+                &v.hit_up_dev,
+                &mut v.hit_q8_dev,
                 n_hit_items * down_blocks,
                 Some(stream),
             )?;
             gpu::nano_moe_expert_dot_grouped_f32(
-                &hit_q8,
+                &v.hit_q8_dev,
                 table_dev,
                 &v.hit_group_ids_dev,
                 &v.hit_group_offs_dev,
                 &v.hit_group_counts_dev,
                 &v.seq_idx_dev,
                 &v.hit_item_slot_dev,
-                &mut down_out,
+                &mut v.down_out_dev,
                 n_hit_groups,
                 n_hit_items,
                 d,
@@ -2958,8 +3022,6 @@ impl NanoMoeModel {
                 n_expert,
                 Some(stream),
             )?;
-            hit_up_keep = Some(hit_up);
-            hit_q8_keep = Some(hit_q8);
         }
 
         // Lazily allocate a small shared VRAM scratch pool (40 slots, ~77 MiB,
@@ -2986,61 +3048,225 @@ impl NanoMoeModel {
             }
         }
 
-        // 3. Make miss experts available on `router_stream` (now idle after
-        //    `router_done`) while recording exact per-token deferred
-        //    observations.
+        // 3. Pipelined miss loading on `router_stream` (idle after
+        //    `router_done`): when scratch is available, split misses into
+        //    RAM-resident misses and SSD misses so GPU executes `ram_miss`
+        //    while CPU performs parallel NVMe reads for `ssd_miss`.
         let t_copy = Instant::now();
         let n_miss_groups = miss.group_expert_ids.len();
-        let scratch_ptrs: Option<Vec<u64>> = {
+        let use_scratch = {
             let v = self.verify.as_ref().unwrap();
-            let ids: &[u32] = unsafe {
-                std::slice::from_raw_parts(
-                    v.topk_ids_pinned.as_ptr() as *const u32,
-                    total_items,
+            n_miss_groups <= v.scratch_cap && v.scratch_slots.is_some()
+        };
+        if use_scratch {
+            let (ram_miss, ssd_miss) = split_verify_subset_by_residency(&miss, |eid| {
+                self.warehouse
+                    .is_ram_or_vram_resident(layer as u32, eid)
+                    .unwrap_or(false)
+            });
+            let (scratch_base, scratch_stride, scratch_cap) = {
+                let v = self.verify.as_ref().unwrap();
+                (
+                    v.scratch_slots.as_ref().unwrap().device_ptr() as u64,
+                    v.scratch_stride,
+                    v.scratch_cap,
                 )
             };
-            let per_token_slices: Vec<&[u32]> = (0..tokens)
-                .map(|t| &ids[t * used..(t + 1) * used])
+            let ram_entries: Vec<(u32, bool)> = (0..ram_miss.group_expert_ids.len())
+                .map(|g| {
+                    let eid = ram_miss.group_expert_ids[g];
+                    let off = ram_miss.group_offsets[g] as usize;
+                    (eid, ram_miss.item_token[off] == 0)
+                })
                 .collect();
-            let use_scratch = n_miss_groups <= v.scratch_cap && v.scratch_slots.is_some();
-            if use_scratch {
-                let scratch_base = v.scratch_slots.as_ref().unwrap().device_ptr() as u64;
-                let scratch_stride = v.scratch_stride;
-                let scratch_cap = v.scratch_cap;
-                let miss_entries: Vec<(u32, bool)> = (0..n_miss_groups)
-                    .map(|g| {
-                        let eid = miss.group_expert_ids[g];
-                        let off = miss.group_offsets[g] as usize;
-                        // `item_token` is sorted by `(eid, slot)`, so token 0
-                        // is always first if selected by accepted token 0.
-                        let promote_ok = miss.item_token[off] == 0;
-                        (eid, promote_ok)
-                    })
+            let ssd_entries: Vec<(u32, bool)> = (0..ssd_miss.group_expert_ids.len())
+                .map(|g| {
+                    let eid = ssd_miss.group_expert_ids[g];
+                    let off = ssd_miss.group_offsets[g] as usize;
+                    (eid, ssd_miss.item_token[off] == 0)
+                })
+                .collect();
+
+            // Pass 1: record deferred observations and enqueue RAM-miss H2D DMAs.
+            let t_ram = Instant::now();
+            let (ram_ptrs, scratch_used) = {
+                let v = self.verify.as_ref().unwrap();
+                let ids: &[u32] = unsafe {
+                    std::slice::from_raw_parts(
+                        v.topk_ids_pinned.as_ptr() as *const u32,
+                        total_items,
+                    )
+                };
+                let per_token_slices: Vec<&[u32]> = (0..tokens)
+                    .map(|t| &ids[t * used..(t + 1) * used])
                     .collect();
-                let ptrs = self.warehouse.ensure_experts_verify_scratch(
+                self.warehouse.ensure_experts_verify_ram(
                     layer as u32,
                     &groups.group_expert_ids,
                     &per_token_slices,
-                    &miss_entries,
+                    &ram_entries,
                     scratch_base,
                     scratch_stride,
                     scratch_cap,
                     Some(&self.router_stream),
-                )?;
-                Some(ptrs)
-            } else {
-                self.warehouse.ensure_experts_verify_batch(
-                    layer as u32,
-                    &groups.group_expert_ids,
-                    &per_token_slices,
-                    Some(&self.router_stream),
-                )?;
-                None
-            }
-        };
+                )?
+            };
+            let ram_host_s = t_ram.elapsed().as_secs_f64();
 
-        if !miss.group_expert_ids.is_empty() {
+            // Launch RAM-miss GPU compute IMMEDIATELY on `stream` before Pass 2
+            // starts NVMe `pread`s, so GPU overlaps `hit + ram_miss` with SSD I/O.
+            if !ram_miss.group_expert_ids.is_empty() {
+                let n_rg = ram_miss.group_expert_ids.len();
+                let n_ri = ram_miss.item_token.len();
+                let l = self.layers[layer].as_ref().unwrap();
+                let v = self.verify.as_mut().unwrap();
+                v.ram_copy_done.record(Some(&self.router_stream))?;
+                if measure && ssd_miss.group_expert_ids.is_empty() {
+                    v.ram_copy_done.synchronize()?;
+                    tm.copy_s += t_copy.elapsed().as_secs_f64();
+                }
+                v.ram_copy_done.wait_on_stream(stream)?;
+
+                let meta_base = v.meta_pinned.as_mut_ptr();
+                let meta_ptr = v.meta_pinned.as_ptr();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ram_miss.group_expert_ids.as_ptr() as *const u8,
+                        meta_base.add(6 * stride_bytes),
+                        n_rg * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ram_miss.group_offsets.as_ptr() as *const u8,
+                        meta_base.add(7 * stride_bytes),
+                        n_rg * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ram_miss.group_counts.as_ptr() as *const u8,
+                        meta_base.add(8 * stride_bytes),
+                        n_rg * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ram_miss.item_token.as_ptr() as *const u8,
+                        meta_base.add(9 * stride_bytes),
+                        n_ri * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ram_miss.item_out_slot.as_ptr() as *const u8,
+                        meta_base.add(10 * stride_bytes),
+                        n_ri * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ram_ptrs.as_ptr() as *const u8,
+                        v.miss_ptrs_pinned.as_mut_ptr(),
+                        n_rg * 8,
+                    );
+                }
+                gpu::memcpy_h2d_async(
+                    v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
+                    n_rg * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
+                    n_rg * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
+                    n_rg * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
+                    n_ri * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
+                    n_ri * 4,
+                    Some(stream),
+                )?;
+                gpu::memcpy_h2d_async(
+                    v.miss_ptrs_dev.device_ptr_mut() as *mut c_void,
+                    v.miss_ptrs_pinned.as_ptr() as *const c_void,
+                    n_rg * 8,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.q8_latent_dev,
+                    &v.miss_ptrs_dev,
+                    &v.seq_idx_dev,
+                    &v.miss_group_offs_dev,
+                    &v.miss_group_counts_dev,
+                    &v.miss_item_token_dev,
+                    &v.seq_idx_dev,
+                    &mut v.miss_up_dev,
+                    n_rg,
+                    n_ri,
+                    f,
+                    up_blocks,
+                    l.up_dtype.to_u32(),
+                    l.up_dtype.type_size_bytes(),
+                    0,
+                    verify_cap,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                    &v.miss_up_dev,
+                    &mut v.miss_q8_dev,
+                    n_ri * down_blocks,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.miss_q8_dev,
+                    &v.miss_ptrs_dev,
+                    &v.seq_idx_dev,
+                    &v.miss_group_offs_dev,
+                    &v.miss_group_counts_dev,
+                    &v.seq_idx_dev,
+                    &v.miss_item_slot_dev,
+                    &mut v.down_out_dev,
+                    n_rg,
+                    n_ri,
+                    d,
+                    down_blocks,
+                    l.down_dtype.to_u32(),
+                    l.down_dtype.type_size_bytes(),
+                    l.down_offset,
+                    verify_cap,
+                    Some(stream),
+                )?;
+            }
+
+            // Pass 2: parallel NVMe reads + SSD H2D while GPU computes hit + ram_miss.
+            let t_ssd = Instant::now();
+            let ssd_ptrs = self.warehouse.ensure_experts_verify_ssd(
+                layer as u32,
+                &groups.group_expert_ids,
+                &ssd_entries,
+                scratch_base,
+                scratch_stride,
+                scratch_cap,
+                scratch_used,
+                Some(&self.router_stream),
+            )?;
+            let ssd_host_s = t_ssd.elapsed().as_secs_f64();
             {
+                let v = self.verify.as_mut().unwrap();
+                v.prof_ensure_host_s += ram_host_s + ssd_host_s;
+                v.prof_miss_groups += n_miss_groups as u64;
+                v.prof_miss_items += miss.item_token.len() as u64;
+            }
+
+            if !ssd_miss.group_expert_ids.is_empty() {
+                let n_sg = ssd_miss.group_expert_ids.len();
+                let n_si = ssd_miss.item_token.len();
+                let l = self.layers[layer].as_ref().unwrap();
                 let v = self.verify.as_mut().unwrap();
                 v.copy_done.record(Some(&self.router_stream))?;
                 if measure {
@@ -3049,184 +3275,308 @@ impl NanoMoeModel {
                 }
                 v.copy_done.wait_on_stream(stream)?;
 
-                let n_miss_items = miss.item_token.len();
                 let meta_base = v.meta_pinned.as_mut_ptr();
                 let meta_ptr = v.meta_pinned.as_ptr();
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        miss.group_expert_ids.as_ptr() as *const u8,
-                        meta_base.add(6 * stride_bytes),
-                        n_miss_groups * 4,
+                        ssd_miss.group_expert_ids.as_ptr() as *const u8,
+                        meta_base.add(11 * stride_bytes),
+                        n_sg * 4,
                     );
                     std::ptr::copy_nonoverlapping(
-                        miss.group_offsets.as_ptr() as *const u8,
-                        meta_base.add(7 * stride_bytes),
-                        n_miss_groups * 4,
+                        ssd_miss.group_offsets.as_ptr() as *const u8,
+                        meta_base.add(12 * stride_bytes),
+                        n_sg * 4,
                     );
                     std::ptr::copy_nonoverlapping(
-                        miss.group_counts.as_ptr() as *const u8,
-                        meta_base.add(8 * stride_bytes),
-                        n_miss_groups * 4,
+                        ssd_miss.group_counts.as_ptr() as *const u8,
+                        meta_base.add(13 * stride_bytes),
+                        n_sg * 4,
                     );
                     std::ptr::copy_nonoverlapping(
-                        miss.item_token.as_ptr() as *const u8,
-                        meta_base.add(9 * stride_bytes),
-                        n_miss_items * 4,
+                        ssd_miss.item_token.as_ptr() as *const u8,
+                        meta_base.add(14 * stride_bytes),
+                        n_si * 4,
                     );
                     std::ptr::copy_nonoverlapping(
-                        miss.item_out_slot.as_ptr() as *const u8,
-                        meta_base.add(10 * stride_bytes),
-                        n_miss_items * 4,
+                        ssd_miss.item_out_slot.as_ptr() as *const u8,
+                        meta_base.add(15 * stride_bytes),
+                        n_si * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ssd_ptrs.as_ptr() as *const u8,
+                        v.ssd_ptrs_pinned.as_mut_ptr(),
+                        n_sg * 8,
                     );
                 }
                 gpu::memcpy_h2d_async(
-                    v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
-                    n_miss_groups * 4,
+                    v.ssd_group_ids_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(11 * stride_bytes) } as *const c_void,
+                    n_sg * 4,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
-                    v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
-                    n_miss_groups * 4,
+                    v.ssd_group_offs_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(12 * stride_bytes) } as *const c_void,
+                    n_sg * 4,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
-                    v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
-                    n_miss_groups * 4,
+                    v.ssd_group_counts_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(13 * stride_bytes) } as *const c_void,
+                    n_sg * 4,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
-                    v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
-                    n_miss_items * 4,
+                    v.ssd_item_token_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(14 * stride_bytes) } as *const c_void,
+                    n_si * 4,
                     Some(stream),
                 )?;
                 gpu::memcpy_h2d_async(
-                    v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
-                    unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
-                    n_miss_items * 4,
+                    v.ssd_item_slot_dev.device_ptr_mut() as *mut c_void,
+                    unsafe { meta_ptr.add(15 * stride_bytes) } as *const c_void,
+                    n_si * 4,
                     Some(stream),
                 )?;
-                if let Some(ptrs) = scratch_ptrs.as_ref() {
+                gpu::memcpy_h2d_async(
+                    v.ssd_ptrs_dev.device_ptr_mut() as *mut c_void,
+                    v.ssd_ptrs_pinned.as_ptr() as *const c_void,
+                    n_sg * 8,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.q8_latent_dev,
+                    &v.ssd_ptrs_dev,
+                    &v.seq_idx_dev,
+                    &v.ssd_group_offs_dev,
+                    &v.ssd_group_counts_dev,
+                    &v.ssd_item_token_dev,
+                    &v.seq_idx_dev,
+                    &mut v.miss_up_dev,
+                    n_sg,
+                    n_si,
+                    f,
+                    up_blocks,
+                    l.up_dtype.to_u32(),
+                    l.up_dtype.type_size_bytes(),
+                    0,
+                    verify_cap,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                    &v.miss_up_dev,
+                    &mut v.miss_q8_dev,
+                    n_si * down_blocks,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.miss_q8_dev,
+                    &v.ssd_ptrs_dev,
+                    &v.seq_idx_dev,
+                    &v.ssd_group_offs_dev,
+                    &v.ssd_group_counts_dev,
+                    &v.seq_idx_dev,
+                    &v.ssd_item_slot_dev,
+                    &mut v.down_out_dev,
+                    n_sg,
+                    n_si,
+                    d,
+                    down_blocks,
+                    l.down_dtype.to_u32(),
+                    l.down_dtype.type_size_bytes(),
+                    l.down_offset,
+                    verify_cap,
+                    Some(stream),
+                )?;
+            }
+        } else {
+            {
+                let v = self.verify.as_ref().unwrap();
+                let ids: &[u32] = unsafe {
+                    std::slice::from_raw_parts(
+                        v.topk_ids_pinned.as_ptr() as *const u32,
+                        total_items,
+                    )
+                };
+                let per_token_slices: Vec<&[u32]> = (0..tokens)
+                    .map(|t| &ids[t * used..(t + 1) * used])
+                    .collect();
+                self.warehouse.ensure_experts_verify_batch(
+                    layer as u32,
+                    &groups.group_expert_ids,
+                    &per_token_slices,
+                    Some(&self.router_stream),
+                )?;
+            }
+            {
+                let v = self.verify.as_mut().unwrap();
+                v.prof_ensure_host_s += t_copy.elapsed().as_secs_f64();
+                v.prof_miss_groups += n_miss_groups as u64;
+                v.prof_miss_items += miss.item_token.len() as u64;
+            }
+            if !miss.group_expert_ids.is_empty() {
+                {
+                    let v = self.verify.as_mut().unwrap();
+                    v.copy_done.record(Some(&self.router_stream))?;
+                    if measure {
+                        v.copy_done.synchronize()?;
+                        tm.copy_s += t_copy.elapsed().as_secs_f64();
+                    }
+                    v.copy_done.wait_on_stream(stream)?;
+
+                    let n_miss_items = miss.item_token.len();
+                    let meta_base = v.meta_pinned.as_mut_ptr();
+                    let meta_ptr = v.meta_pinned.as_ptr();
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            ptrs.as_ptr() as *const u8,
-                            v.miss_ptrs_pinned.as_mut_ptr(),
-                            n_miss_groups * 8,
+                            miss.group_expert_ids.as_ptr() as *const u8,
+                            meta_base.add(6 * stride_bytes),
+                            n_miss_groups * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            miss.group_offsets.as_ptr() as *const u8,
+                            meta_base.add(7 * stride_bytes),
+                            n_miss_groups * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            miss.group_counts.as_ptr() as *const u8,
+                            meta_base.add(8 * stride_bytes),
+                            n_miss_groups * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            miss.item_token.as_ptr() as *const u8,
+                            meta_base.add(9 * stride_bytes),
+                            n_miss_items * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            miss.item_out_slot.as_ptr() as *const u8,
+                            meta_base.add(10 * stride_bytes),
+                            n_miss_items * 4,
                         );
                     }
                     gpu::memcpy_h2d_async(
-                        v.miss_ptrs_dev.device_ptr_mut() as *mut c_void,
-                        v.miss_ptrs_pinned.as_ptr() as *const c_void,
-                        n_miss_groups * 8,
+                        v.miss_group_ids_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { meta_ptr.add(6 * stride_bytes) } as *const c_void,
+                        n_miss_groups * 4,
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        v.miss_group_offs_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { meta_ptr.add(7 * stride_bytes) } as *const c_void,
+                        n_miss_groups * 4,
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        v.miss_group_counts_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { meta_ptr.add(8 * stride_bytes) } as *const c_void,
+                        n_miss_groups * 4,
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        v.miss_item_token_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { meta_ptr.add(9 * stride_bytes) } as *const c_void,
+                        n_miss_items * 4,
+                        Some(stream),
+                    )?;
+                    gpu::memcpy_h2d_async(
+                        v.miss_item_slot_dev.device_ptr_mut() as *mut c_void,
+                        unsafe { meta_ptr.add(10 * stride_bytes) } as *const c_void,
+                        n_miss_items * 4,
                         Some(stream),
                     )?;
                 }
-            }
 
-            let n_miss_items = miss.item_token.len();
-            let l = self.layers[layer].as_ref().unwrap();
-            let v = self.verify.as_ref().unwrap();
-            let (miss_table, miss_gids, miss_table_len) = if scratch_ptrs.is_some() {
-                (&v.miss_ptrs_dev, &v.seq_idx_dev, verify_cap)
-            } else {
-                (
-                    self.warehouse.layer_table_dev(layer as u32)?,
+                let n_miss_items = miss.item_token.len();
+                let l = self.layers[layer].as_ref().unwrap();
+                let v = self.verify.as_mut().unwrap();
+                let table_dev = self.warehouse.layer_table_dev(layer as u32)?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.q8_latent_dev,
+                    table_dev,
                     &v.miss_group_ids_dev,
+                    &v.miss_group_offs_dev,
+                    &v.miss_group_counts_dev,
+                    &v.miss_item_token_dev,
+                    &v.seq_idx_dev,
+                    &mut v.miss_up_dev,
+                    n_miss_groups,
+                    n_miss_items,
+                    f,
+                    up_blocks,
+                    l.up_dtype.to_u32(),
+                    l.up_dtype.type_size_bytes(),
+                    0,
                     n_expert,
-                )
-            };
-            let mut miss_up = DeviceBuf::<f32>::alloc(n_miss_items * f)?;
-            gpu::nano_moe_expert_dot_grouped_f32(
-                &q8_latent,
-                miss_table,
-                miss_gids,
-                &v.miss_group_offs_dev,
-                &v.miss_group_counts_dev,
-                &v.miss_item_token_dev,
-                &v.seq_idx_dev,
-                &mut miss_up,
-                n_miss_groups,
-                n_miss_items,
-                f,
-                up_blocks,
-                l.up_dtype.to_u32(),
-                l.up_dtype.type_size_bytes(),
-                0,
-                miss_table_len,
-                Some(stream),
-            )?;
-            let mut miss_q8 = DeviceBuf::<u8>::alloc(
-                n_miss_items * down_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES,
-            )?;
-            gpu::nano_moe_relu_sqr_q8k_warp_f32(
-                &miss_up,
-                &mut miss_q8,
-                n_miss_items * down_blocks,
-                Some(stream),
-            )?;
-            gpu::nano_moe_expert_dot_grouped_f32(
-                &miss_q8,
-                miss_table,
-                miss_gids,
-                &v.miss_group_offs_dev,
-                &v.miss_group_counts_dev,
-                &v.seq_idx_dev,
-                &v.miss_item_slot_dev,
-                &mut down_out,
-                n_miss_groups,
-                n_miss_items,
-                d,
-                down_blocks,
-                l.down_dtype.to_u32(),
-                l.down_dtype.type_size_bytes(),
-                l.down_offset,
-                miss_table_len,
-                Some(stream),
-            )?;
+                    Some(stream),
+                )?;
+                gpu::nano_moe_relu_sqr_q8k_warp_f32(
+                    &v.miss_up_dev,
+                    &mut v.miss_q8_dev,
+                    n_miss_items * down_blocks,
+                    Some(stream),
+                )?;
+                gpu::nano_moe_expert_dot_grouped_f32(
+                    &v.miss_q8_dev,
+                    table_dev,
+                    &v.miss_group_ids_dev,
+                    &v.miss_group_offs_dev,
+                    &v.miss_group_counts_dev,
+                    &v.seq_idx_dev,
+                    &v.miss_item_slot_dev,
+                    &mut v.down_out_dev,
+                    n_miss_groups,
+                    n_miss_items,
+                    d,
+                    down_blocks,
+                    l.down_dtype.to_u32(),
+                    l.down_dtype.type_size_bytes(),
+                    l.down_offset,
+                    n_expert,
+                    Some(stream),
+                )?;
+            }
         }
-        drop(hit_up_keep);
-        drop(hit_q8_keep);
 
         // 4. Batched combine + routed_norm + latent_up + residual add.
         {
             let l = self.layers[layer].as_ref().unwrap();
-            let v = self.verify.as_ref().unwrap();
-            let mut routed_result = DeviceBuf::<f32>::alloc(tokens * d)?;
+            let v = self.verify.as_mut().unwrap();
             gpu::nano_moe_combine_batch_f32(
-                &down_out,
+                &v.down_out_dev,
                 &v.weights_dev,
-                &mut routed_result,
+                &mut v.routed_result_dev,
                 tokens,
                 used,
                 d,
                 Some(stream),
             )?;
 
-            let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
             gpu::rms_norm_f32(
-                &routed_result,
+                &v.routed_result_dev,
                 &l.routed_norm,
-                &mut routed_norm_out,
+                &mut v.routed_norm_out_dev,
                 tokens,
                 d,
                 cfg.rms_eps,
                 Some(stream),
             )?;
 
-            let mut latent_up_out = DeviceBuf::<f32>::alloc(tokens * n_embd)?;
             quant_matmul_q8_1_consistent(
-                &routed_norm_out,
+                &v.routed_norm_out_dev,
                 &l.latent_up,
-                &mut latent_up_out,
+                &mut v.latent_up_out_dev,
                 tokens,
                 n_embd,
                 d,
                 stream,
             )?;
-            gpu::add_inplace_f32(&mut out, &latent_up_out, Some(stream))?;
+            gpu::add_inplace_prefix_f32(
+                &mut out,
+                &v.latent_up_out_dev,
+                tokens * n_embd,
+                Some(stream),
+            )?;
         }
 
         if measure {
@@ -3699,6 +4049,41 @@ struct VerifyGroupSubset {
     group_counts: Vec<u32>,
     item_token: Vec<u32>,
     item_out_slot: Vec<u32>,
+}
+
+fn split_verify_subset_by_residency<F: Fn(u32) -> bool>(
+    groups: &VerifyGroupSubset,
+    is_resident: F,
+) -> (VerifyGroupSubset, VerifyGroupSubset) {
+    let mut hit = VerifyGroupSubset {
+        group_expert_ids: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_offsets: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_counts: Vec::with_capacity(groups.group_expert_ids.len()),
+        item_token: Vec::with_capacity(groups.item_token.len()),
+        item_out_slot: Vec::with_capacity(groups.item_out_slot.len()),
+    };
+    let mut miss = VerifyGroupSubset {
+        group_expert_ids: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_offsets: Vec::with_capacity(groups.group_expert_ids.len()),
+        group_counts: Vec::with_capacity(groups.group_expert_ids.len()),
+        item_token: Vec::with_capacity(groups.item_token.len()),
+        item_out_slot: Vec::with_capacity(groups.item_out_slot.len()),
+    };
+    for g in 0..groups.group_expert_ids.len() {
+        let eid = groups.group_expert_ids[g];
+        let off = groups.group_offsets[g] as usize;
+        let cnt = groups.group_counts[g] as usize;
+        let dst = if is_resident(eid) { &mut hit } else { &mut miss };
+        let new_off = dst.item_token.len() as u32;
+        dst.group_expert_ids.push(eid);
+        dst.group_offsets.push(new_off);
+        dst.group_counts.push(cnt as u32);
+        dst.item_token
+            .extend_from_slice(&groups.item_token[off..off + cnt]);
+        dst.item_out_slot
+            .extend_from_slice(&groups.item_out_slot[off..off + cnt]);
+    }
+    (hit, miss)
 }
 
 fn split_verify_groups_by_residency<F: Fn(u32) -> bool>(

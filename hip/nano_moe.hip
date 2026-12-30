@@ -1222,10 +1222,166 @@ __global__ void __launch_bounds__(32) nano_moe_router_topk_from_scores_kernel(
 
 // Grouped, warp-coalesced, bitwise-exact Q8_K expert dot kernel for verify
 // batches (1..=8 tokens per unique expert).  1 warp = 1 output row, 8 warps =
+template <int32_t QT, int32_t BLK_BYTES>
+__device__ __forceinline__ void nano_moe_decode_iq_block(
+    const uint8_t* __restrict__ b,
+    int32_t ib32,
+    int32_t l,
+    const uint64_t* __restrict__ s_u64_lut,
+    const uint32_t* __restrict__ s_u32_lut,
+    float& d_w,
+    int32_t& w0,
+    int32_t& w1,
+    int32_t& ls,
+    int32_t& delta_iq1m
+) {
+    if constexpr (QT == kIQ2XXS) {
+        d_w = f16_bits_to_f32(rd_u16(b, 0));
+        const int32_t boff = 2 + 8 * ib32;
+        const uint32_t aux0 = rd_u32(b, boff);
+        const uint32_t aux1 = rd_u32(b, boff + 4);
+        ls = 2 * static_cast<int32_t>(aux1 >> 28) + 1;
+        const uint64_t g = s_u64_lut[(aux0 >> (8 * l)) & 0xffu];
+        iq_sign_pair_from_s7(
+            (aux1 >> (7 * l)) & 127u,
+            static_cast<uint32_t>(g),
+            static_cast<uint32_t>(g >> 32),
+            w0, w1);
+    } else if constexpr (QT == kIQ2XS) {
+        d_w = f16_bits_to_f32(rd_u16(b, 0));
+        const uint8_t sc = b[66 + ib32];
+        ls = (l < 2)
+            ? (2 * static_cast<int32_t>(sc & 15) + 1)
+            : (2 * static_cast<int32_t>(sc >> 4) + 1);
+        const uint16_t q = rd_u16(b, 2 + 2 * (4 * ib32 + l));
+        const uint64_t g = s_u64_lut[static_cast<uint32_t>(q & 511)];
+        iq_sign_pair_from_s7(
+            q >> 9,
+            static_cast<uint32_t>(g),
+            static_cast<uint32_t>(g >> 32),
+            w0, w1);
+    } else if constexpr (QT == kIQ2S) {
+        d_w = f16_bits_to_f32(rd_u16(b, 0));
+        const uint8_t sc = b[74 + ib32];
+        ls = (l < 2)
+            ? (1 + 2 * static_cast<int32_t>(sc & 15))
+            : (1 + 2 * static_cast<int32_t>(sc >> 4));
+        const uint8_t qh = b[66 + ib32];
+        const uint32_t gidx = static_cast<uint32_t>(b[2 + 4 * ib32 + l]) |
+            ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
+        const uint64_t g = s_u64_lut[gidx];
+        const uint32_t signs = b[34 + 4 * ib32 + l];
+        w0 = nano_moe_apply_sign4(static_cast<uint32_t>(g), signs & 15u);
+        w1 = nano_moe_apply_sign4(static_cast<uint32_t>(g >> 32), (signs >> 4) & 15u);
+    } else if constexpr (QT == kIQ3XXS) {
+        d_w = f16_bits_to_f32(rd_u16(b, 0));
+        const uint32_t aux = rd_u32(b, 66 + 4 * ib32);
+        ls = 2 * static_cast<int32_t>(aux >> 28) + 1;
+        const uint16_t qs2 = rd_u16(b, 2 + 8 * ib32 + 2 * l);
+        iq_sign_pair_from_s7(
+            (aux >> (7 * l)) & 127u,
+            s_u32_lut[qs2 & 0xffu],
+            s_u32_lut[qs2 >> 8],
+            w0, w1);
+    } else if constexpr (QT == kIQ3S) {
+        d_w = f16_bits_to_f32(rd_u16(b, 0));
+        const uint8_t sc = b[106 + (ib32 >> 1)];
+        ls = ((ib32 & 1) == 0)
+            ? (2 * static_cast<int32_t>(sc & 15) + 1)
+            : (2 * static_cast<int32_t>(sc >> 4) + 1);
+        const uint8_t qh = b[66 + ib32];
+        const int32_t qs_off = 2 + 8 * ib32;
+        const uint32_t signs = b[74 + 4 * ib32 + l];
+        const uint16_t qs2 = rd_u16(b, qs_off + 2 * l);
+        const uint32_t g1_idx = static_cast<uint32_t>(qs2 & 0xffu) |
+            ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u);
+        const uint32_t g2_idx = static_cast<uint32_t>(qs2 >> 8) |
+            ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u);
+        w0 = nano_moe_apply_sign4(s_u32_lut[g1_idx], signs & 15u);
+        w1 = nano_moe_apply_sign4(s_u32_lut[g2_idx], (signs >> 4) & 15u);
+    } else if constexpr (QT == kIQ1M) {
+        const uint16_t sc0 = rd_u16(b, 48);
+        const uint16_t sc1 = rd_u16(b, 50);
+        const uint16_t sc2 = rd_u16(b, 52);
+        const uint16_t sc3 = rd_u16(b, 54);
+        const uint16_t sc_arr[4] = { sc0, sc1, sc2, sc3 };
+        const uint16_t s16 = (sc0 >> 12) |
+            ((sc1 >> 8) & 0x00f0u) |
+            ((sc2 >> 4) & 0x0f00u) |
+            (sc3 & 0xf000u);
+        d_w = f16_bits_to_f32(s16);
+        const uint8_t qh_byte = b[32 + 2 * ib32 + (l >> 1)];
+        delta_iq1m = (qh_byte & ((l & 1) ? 0x80u : 0x08u)) ? -1 : 1;
+        const uint16_t gidx = static_cast<uint16_t>(b[4 * ib32 + l]) |
+            ((static_cast<uint16_t>(qh_byte) << (8 - 4 * (l & 1))) & 0x700u);
+        const uint64_t g = iq1s_grid[gidx];
+        w0 = static_cast<int32_t>(static_cast<uint32_t>(g));
+        w1 = static_cast<int32_t>(static_cast<uint32_t>(g >> 32));
+        const uint16_t scv = sc_arr[ib32 >> 1];
+        const int32_t sh = 6 * (ib32 & 1);
+        ls = (l < 2)
+            ? (2 * static_cast<int32_t>((scv >> sh) & 7) + 1)
+            : (2 * static_cast<int32_t>((scv >> (sh + 3)) & 7) + 1);
+    }
+}
+
+template <int32_t QT>
+__device__ __forceinline__ void nano_moe_accum_q8k_block(
+    const uint8_t* __restrict__ q8_blk,
+    int32_t q8_lane_off,
+    int32_t lane,
+    float d_w,
+    int32_t w0,
+    int32_t w1,
+    int32_t ls,
+    int32_t delta_iq1m,
+    float& acc
+) {
+    const int32_t* qp = reinterpret_cast<const int32_t*>(q8_blk + q8_lane_off);
+    const int32_t pq0 = qp[0];
+    const int32_t pq1 = qp[1];
+    const int32_t lsum1 = nano_moe_dot8_i8(w0, w1, pq0, pq1);
+    const int32_t b1 = nano_moe_warp_sum_i32(lsum1 * ls);
+    if constexpr (QT == kIQ1M) {
+        const int32_t lsum2 = nano_moe_sum8_i8(pq0, pq1);
+        const int32_t b2 = nano_moe_warp_sum_i32(lsum2 * delta_iq1m * ls);
+        if (lane == 0) {
+            const float dx = __uint_as_float(rd_u32(q8_blk, 0));
+            const float d = __fmul_rn(d_w, dx);
+            const float delta_sum = __fadd_rn(
+                static_cast<float>(b1),
+                nano_moe_mul_rn_sep(0.125f, static_cast<float>(b2))
+            );
+            const float blk = nano_moe_mul_rn_sep(d, delta_sum);
+            acc = __fadd_rn(acc, blk);
+        }
+    } else {
+        if (lane == 0) {
+            const float dx = __uint_as_float(rd_u32(q8_blk, 0));
+            const float d = __fmul_rn(d_w, dx);
+            const float blk = nano_moe_mul_rn_sep(d, static_cast<float>(b1));
+            acc = __fadd_rn(acc, blk);
+        }
+    }
+}
+
+template <int32_t QT>
+__device__ __forceinline__ float nano_moe_finalize_iq_scale(float v) {
+    if constexpr (QT == kIQ2XXS || QT == kIQ2XS || QT == kIQ2S) {
+        return __fmul_rn(v, 0.125f);
+    } else if constexpr (QT == kIQ3XXS) {
+        return __fmul_rn(v, 0.25f);
+    } else {
+        return v;
+    }
+}
+
 // 8 rows per workgroup; each unique expert's weight row is read once from VRAM
 // and dotted against all `count` tokens that selected it using exact int32
 // subblock sums and `nano_moe_mul_rn_sep` so outputs are bitwise identical to
 // `nano_moe_expert_dot_warp_kernel` without needing `-ffp-contract=off`.
+// Specialized for `count == 1` (zero local arrays -> zero scratch spills) and
+// compile-time unrolled `count <= 4` / `<= 8` so accumulators stay in VGPRs.
 template <int32_t QT, int32_t BLK_BYTES>
 __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
     const uint8_t* __restrict__ q8_blocks,
@@ -1280,18 +1436,11 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
         ? kMaxVerifyTokens
         : static_cast<int32_t>(count_u);
     const uint32_t off = group_offsets[group];
-    uint32_t q8_rows[kMaxVerifyTokens];
-    uint32_t out_slots[kMaxVerifyTokens];
-    for (int32_t c = 0; c < count; ++c) {
-        q8_rows[c] = item_q8_row[off + c];
-        out_slots[c] = item_out_slot[off + c];
-    }
-
     const uint64_t base = table[group_expert_ids[group]];
     if (base == 0) {
         if (lane == 0) {
             for (int32_t c = 0; c < count; ++c) {
-                out[static_cast<size_t>(out_slots[c]) * rows + row] = 0.0f;
+                out[static_cast<size_t>(item_out_slot[off + c]) * rows + row] = 0.0f;
             }
         }
         return;
@@ -1308,151 +1457,101 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
     const int32_t l = lane & 3;     // 0..3
     const int32_t q8_lane_off = 4 + lane * 8;
 
+    if (count == 1) {
+        const uint8_t* q8_row0 = q8_blocks +
+            static_cast<size_t>(item_q8_row[off]) * q8_row_stride;
+        const uint32_t out_slot0 = item_out_slot[off];
+        float acc0 = 0.0f;
+        for (int32_t ib = 0; ib < n_blocks; ++ib) {
+            const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
+            float d_w = 0.0f;
+            int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
+            nano_moe_decode_iq_block<QT, BLK_BYTES>(
+                b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
+            const uint8_t* q8_blk = q8_row0 +
+                static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
+            nano_moe_accum_q8k_block<QT>(
+                q8_blk, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc0);
+        }
+        if (lane == 0) {
+            out[static_cast<size_t>(out_slot0) * rows + row] =
+                nano_moe_finalize_iq_scale<QT>(acc0);
+        }
+        return;
+    }
+
+    if (count <= 4) {
+        const uint8_t* q8_p[4];
+        uint32_t out_slots[4];
+        float acc[4];
+        #pragma unroll
+        for (int32_t c = 0; c < 4; ++c) {
+            const int32_t idx = (c < count) ? c : 0;
+            q8_p[c] = q8_blocks +
+                static_cast<size_t>(item_q8_row[off + idx]) * q8_row_stride;
+            out_slots[c] = item_out_slot[off + idx];
+            acc[c] = 0.0f;
+        }
+        for (int32_t ib = 0; ib < n_blocks; ++ib) {
+            const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
+            float d_w = 0.0f;
+            int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
+            nano_moe_decode_iq_block<QT, BLK_BYTES>(
+                b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
+            const size_t blk_off = static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
+            #pragma unroll
+            for (int32_t c = 0; c < 4; ++c) {
+                if (c < count) {
+                    nano_moe_accum_q8k_block<QT>(
+                        q8_p[c] + blk_off, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc[c]);
+                }
+            }
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int32_t c = 0; c < 4; ++c) {
+                if (c < count) {
+                    out[static_cast<size_t>(out_slots[c]) * rows + row] =
+                        nano_moe_finalize_iq_scale<QT>(acc[c]);
+                }
+            }
+        }
+        return;
+    }
+
+    const uint8_t* q8_p[kMaxVerifyTokens];
+    uint32_t out_slots[kMaxVerifyTokens];
     float acc[kMaxVerifyTokens];
     #pragma unroll
     for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
+        const int32_t idx = (c < count) ? c : 0;
+        q8_p[c] = q8_blocks +
+            static_cast<size_t>(item_q8_row[off + idx]) * q8_row_stride;
+        out_slots[c] = item_out_slot[off + idx];
         acc[c] = 0.0f;
     }
-
     for (int32_t ib = 0; ib < n_blocks; ++ib) {
         const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
         float d_w = 0.0f;
-        int32_t w0 = 0;
-        int32_t w1 = 0;
-        int32_t ls = 1;
-        int32_t delta_iq1m = 0;
-
-        if constexpr (QT == kIQ2XXS) {
-            d_w = f16_bits_to_f32(rd_u16(b, 0));
-            const int32_t boff = 2 + 8 * ib32;
-            const uint32_t aux0 = rd_u32(b, boff);
-            const uint32_t aux1 = rd_u32(b, boff + 4);
-            ls = 2 * static_cast<int32_t>(aux1 >> 28) + 1;
-            const uint64_t g = s_u64_lut[(aux0 >> (8 * l)) & 0xffu];
-            iq_sign_pair_from_s7(
-                (aux1 >> (7 * l)) & 127u,
-                static_cast<uint32_t>(g),
-                static_cast<uint32_t>(g >> 32),
-                w0, w1);
-        } else if constexpr (QT == kIQ2XS) {
-            d_w = f16_bits_to_f32(rd_u16(b, 0));
-            const uint8_t sc = b[66 + ib32];
-            ls = (l < 2)
-                ? (2 * static_cast<int32_t>(sc & 15) + 1)
-                : (2 * static_cast<int32_t>(sc >> 4) + 1);
-            const uint16_t q = rd_u16(b, 2 + 2 * (4 * ib32 + l));
-            const uint64_t g = s_u64_lut[static_cast<uint32_t>(q & 511)];
-            iq_sign_pair_from_s7(
-                q >> 9,
-                static_cast<uint32_t>(g),
-                static_cast<uint32_t>(g >> 32),
-                w0, w1);
-        } else if constexpr (QT == kIQ2S) {
-            d_w = f16_bits_to_f32(rd_u16(b, 0));
-            const uint8_t sc = b[74 + ib32];
-            ls = (l < 2)
-                ? (1 + 2 * static_cast<int32_t>(sc & 15))
-                : (1 + 2 * static_cast<int32_t>(sc >> 4));
-            const uint8_t qh = b[66 + ib32];
-            const uint32_t gidx = static_cast<uint32_t>(b[2 + 4 * ib32 + l]) |
-                ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
-            const uint64_t g = s_u64_lut[gidx];
-            const uint32_t signs = b[34 + 4 * ib32 + l];
-            w0 = nano_moe_apply_sign4(static_cast<uint32_t>(g), signs & 15u);
-            w1 = nano_moe_apply_sign4(static_cast<uint32_t>(g >> 32), (signs >> 4) & 15u);
-        } else if constexpr (QT == kIQ3XXS) {
-            d_w = f16_bits_to_f32(rd_u16(b, 0));
-            const uint32_t aux = rd_u32(b, 66 + 4 * ib32);
-            ls = 2 * static_cast<int32_t>(aux >> 28) + 1;
-            const uint16_t qs2 = rd_u16(b, 2 + 8 * ib32 + 2 * l);
-            iq_sign_pair_from_s7(
-                (aux >> (7 * l)) & 127u,
-                s_u32_lut[qs2 & 0xffu],
-                s_u32_lut[qs2 >> 8],
-                w0, w1);
-        } else if constexpr (QT == kIQ3S) {
-            d_w = f16_bits_to_f32(rd_u16(b, 0));
-            const uint8_t sc = b[106 + (ib32 >> 1)];
-            ls = ((ib32 & 1) == 0)
-                ? (2 * static_cast<int32_t>(sc & 15) + 1)
-                : (2 * static_cast<int32_t>(sc >> 4) + 1);
-            const uint8_t qh = b[66 + ib32];
-            const int32_t qs_off = 2 + 8 * ib32;
-            const uint32_t signs = b[74 + 4 * ib32 + l];
-            const uint16_t qs2 = rd_u16(b, qs_off + 2 * l);
-            const uint32_t g1_idx = static_cast<uint32_t>(qs2 & 0xffu) |
-                ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u);
-            const uint32_t g2_idx = static_cast<uint32_t>(qs2 >> 8) |
-                ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u);
-            w0 = nano_moe_apply_sign4(s_u32_lut[g1_idx], signs & 15u);
-            w1 = nano_moe_apply_sign4(s_u32_lut[g2_idx], (signs >> 4) & 15u);
-        } else if constexpr (QT == kIQ1M) {
-            const uint16_t sc0 = rd_u16(b, 48);
-            const uint16_t sc1 = rd_u16(b, 50);
-            const uint16_t sc2 = rd_u16(b, 52);
-            const uint16_t sc3 = rd_u16(b, 54);
-            const uint16_t sc_arr[4] = { sc0, sc1, sc2, sc3 };
-            const uint16_t s16 = (sc0 >> 12) |
-                ((sc1 >> 8) & 0x00f0u) |
-                ((sc2 >> 4) & 0x0f00u) |
-                (sc3 & 0xf000u);
-            d_w = f16_bits_to_f32(s16);
-            const uint8_t qh_byte = b[32 + 2 * ib32 + (l >> 1)];
-            delta_iq1m = (qh_byte & ((l & 1) ? 0x80u : 0x08u)) ? -1 : 1;
-            const uint16_t gidx = static_cast<uint16_t>(b[4 * ib32 + l]) |
-                ((static_cast<uint16_t>(qh_byte) << (8 - 4 * (l & 1))) & 0x700u);
-            const uint64_t g = iq1s_grid[gidx];
-            w0 = static_cast<int32_t>(static_cast<uint32_t>(g));
-            w1 = static_cast<int32_t>(static_cast<uint32_t>(g >> 32));
-            const uint16_t scv = sc_arr[ib32 >> 1];
-            const int32_t sh = 6 * (ib32 & 1);
-            ls = (l < 2)
-                ? (2 * static_cast<int32_t>((scv >> sh) & 7) + 1)
-                : (2 * static_cast<int32_t>((scv >> (sh + 3)) & 7) + 1);
-        }
-
-        for (int32_t c = 0; c < count; ++c) {
-            const uint8_t* q8_blk = q8_blocks +
-                static_cast<size_t>(q8_rows[c]) * q8_row_stride +
-                static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
-            const int32_t* qp = reinterpret_cast<const int32_t*>(q8_blk + q8_lane_off);
-            const int32_t pq0 = qp[0];
-            const int32_t pq1 = qp[1];
-            const int32_t lsum1 = nano_moe_dot8_i8(w0, w1, pq0, pq1);
-            const int32_t b1 = nano_moe_warp_sum_i32(lsum1 * ls);
-            if constexpr (QT == kIQ1M) {
-                const int32_t lsum2 = nano_moe_sum8_i8(pq0, pq1);
-                const int32_t b2 = nano_moe_warp_sum_i32(lsum2 * delta_iq1m * ls);
-                if (lane == 0) {
-                    const float dx = __uint_as_float(rd_u32(q8_blk, 0));
-                    const float d = __fmul_rn(d_w, dx);
-                    const float delta_sum = __fadd_rn(
-                        static_cast<float>(b1),
-                        nano_moe_mul_rn_sep(0.125f, static_cast<float>(b2))
-                    );
-                    const float blk = nano_moe_mul_rn_sep(d, delta_sum);
-                    acc[c] = __fadd_rn(acc[c], blk);
-                }
-            } else {
-                if (lane == 0) {
-                    const float dx = __uint_as_float(rd_u32(q8_blk, 0));
-                    const float d = __fmul_rn(d_w, dx);
-                    const float blk = nano_moe_mul_rn_sep(d, static_cast<float>(b1));
-                    acc[c] = __fadd_rn(acc[c], blk);
-                }
+        int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
+        nano_moe_decode_iq_block<QT, BLK_BYTES>(
+            b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
+        const size_t blk_off = static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
+        #pragma unroll
+        for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
+            if (c < count) {
+                nano_moe_accum_q8k_block<QT>(
+                    q8_p[c] + blk_off, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc[c]);
             }
         }
     }
-
     if (lane == 0) {
-        for (int32_t c = 0; c < count; ++c) {
-            float v = acc[c];
-            if constexpr (QT == kIQ2XXS || QT == kIQ2XS || QT == kIQ2S) {
-                v = __fmul_rn(v, 0.125f);
-            } else if constexpr (QT == kIQ3XXS) {
-                v = __fmul_rn(v, 0.25f);
+        #pragma unroll
+        for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
+            if (c < count) {
+                out[static_cast<size_t>(out_slots[c]) * rows + row] =
+                    nano_moe_finalize_iq_scale<QT>(acc[c]);
             }
-            out[static_cast<size_t>(out_slots[c]) * rows + row] = v;
         }
     }
 }
