@@ -455,7 +455,6 @@ impl NanoMoeModel {
             }
             self.launch_missed(run, &pass.ram, &pass.ptrs, false, stream)?;
             if i == 0 {
-                self.warehouse.copy_guesses(Some(layer));
                 let cpu_miss = std::mem::take(&mut run.cpu_miss);
                 if !cpu_miss.group_expert_ids.is_empty() {
                     self.compute_cpu_misses(run.layer, &cpu_miss, run.tokens, &mut run.down, stream)?;
@@ -550,9 +549,6 @@ impl NanoMoeModel {
             )?,
         };
         nano_profile::span_end(stream);
-        if no_miss && run.verify {
-            self.warehouse.copy_guesses(Some(run.layer as u32));
-        }
         Ok((NanoUpdate { a: a.into(), b: Some(b.into()) }, run.times))
     }
 

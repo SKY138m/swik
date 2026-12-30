@@ -4,8 +4,6 @@ pub mod chat;
 pub mod dflash;
 pub mod engine;
 pub mod expert_ahead;
-#[cfg(feature = "hip")]
-pub mod expert_guess;
 pub mod gguf;
 #[cfg(feature = "hip")]
 pub mod glimmer_gpu;

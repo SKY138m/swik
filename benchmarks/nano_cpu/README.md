@@ -1957,8 +1957,6 @@ but **neither speed nor GPU output has been measured yet**.
   drafts that would need many copies are dropped before the verification.
 - The draft KV of all kept tokens, and of the prompt, is filled in one pass.
 - SSD experts of drafted tokens are read while drafting.
-- RAM experts of drafted tokens are copied into spare VRAM slots while drafting
-  and while earlier layers are verified, on a separate stream.
 - Missed experts of the first 4 verified tokens may stay in VRAM.
 - Files that the prompt lists with line numbers are also copied without the
   numbers, and passages of the prompt in the escaped form of a JSON string, as
@@ -1969,6 +1967,8 @@ but **neither speed nor GPU output has been measured yet**.
   the random number that will pick the target token at that position.
 - For sampled answers with min-p the GPU lists the tokens that may be drawn, so
   the 262,144 logits of a row are neither copied nor searched on the host.
-- Missed experts that are in RAM and would not stay in VRAM are divided between
-  PCIe copies and the CPU so that both finish together.  The copy speed is
-  measured at start-up and the CPU speed while running.
+- With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
+  would not stay in VRAM are divided between PCIe copies and the CPU so that
+  both finish together.  The copy speed is measured at start-up and the CPU
+  speed while running.  CPU and GPU expert results are not bitwise identical on
+  every input, so greedy answers can differ from decoding without MTP.
