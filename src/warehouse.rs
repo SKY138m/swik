@@ -875,6 +875,8 @@ pub struct ExpertWarehouse {
     /// `ram+vram` entries are cached here so we never evict a `ram_only`
     /// expert while any `ram+vram` copy exists.
     ram_victim_both: Vec<(usize, f64, u64)>,
+    /// Experts in VRAM and in RAM at the last look, the most used one last.
+    hot_copies: Vec<usize>,
     ram_victim_only: Vec<(usize, f64, u64)>,
     /// Lazily-created parallel `O_DIRECT` SSD reader + dedicated pinned staging
     /// buffer for speculative verification SSD misses (remains `None` when
@@ -1019,6 +1021,10 @@ fn run_one_ssd_job(
     acc.buffered_reads += 1;
     acc.bytes += job.bytes as u64;
 }
+
+/// Least used experts of a layer among which one with a RAM copy is preferred
+/// when a missed expert takes a VRAM slot.
+const VICTIMS_NEAR: usize = 16;
 
 /// Threads of a bulk read, and the most experts in one.
 const BULK_READERS: usize = 8;
@@ -1537,6 +1543,7 @@ impl ExpertWarehouse {
             kv_chunks,
             chunk_owner,
             ram_victim_both: Vec::new(),
+            hot_copies: Vec::new(),
             ram_victim_only: Vec::new(),
             verify_ssd: None,
             ahead: None,
@@ -2335,8 +2342,8 @@ impl ExpertWarehouse {
 
     /// Fill RAM in the given best-to-worst order, first with the experts that
     /// are not in VRAM: those are the ones a later miss needs.  Room that is
-    /// left gets copies of the VRAM experts, taken from VRAM, so that evicting
-    /// them costs no copy.  Returns the number of experts read from the SSD.
+    /// left gets copies of the VRAM experts, taken from VRAM and worst first, so
+    /// that evicting those costs no copy.  Returns the number of experts read from the SSD.
     fn fill_ram_from_order(
         &mut self,
         order: &[usize],
@@ -2366,7 +2373,7 @@ impl ExpertWarehouse {
         loaded += loads.len();
         self.read_experts_into_ram(loads)?;
 
-        for &idx in order {
+        for &idx in order.iter().rev() {
             let Some(slot) = self.states[idx].vram_slot else {
                 continue;
             };
@@ -4039,13 +4046,21 @@ impl ExpertWarehouse {
                     victims = Some(all);
                 }
                 let left = victims.as_mut().ok_or("no victims")?;
-                let Some(&(_, _, slot)) = left.last() else { break };
-                let victim = self.layers[pos].owner[slot].ok_or("empty victim slot")?;
+                // Of the least used ones, one with a RAM copy leaves for free.
+                let near = left.len().saturating_sub(VICTIMS_NEAR);
+                let owner = |at: usize| self.layers[pos].owner[left[at].2];
+                let Some(at) = (near..left.len())
+                    .rev()
+                    .find(|&at| owner(at).is_some_and(|v| self.states[v].ram.is_some()))
+                    .or(left.len().checked_sub(1))
+                else {
+                    break;
+                };
+                let victim = owner(at).ok_or("empty victim slot")?;
                 if !self.worth_its_slot(idx, victim) {
                     continue;
                 }
-                left.pop();
-                slot
+                left.remove(at).2
             };
 
             let mut exchanged = false;
@@ -4076,8 +4091,11 @@ impl ExpertWarehouse {
             self.states[idx].vram_slot = Some(slot as u32);
             changes.push((id, self.layers[pos].slot_addr(slot)));
             // Later copies into this range are queued behind the one out of it.
-            if exchanged && let Some(range) = self.states[idx].ram.take() {
-                self.ram.free(range);
+            if exchanged {
+                let spare = self.hottest_copy(idx);
+                if let Some(range) = self.states[spare].ram.take() {
+                    self.ram.free(range);
+                }
             }
             moved += 1;
         }
@@ -4087,6 +4105,28 @@ impl ExpertWarehouse {
             self.queue_table_changes(pos, &changes, stream)?;
         }
         Ok(moved)
+    }
+
+    /// The most used expert that is in VRAM and in RAM, `new` included.  It is
+    /// the last one to leave VRAM, so its RAM copy is the least useful.
+    fn hottest_copy(&mut self, new: usize) -> usize {
+        if self.hot_copies.is_empty() {
+            let mut all: Vec<(f64, usize)> = (0..self.states.len())
+                .filter(|&i| self.states[i].vram_slot.is_some() && self.states[i].ram.is_some())
+                .map(|i| (self.policy_key(i), i))
+                .collect();
+            all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+            // The list ages; only its hot half is used before the next look.
+            all.drain(..all.len() / 2);
+            self.hot_copies = all.into_iter().map(|(_, i)| i).collect();
+        }
+        while let Some(i) = self.hot_copies.pop() {
+            let st = &self.states[i];
+            if st.vram_slot.is_some() && st.ram.is_some() && self.policy_key(i) >= self.policy_key(new) {
+                return i;
+            }
+        }
+        new
     }
 
     /// Whether copying this RAM expert for a verify batch would leave nothing
@@ -6256,7 +6296,7 @@ mod tests {
         let lost = |wh: &ExpertWarehouse| {
             wh.states.iter().filter(|s| s.vram_slot.is_none() && s.ram.is_none()).count()
         };
-        let reads = wh.stats.ssd_reads;
+        let (reads, before) = (wh.stats.ssd_reads, wh.stats.d2h_bytes);
         let mut moved = 0;
         for round in 0..120u32 {
             wh.begin_deferred_observe();
@@ -6279,6 +6319,8 @@ mod tests {
             assert_eq!(lost(&wh), 0, "round {round}");
         }
         assert!(moved > 0, "no exchange");
+        // The coldest VRAM experts have the RAM copies, so few must be written.
+        assert!(wh.stats.d2h_bytes < before + moved as u64 * (2 << 20), "{moved} exchanges");
         assert_eq!(wh.stats.ssd_reads, reads);
         for layer in 0..2 {
             for id in [6 + layer, 7 + layer] {
