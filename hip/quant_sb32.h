@@ -112,8 +112,11 @@ __device__ __forceinline__ uint32_t mul24(uint32_t a, uint32_t b) {
 }
 
 __device__ __forceinline__ int32_t mul24s(int32_t a, int32_t b) {
-    // The compiler picks v_mul_i32_i24 once it sees both sign extensions.
-    return ((a << 8) >> 8) * ((b << 8) >> 8);
+    // The compiler picks v_mul_i32_i24 once it sees both sign extensions.  The
+    // left shifts are unsigned: C++17 leaves them undefined for negative values.
+    const int32_t x = static_cast<int32_t>(static_cast<uint32_t>(a) << 8) >> 8;
+    const int32_t y = static_cast<int32_t>(static_cast<uint32_t>(b) << 8) >> 8;
+    return x * y;
 }
 
 // 8 sign bits and 8 magnitude bytes -> 8 signed bytes, without a table.

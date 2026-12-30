@@ -94,7 +94,9 @@ struct Channel {
     }
 };
 
-template <int MT>
+// kLoop: more than MT tokens.  Without the loop the token reads join the reads
+// before it; with it the compiler makes them wait for those.
+template <int MT, bool kLoop>
 __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
@@ -147,19 +149,23 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
         for (int tap = 0; tap < kTail; ++tap) qk[i].hist[tap] = a.conv_in[tap * channels + c];
         qk[i].w = reinterpret_cast<const float4*>(a.conv_w)[c];
     }
+    // Waves 6 and 7 repeat the reads of waves 0 and 1: a branch around them would
+    // make the others wait between the reads of two tokens.
 #pragma unroll
     for (int tap = 0; tap < kTail; ++tap) cv.hist[tap] = a.conv_in[tap * channels + v_ch];
     cv.w = reinterpret_cast<const float4*>(a.conv_w)[v_ch];
 
+    const bool writes_out = wave == 0 && a.out_q8 != nullptr;
     float sn0 = 0.0f, sn1 = 0.0f;
-    if (wave == 0 && a.out_q8 != nullptr) {
+    if (writes_out) {
         sn0 = a.ssm_norm[head * kDV + lane];
         sn1 = a.ssm_norm[head * kDV + 32 + lane];
     }
     const float slope = a.a[head], dt = a.dt_b[head];
 
-    for (int first = 0; first < a.T; first += MT) {
-        const int count = a.T - first < MT ? a.T - first : MT;
+    const int T = MT == 1 ? 1 : a.T;
+    for (int first = 0; first == 0 || (kLoop && first < T); first += MT) {
+        const int count = T - first < MT ? T - first : MT;
         float g0[MT], g1[MT], beta_in[MT][kR], alpha_in[MT];
 #pragma unroll
         for (int c = 0; c < MT; ++c) {
@@ -172,7 +178,7 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
 #pragma unroll
             for (int s = 0; s < kR; ++s) beta_in[c][s] = a.beta_lin[(t * kR + s) * h + head];
         }
-        if (wave == 0 && a.out_q8 != nullptr) {
+        if (writes_out) {
 #pragma unroll
             for (int c = 0; c < MT; ++c) {
                 const int t = first + (c < count ? c : count - 1);
@@ -188,8 +194,7 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
         for (int c = 0; c < count; ++c) {
             // Conv, SiLU and the sums of squares of q and k.
             const float m0 = qk[0].step(), m1 = qk[1].step();
-            const float mv = cv.step();
-            if (has_v) s_v[vstep][v0] = mv;
+            if (has_v) s_v[vstep][v0] = cv.step();
             const double part = sum_wave_f64(static_cast<double>(m0 * m0) +
                                              static_cast<double>(m1 * m1));
             if (lane == 0) s_part[vec][wave & 1] = part;
@@ -239,7 +244,7 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
             // Gate, RMSNorm over the head's 64 values, ssm_norm, Q8_1.  Wave 0
             // does this while the others start on the next token; s_out is
             // written again only after two more barriers.
-            if (wave == 0 && a.out_q8 != nullptr) {
+            if (writes_out) {
                 const float y0 = s_out[lane] * silu(g0[0]);
                 const float y1 = s_out[32 + lane] * silu(g1[0]);
                 const double sum = sum_wave_f64(static_cast<double>(y0 * y0) +
@@ -250,11 +255,14 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
                          (static_cast<size_t>(first + c) * h + head) * 2;
                 store_q81_lanes(o, (y0 * inv) * sn0);
                 store_q81_lanes(o + 1, (y1 * inv) * sn1);
+#pragma unroll
+                for (int n = 0; n + 1 < MT; ++n) {
+                    g0[n] = g0[n + 1];
+                    g1[n] = g1[n + 1];
+                }
             }
 #pragma unroll
             for (int n = 0; n + 1 < MT; ++n) {
-                g0[n] = g0[n + 1];
-                g1[n] = g1[n + 1];
                 alpha_in[n] = alpha_in[n + 1];
 #pragma unroll
                 for (int s = 0; s < kR; ++s) beta_in[n][s] = beta_in[n + 1][s];
@@ -316,9 +324,10 @@ int32_t my_hip_nano_gdp_core_f32(
                            l2_eps, decay_min, scale, rms_eps};
     const dim3 grid(h), block(256);
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (T == 1) hipLaunchKernelGGL((nano_gdp_core_kernel<1>), grid, block, 0, s, args);
-    else if (T <= 4) hipLaunchKernelGGL((nano_gdp_core_kernel<4>), grid, block, 0, s, args);
-    else hipLaunchKernelGGL((nano_gdp_core_kernel<8>), grid, block, 0, s, args);
+    if (T == 1) hipLaunchKernelGGL((nano_gdp_core_kernel<1, false>), grid, block, 0, s, args);
+    else if (T <= 4) hipLaunchKernelGGL((nano_gdp_core_kernel<4, false>), grid, block, 0, s, args);
+    else if (T <= 8) hipLaunchKernelGGL((nano_gdp_core_kernel<8, false>), grid, block, 0, s, args);
+    else hipLaunchKernelGGL((nano_gdp_core_kernel<8, true>), grid, block, 0, s, args);
     return static_cast<int32_t>(hipGetLastError());
 }
 

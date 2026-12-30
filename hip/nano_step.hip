@@ -53,6 +53,15 @@ __device__ __forceinline__ float4 scale(float w, const float4 x) {
     return make_float4(w * x.x, w * x.y, w * x.z, w * x.w);
 }
 
+// Marks `v` as used here, so its read is issued before any later work.  Left
+// alone, the compiler moves reads down to their first use and a wave waits for
+// VRAM several times in a row.
+__device__ __forceinline__ void loaded(const float4& v) {
+#if defined(SB32_GFX12_ASM)
+    asm volatile("" : : "v"(v.x), "v"(v.y), "v"(v.z), "v"(v.w));
+#endif
+}
+
 template <bool kWrite, int kReads>
 __global__ void __launch_bounds__(kThreads) nano_step_kernel(const StepArgs a) {
     const int t = blockIdx.x;
@@ -65,12 +74,36 @@ __global__ void __launch_bounds__(kThreads) nano_step_kernel(const StepArgs a) {
     float4 u[kPasses], ub[kPasses], nw[2][kPasses];
     const float4* in = reinterpret_cast<const float4*>(a.streams + row * kStreams) + tid;
 
+    float rw[2][kStreams];
+#pragma unroll
+    for (int r = 0; r < kReads; ++r) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) rw[r][s] = a.read[r].w[s];
+    }
+    float m[kStreams][kStreams], ww[kStreams];
+    if constexpr (kWrite) {
+#pragma unroll
+        for (int o = 0; o < kStreams; ++o) {
+            ww[o] = a.write_w[o];
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) m[o][s] = a.mix[o * kStreams + s];
+        }
+    }
+
     // Issue every read before the first use.
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
 #pragma unroll
         for (int p = 0; p < kPasses; ++p) {
             x[s][p] = in[s * kDim4 + p * kThreads];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kReads; ++r) {
+        const float4* n = reinterpret_cast<const float4*>(a.read[r].norm) + tid;
+#pragma unroll
+        for (int p = 0; p < kPasses; ++p) {
+            nw[r][p] = n[p * kThreads];
         }
     }
     if constexpr (kWrite) {
@@ -88,22 +121,15 @@ __global__ void __launch_bounds__(kThreads) nano_step_kernel(const StepArgs a) {
         }
     }
 #pragma unroll
-    for (int r = 0; r < kReads; ++r) {
-        const float4* n = reinterpret_cast<const float4*>(a.read[r].norm) + tid;
+    for (int p = 0; p < kPasses; ++p) {
 #pragma unroll
-        for (int p = 0; p < kPasses; ++p) {
-            nw[r][p] = n[p * kThreads];
-        }
+        for (int s = 0; s < kStreams; ++s) loaded(x[s][p]);
+#pragma unroll
+        for (int r = 0; r < kReads; ++r) loaded(nw[r][p]);
+        if constexpr (kWrite) loaded(u[p]);
     }
 
     if constexpr (kWrite) {
-        float m[kStreams][kStreams], ww[kStreams];
-#pragma unroll
-        for (int o = 0; o < kStreams; ++o) {
-            ww[o] = a.write_w[o];
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) m[o][s] = a.mix[o * kStreams + s];
-        }
         float4* dst = reinterpret_cast<float4*>(a.out + row * kStreams) + tid;
 #pragma unroll
         for (int p = 0; p < kPasses; ++p) {
@@ -132,7 +158,7 @@ __global__ void __launch_bounds__(kThreads) nano_step_kernel(const StepArgs a) {
         float4 y[2][kPasses];
 #pragma unroll
         for (int r = 0; r < kReads; ++r) {
-            const float w0 = a.read[r].w[0], w1 = a.read[r].w[1], w2 = a.read[r].w[2];
+            const float w0 = rw[r][0], w1 = rw[r][1], w2 = rw[r][2];
             float partial = 0.0f;
 #pragma unroll
             for (int p = 0; p < kPasses; ++p) {
@@ -153,17 +179,23 @@ __global__ void __launch_bounds__(kThreads) nano_step_kernel(const StepArgs a) {
         for (int r = 0; r < kReads; ++r) {
             const float total = (s_sum[r][0] + s_sum[r][1]) + (s_sum[r][2] + s_sum[r][3]);
             const float inv = 1.0f / sqrtf(total / static_cast<float>(kDim) + a.eps);
-            Q81* q = reinterpret_cast<Q81*>(a.read[r].q8) +
-                     static_cast<size_t>(t) * (kDim / 32) + (tid >> 3);
-            float4* f = reinterpret_cast<float4*>(a.read[r].f32) +
-                        static_cast<size_t>(t) * kDim4 + tid;
+            Q81* q = nullptr;
+            if (a.read[r].q8 != nullptr) {
+                q = reinterpret_cast<Q81*>(a.read[r].q8) +
+                    static_cast<size_t>(t) * (kDim / 32) + (tid >> 3);
+            }
+            float4* f = nullptr;
+            if (a.read[r].f32 != nullptr) {
+                f = reinterpret_cast<float4*>(a.read[r].f32) +
+                    static_cast<size_t>(t) * kDim4 + tid;
+            }
 #pragma unroll
             for (int p = 0; p < kPasses; ++p) {
                 const float4 v = y[r][p], n = nw[r][p];
                 const float4 o = make_float4(v.x * inv * n.x, v.y * inv * n.y,
                                              v.z * inv * n.z, v.w * inv * n.w);
-                if (a.read[r].f32 != nullptr) f[p * kThreads] = o;
-                if (a.read[r].q8 != nullptr) store_q81_vec4(q + p * (kThreads / 8), o);
+                if (f != nullptr) f[p * kThreads] = o;
+                if (q != nullptr) store_q81_vec4(q + p * (kThreads / 8), o);
             }
         }
     }

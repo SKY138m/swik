@@ -40,6 +40,11 @@ struct GemvJobs {
 // and empty the L0 cache.
 __device__ __forceinline__ void lds_barrier() {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(SB32_GFX12_ASM)
+    // Some LLVM versions let the barrier pass while LDS stores are still on
+    // their way when the fence is local only.
+    asm volatile("s_wait_dscnt 0x0" : : : "memory");
+#endif
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
@@ -81,23 +86,31 @@ __device__ __forceinline__ void gemv_rows(
 #pragma unroll
             for (int t = 0; t < MT; ++t) acc[r][t] = 0.0f;
         }
-        for (int s = 0; s < steps; ++s) {
-            const int sub = 32 * s + lane;
-            if (sub < subs) {
-                Weights32 ww[R];
+        const auto step = [&](int s) __attribute__((always_inline)) {
+            Weights32 ww[R];
 #pragma unroll
-                for (int r = 0; r < R; ++r) ww[r] = decode<QT>(b[r], i, lut);
+            for (int r = 0; r < R; ++r) ww[r] = decode<QT>(b[r], i, lut);
 #pragma unroll
-                for (int t = 0; t < MT; ++t) {
-                    if (t < m_rem) {
-                        const Q81 xb = load_x(x + static_cast<size_t>(m0 + t) * subs + sub);
+            for (int t = 0; t < MT; ++t) {
+                if (t < m_rem) {
+                    const Q81 xb = load_x(x + static_cast<size_t>(m0 + t) * subs + 32 * s + lane);
 #pragma unroll
-                        for (int r = 0; r < R; ++r) acc[r][t] = accumulate<QT>(ww[r], xb, acc[r][t]);
-                    }
+                    for (int r = 0; r < R; ++r) acc[r][t] = accumulate<QT>(ww[r], xb, acc[r][t]);
                 }
             }
 #pragma unroll
             for (int r = 0; r < R; ++r) b[r] += (32 / kSubs) * kBytes;
+        };
+        if constexpr (MT <= 4) {
+            // Only the last step can leave lanes idle: the others need no test.
+            const int full = subs >> 5;
+            for (int s = 0; s < full; ++s) step(s);
+            if (32 * full + lane < subs) step(full);
+        } else {
+            // One copy of the wide step keeps the kernel small.
+            for (int s = 0; s < steps; ++s) {
+                if (32 * s + lane < subs) step(s);
+            }
         }
 #pragma unroll
         for (int t = 0; t < MT; ++t) {
@@ -146,8 +159,10 @@ __global__ __launch_bounds__(256) void quant_gemv_multi_kernel(GemvJobs jobs) {
     while (id + 1 < jobs.count && static_cast<int>(blockIdx.x) >= jobs.job[id + 1].wg0) ++id;
     const GemvJob j = jobs.job[id];
 
-    fill_lut(j.qt, s_lut);
-    lds_barrier();
+    if (lut_bytes(j.qt) != 0) {
+        fill_lut(j.qt, s_lut);
+        lds_barrier();
+    }
 
     const int m0 = static_cast<int>(blockIdx.y) * MT;
     const int rows = jobs.rows_per_wave;
@@ -261,6 +276,9 @@ int32_t my_hip_quant_gemv_multi_f32(
 ) {
     if (count <= 0 || count > kMaxJobs || m <= 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (count == 1) {
+        return my_hip_quant_gemv_f32(x_q8_1[0], w[0], y[0], ggml_type[0], m, n[0], k[0], stream);
     }
     GemvJobs jobs = {};
     int64_t rows = 0;
