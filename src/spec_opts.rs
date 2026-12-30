@@ -4,6 +4,7 @@
 
 /// Usage lines shared by both programs.
 pub const SPEC_USAGE: &str = "\
+       --mtp-fast                  All ideas below that keep the output (later flags override)\n\
        --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats\n\
        --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass\n\
        --mtp-copy-resume           Continue a copied passage after a small edit in it\n\
@@ -64,6 +65,20 @@ impl SpecOptions {
         value: &mut dyn FnMut() -> Result<String, String>,
     ) -> Result<bool, String> {
         match flag {
+            "--mtp-fast" => {
+                *self = Self {
+                    long_copy: 31,
+                    batch_kv: true,
+                    copy_resume: true,
+                    extend: 5,
+                    wide: 7,
+                    prefetch: true,
+                    promote: 4,
+                    // Lossy ideas stay as they were set.
+                    skip_miss: self.skip_miss,
+                    accept_margin: self.accept_margin,
+                }
+            }
             "--mtp-long-copy" => self.long_copy = number(flag, &value()?, 4, 31)?,
             "--mtp-batch-kv" => self.batch_kv = true,
             "--mtp-copy-resume" => self.copy_resume = true,
@@ -330,6 +345,15 @@ mod tests {
         assert_eq!(parse(&["--mtp-long-copy", "31"]).unwrap().long_copy, 31);
         assert!(parse(&["--mtp-long-copy", "32"]).is_err());
         assert!(parse(&["--mtp-long-copy"]).is_err());
+    }
+
+    #[test]
+    fn preset_keeps_lossy_ideas_off_and_can_be_adjusted() {
+        let o = parse(&["--mtp-fast", "--mtp-wide", "4"]).unwrap();
+        assert_eq!((o.wide, o.long_copy, o.batch_kv), (4, 31, true));
+        assert_eq!((o.skip_miss, o.accept_margin), (0.0, 0.0));
+        let o = parse(&["--mtp-skip-miss", "0.03", "--mtp-fast"]).unwrap();
+        assert_eq!(o.skip_miss, 0.03);
     }
 
     #[test]
