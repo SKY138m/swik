@@ -80,11 +80,11 @@ template <int kHalf>
 __device__ __forceinline__ uint32_t nsp_lower_half_end(uint32_t v) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     if constexpr (kHalf == 1) {
-        return __builtin_amdgcn_mov_dpp8(v, 066442200);
+        return sb32::move_dpp8<066442200>(v);
     } else if constexpr (kHalf == 2) {
-        return __builtin_amdgcn_mov_dpp8(v, 055551111);
+        return sb32::move_dpp8<055551111>(v);
     } else if constexpr (kHalf == 4) {
-        return __builtin_amdgcn_mov_dpp8(v, 033333333);
+        return sb32::move_dpp8<033333333>(v);
     } else if constexpr (kHalf == 8) {
         return __builtin_amdgcn_permlane16(v, v, 0x77777777u, 0x77777777u, true, false);
     } else {

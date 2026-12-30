@@ -430,11 +430,33 @@ constexpr uint32_t dpp8_xor(int k) {
     return s;
 }
 
+// Lane l of each group of 8 gets the value of lane (SEL >> 3l) & 7, as one VALU
+// move.  Inline assembly instead of the intrinsic alone: after instruction
+// selection LLVM may sink the intrinsic's move into a branch that only some
+// lanes take ("if (lane == 0) store(sum)"), where it reads lanes that are
+// switched off.  Inline assembly in device code is convergent and stays put.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+template <uint32_t SEL>
+__device__ __forceinline__ uint32_t move_dpp8(uint32_t v) {
+#if defined(SB32_GFX12_ASM)
+    uint32_t r;
+    asm volatile("v_mov_b32_dpp %0, %1 dpp8:[%c2,%c3,%c4,%c5,%c6,%c7,%c8,%c9]"
+        : "=v"(r)
+        : "v"(v), "n"(SEL & 7u), "n"((SEL >> 3) & 7u), "n"((SEL >> 6) & 7u),
+          "n"((SEL >> 9) & 7u), "n"((SEL >> 12) & 7u), "n"((SEL >> 15) & 7u),
+          "n"((SEL >> 18) & 7u), "n"((SEL >> 21) & 7u));
+    return r;
+#else
+    return __builtin_amdgcn_mov_dpp8(v, SEL); // tools/hip_emu
+#endif
+}
+#endif
+
 // Value of lane ^ K (K < 8) as one VALU move; __shfl_xor goes through LDS.
 template <int K>
 __device__ __forceinline__ uint32_t swap8(uint32_t v) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_mov_dpp8(v, dpp8_xor(K));
+    return move_dpp8<dpp8_xor(K)>(v);
 #else
     return __shfl_xor(v, K);
 #endif
