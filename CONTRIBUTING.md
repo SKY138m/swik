@@ -26,6 +26,13 @@ List what you ran and what came out. Put anything you could not run under **Not 
 
 Use [benchmarks/](benchmarks/README.md) for Glimmer and `nano_run eval-tokens` for Nano.
 
+## README and docs
+
+- If your change affects how people use swik, update the docs in the same pull request.
+- Fixes to wrong or outdated text are welcome. Open an issue before you add a new page or a long section.
+- If a page already explains something, link to it instead of repeating it.
+- Use plain, direct sentences.
+
 ## Code from other projects
 
 Do not copy code from other repositories, whatever their license. If you build on someone's idea, name the source in [THIRD_PARTY.md](THIRD_PARTY.md).
