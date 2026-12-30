@@ -3346,8 +3346,8 @@ impl ExpertWarehouse {
             return;
         }
         // Queued copies may still use the ranges and slots released below.
-        self.guess = None;
         let drained = Self::drain(stream);
+        self.guess = None;
         if drained {
             self.staging_busy = false;
         }

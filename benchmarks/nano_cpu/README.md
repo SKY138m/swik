@@ -1969,6 +1969,8 @@ but **neither speed nor GPU output has been measured yet**.
   the random number that will pick the target token at that position.
 - For sampled answers with min-p the GPU lists the tokens that may be drawn, so
   the 262,144 logits of a row are neither copied nor searched on the host.
-- Missed experts that are in RAM and would not stay in VRAM are divided between
-  PCIe copies and the CPU so that both finish together.  The copy speed is
-  measured at start-up and the CPU speed while running.
+- With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
+  would not stay in VRAM are divided between PCIe copies and the CPU so that
+  both finish together.  The copy speed is measured at start-up and the CPU
+  speed while running.  CPU and GPU expert results are not bitwise identical on
+  every input, so greedy answers can differ from decoding without MTP.

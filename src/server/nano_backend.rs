@@ -64,6 +64,8 @@ pub struct NanoBackendConfig {
     pub mtp_kv: usize,
     pub mtp_prefill: usize,
     pub mtp_own_head: bool,
+    /// Compute some missed experts on the CPU; answers can change.
+    pub mtp_cpu_share: bool,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
 }
@@ -133,7 +135,9 @@ impl NanoChatBackend {
         configure_cpu_experts(cfg, &mut model, &stream)?;
         if model.mtp.is_some() {
             model.moe.warehouse.enable_read_ahead()?;
-            model.moe.enable_verify_cpu(&stream)?;
+            if cfg.mtp_cpu_share {
+                model.moe.enable_verify_cpu(&stream)?;
+            }
         }
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);

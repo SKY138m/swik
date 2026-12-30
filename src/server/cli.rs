@@ -52,6 +52,7 @@ pub struct ServeArgs {
     pub mtp_kv: usize,
     pub mtp_prefill: usize,
     pub mtp_own_head: bool,
+    pub mtp_cpu_share: bool,
     pub mtp_suffix: bool,
 }
 
@@ -93,6 +94,7 @@ impl Default for ServeArgs {
             mtp_kv: 4096,
             mtp_prefill: 2048,
             mtp_own_head: false,
+            mtp_cpu_share: false,
             mtp_suffix: true,
         }
     }
@@ -146,6 +148,7 @@ pub fn usage() -> String {
        --mtp-kv <N>                Rolling MTP KV window (default: 4096)\n\
        --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
        --mtp-own-head              Use MTP file's own embedding/output head\n\
+       --mtp-cpu-share             Compute some missed experts on the CPU; answers can change\n\
        --no-mtp-suffix             Disable CPU suffix drafter shortcut"
         .into()
 }
@@ -319,6 +322,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .map_err(|_| format!("invalid --mtp-prefill: {raw}"))?;
             }
             "--mtp-own-head" => cfg.mtp_own_head = true,
+            "--mtp-cpu-share" => cfg.mtp_cpu_share = true,
             "--no-mtp-suffix" => cfg.mtp_suffix = false,
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
@@ -403,6 +407,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 mtp_kv: cfg.mtp_kv,
                 mtp_prefill: cfg.mtp_prefill,
                 mtp_own_head: cfg.mtp_own_head,
+                mtp_cpu_share: cfg.mtp_cpu_share,
                 default_sampling: cfg.sampling,
                 default_reasoning_effort: cfg.reasoning_effort,
             };
@@ -489,6 +494,8 @@ mod tests {
         assert_eq!(cfg.mtp_draft, None);
         assert_eq!((cfg.mtp_experts, cfg.mtp_kv, cfg.mtp_prefill), (512, 4096, 2048));
         assert!(cfg.mtp_suffix);
+        assert!(!cfg.mtp_cpu_share);
+        assert!(parse(&["--fake", "--mtp-cpu-share"]).unwrap().mtp_cpu_share);
     }
 
     #[test]
