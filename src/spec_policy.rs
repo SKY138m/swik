@@ -138,15 +138,17 @@ impl CopyLength {
 
 /// Chooses the MTP draft length of a round from what earlier rounds measured:
 /// how often a draft token of a given confidence was accepted, what one more
-/// draft step costs, and what one more verified token costs.
+/// draft step costs, and what one more verified token and one more missing
+/// expert cost.  Misses are those expected from the last use of a token.
 #[derive(Clone, Debug)]
 pub struct WidthPolicy {
     /// (accepted, seen) per margin range, starting from a cautious guess.
     accept: [(f64, f64); Self::EDGES.len() + 1],
     /// Seconds per draft step.
     draft_s: f64,
-    /// Decayed sums of 1, x, y, xx, xy for verify seconds y of x tokens.
-    fit: [f64; 5],
+    /// Decayed sums of 1, x, y, xx, xy, m, mm, xm, my for verify seconds y of
+    /// x tokens with m expected misses.
+    fit: [f64; 9],
     rounds: usize,
 }
 
@@ -158,7 +160,7 @@ impl Default for WidthPolicy {
         Self {
             accept: GUESS.map(|p| (p * WEIGHT, WEIGHT)),
             draft_s: 0.0,
-            fit: [0.0; 5],
+            fit: [0.0; 9],
             rounds: 0,
         }
     }
@@ -180,8 +182,9 @@ impl WidthPolicy {
         accepted / seen
     }
 
-    /// Record a round that drafted `margins.len()` MTP tokens.
-    pub fn record(&mut self, margins: &[f32], accepted: usize, draft_s: f64, verify_s: f64) {
+    /// Record a round that verified the drafts with `margins`.  `step_s` is the
+    /// time of one draft step.
+    pub fn record(&mut self, margins: &[f32], accepted: usize, step_s: f64, verify_s: f64, misses: f64) {
         if margins.is_empty() {
             return;
         }
@@ -191,36 +194,62 @@ impl WidthPolicy {
             cell.0 = cell.0 * Self::DECAY + f64::from(u8::from(i < accepted));
             cell.1 = cell.1 * Self::DECAY + 1.0;
         }
-        let step = draft_s / margins.len() as f64;
         self.draft_s = if self.rounds == 0 {
-            step
+            step_s
         } else {
-            0.9 * self.draft_s + 0.1 * step
+            0.9 * self.draft_s + 0.1 * step_s
         };
-        let (x, y) = (1.0 + margins.len() as f64, verify_s);
-        for (sum, add) in self.fit.iter_mut().zip([1.0, x, y, x * x, x * y]) {
+        let (x, y, m) = (1.0 + margins.len() as f64, verify_s, misses);
+        let add = [1.0, x, y, x * x, x * y, m, m * m, x * m, m * y];
+        for (sum, add) in self.fit.iter_mut().zip(add) {
             *sum = *sum * Self::DECAY + add;
         }
         self.rounds += 1;
     }
 
-    /// Fitted verify cost: (fixed seconds, seconds per token).
-    fn verify_cost(&self) -> (f64, f64) {
-        let [n, x, y, xx, xy] = self.fit;
+    /// Fitted verify cost in seconds: fixed, per token, per expected miss.
+    fn verify_cost(&self) -> (f64, f64, f64) {
+        const MISS_MAX_S: f64 = 1e-3;
+        let [n, x, y, xx, xy, m, mm, xm, my] = self.fit;
         let mean = y / n;
-        let spread = xx - x * x / n;
+        let (cxx, cxy) = (xx - x * x / n, xy - x * y / n);
+        let (cmm, cxm, cmy) = (mm - m * m / n, xm - x * m / n, my - m * y / n);
+        let det = cxx * cmm - cxm * cxm;
+        // Misses mostly grow with the tokens; without enough of their own
+        // variation they stay a part of the cost per token.
+        let miss = if cxx > 0.5 && det > 0.05 * cxx * cmm {
+            ((cmy * cxx - cxy * cxm) / det).clamp(0.0, MISS_MAX_S)
+        } else {
+            0.0
+        };
         // Without enough spread assume a third of the mean is per-token cost.
-        let slope = if spread > 0.5 {
-            (xy - x * y / n) / spread
+        let slope = if cxx > 0.5 {
+            (cxy - miss * cxm) / cxx
         } else {
             mean / 3.0 / (x / n)
         };
-        let slope = slope.clamp(0.02 * mean, mean / (x / n));
-        (mean - slope * x / n, slope)
+        let rest = (mean - miss * m / n).max(0.1 * mean);
+        let slope = slope.clamp(0.02 * rest, rest / (x / n));
+        (rest - slope * x / n, slope, miss)
     }
 
-    /// Whether to draft another token after those with `margins`.
-    pub fn go_on(&self, margins: &[f32]) -> bool {
+    /// Expected misses per token in earlier rounds.
+    pub fn mean_misses(&self) -> f64 {
+        self.fit[5] / self.fit[1].max(1.0)
+    }
+
+    /// Expected tokens of a round that verifies the drafts with `margins`, and
+    /// the chance that all of them are accepted.
+    fn expect(&self, margins: &[f32]) -> (f64, f64) {
+        margins.iter().fold((1.0, 1.0), |(tokens, reach), &m| {
+            let reach = reach * self.chance(m);
+            (tokens + reach, reach)
+        })
+    }
+
+    /// Whether to draft another token after those with `margins`.  `misses`
+    /// are the expected misses of the current token and of every draft.
+    pub fn go_on(&self, margins: &[f32], misses: &[f64]) -> bool {
         let Some(&last) = margins.last() else {
             return true;
         };
@@ -228,18 +257,34 @@ impl WidthPolicy {
             // Look a little past the fixed rule to measure longer rounds.
             return last >= if margins.len() == 1 { 1.5 } else { 2.0 };
         }
-        let mut reach = 1.0;
-        let mut tokens = 1.0;
-        for &m in margins {
-            reach *= self.chance(m);
-            tokens += reach;
-        }
-        let (fixed, per_token) = self.verify_cost();
+        let (tokens, reach) = self.expect(margins);
+        let (fixed, per_token, per_miss) = self.verify_cost();
         let k = margins.len() as f64;
-        let time = fixed + per_token * (1.0 + k) + self.draft_s * k;
-        // The next token is taken to be about as certain as the last one.
-        let gain = reach * self.chance(last);
-        gain * time > tokens * (per_token + self.draft_s)
+        let time = fixed + per_token * (1.0 + k) + per_miss * misses.iter().sum::<f64>() + self.draft_s * k;
+        // The next token is taken to be about as certain as the last one and
+        // to miss as many experts as the average token.
+        let next_s = per_token + per_miss * self.mean_misses() + self.draft_s;
+        reach * self.chance(last) * time > tokens * next_s
+    }
+
+    /// How many of the drafts with `margins` are worth verifying, at least one.
+    pub fn keep(&self, margins: &[f32], misses: &[f64]) -> usize {
+        let mut k = margins.len();
+        if self.rounds < Self::WARMUP {
+            return k;
+        }
+        let (fixed, per_token, per_miss) = self.verify_cost();
+        let drafting = self.draft_s * k as f64;
+        while k > 1 {
+            let (tokens, reach) = self.expect(&margins[..k]);
+            let time = fixed + drafting + per_token * k as f64 + per_miss * misses[..k].iter().sum::<f64>();
+            let own = per_token + per_miss * misses.get(k).copied().unwrap_or(0.0);
+            if reach * time >= (tokens - reach) * own {
+                break;
+            }
+            k -= 1;
+        }
+        k
     }
 }
 
@@ -366,32 +411,49 @@ mod tests {
         assert_eq!(draft_head_rows(&[], 262_144), 262_144);
     }
 
-    /// Policy trained with rounds that cost `fixed` + `per` ms per token.
-    fn trained(fixed: f64, per: f64) -> WidthPolicy {
+    /// Policy trained with rounds that cost `fixed` + `per` ms per token and
+    /// `miss` ms per missing expert.
+    fn trained(fixed: f64, per: f64, miss: f64) -> WidthPolicy {
         let mut p = WidthPolicy::default();
         for i in 0..200 {
             let k = 1 + i % 4;
-            let verify = (fixed + per * (1 + k) as f64) / 1e3;
+            let m = (i * 7 % 11) as f64;
+            let verify = |k: usize| (fixed + per * (1 + k) as f64 + miss * m) / 1e3;
             // Margin 5 is accepted 9 times in 10, margin 0.2 one time in 5.
             let ok = if i % 10 == 0 { 0 } else { k };
-            p.record(&vec![5.0; k], ok, 0.002 * k as f64, verify);
-            p.record(&[0.2], usize::from(i % 5 == 0), 0.002, (fixed + 2.0 * per) / 1e3);
+            p.record(&vec![5.0; k], ok, 0.002, verify(k), m);
+            p.record(&[0.2], usize::from(i % 5 == 0), 0.002, verify(1), m);
         }
         p
     }
 
     #[test]
     fn width_follows_confidence_and_cost() {
-        let cheap = trained(40.0, 3.0);
-        let (fixed, per) = cheap.verify_cost();
-        assert!((fixed - 0.040).abs() < 0.001 && (per - 0.003).abs() < 0.0005);
-        assert!(cheap.go_on(&[]));
-        assert!(cheap.go_on(&[5.0; 5]));
-        assert!(!cheap.go_on(&[0.2]));
-        assert!(!cheap.go_on(&[5.0, 5.0, 0.2]));
+        let cheap = trained(40.0, 3.0, 0.0);
+        let (fixed, per, miss) = cheap.verify_cost();
+        assert!((fixed - 0.040).abs() < 0.001 && (per - 0.003).abs() < 0.0005 && miss < 1e-5);
+        assert!(cheap.go_on(&[], &[]));
+        assert!(cheap.go_on(&[5.0; 5], &[0.0; 6]));
+        assert!(!cheap.go_on(&[0.2], &[0.0; 2]));
+        assert!(!cheap.go_on(&[5.0, 5.0, 0.2], &[0.0; 4]));
+        assert_eq!(cheap.keep(&[5.0; 3], &[0.0; 4]), 3);
         // Tokens that cost as much as a whole round are not worth a guess.
-        let dear = trained(1.0, 30.0);
-        assert!(!dear.go_on(&[5.0, 5.0]));
+        let dear = trained(1.0, 30.0, 0.0);
+        assert!(!dear.go_on(&[5.0, 5.0], &[0.0; 3]));
+    }
+
+    #[test]
+    fn drafts_with_many_missing_experts_are_dropped() {
+        let p = trained(15.0, 1.0, 0.15);
+        let (fixed, per, miss) = p.verify_cost();
+        assert!((fixed - 0.015).abs() < 0.001 && (per - 0.001).abs() < 0.0003);
+        assert!((miss - 0.00015).abs() < 0.00002);
+        // An uncertain last token is kept while its experts are there.
+        assert_eq!(p.keep(&[5.0, 0.2], &[0.0; 3]), 2);
+        assert_eq!(p.keep(&[5.0, 0.2], &[0.0, 0.0, 60.0]), 1);
+        assert_eq!(p.keep(&[5.0, 5.0], &[0.0, 0.0, 40.0]), 2);
+        assert_eq!(p.keep(&[0.2], &[0.0, 200.0]), 1);
+        assert_eq!(WidthPolicy::default().keep(&[0.2, 0.2], &[0.0; 3]), 2);
     }
 
     #[test]

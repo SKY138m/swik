@@ -31,6 +31,7 @@ use crate::sampling::TokenSampler;
 use crate::spec_policy::{
     common_tail, copy_after_drafts, draft_head_rows, find_in_files, CopyLength, CopyResume, CopySource, WidthPolicy,
 };
+use crate::warehouse::ExpertWarehouse;
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -759,6 +760,14 @@ impl SpecSession {
         )
     }
 
+    /// Expected misses of `token`; an unknown token counts as an average one.
+    fn misses(&self, warehouse: &ExpertWarehouse, prev: u32, token: u32) -> f64 {
+        warehouse
+            .expected_misses(prev, token)
+            .or(self.policy.as_ref().map(|p| p.mean_misses()))
+            .unwrap_or(0.0)
+    }
+
     /// Draft with the MTP block; the first entry it appends to the draft KV is
     /// the pair for `current`.  `draws` is a copy of the answer's sampler: each
     /// draft uses the random number that will pick the target token at its
@@ -781,6 +790,7 @@ impl SpecSession {
         let mut margins = Vec::with_capacity(width);
         let mut token = current;
         let mut h_host = Some(self.h_pending.clone());
+        let mut misses = vec![self.misses(&moe.warehouse, self.prev, current)];
         for _ in 0..width {
             let (draft, margin) = if mtp.calibration {
                 let h = h_host.take().ok_or("MTP hidden state is missing")?;
@@ -802,6 +812,7 @@ impl SpecSession {
                 )?
             };
             moe.warehouse.read_ahead(token, draft);
+            misses.push(self.misses(&moe.warehouse, token, draft));
             drafts.push(draft);
             margins.push(margin);
             token = draft;
@@ -811,7 +822,7 @@ impl SpecSession {
                     break;
                 }
             }
-            if self.policy.as_ref().is_some_and(|p| !p.go_on(&margins)) {
+            if self.policy.as_ref().is_some_and(|p| !p.go_on(&margins, &misses)) {
                 break;
             }
         }
@@ -849,7 +860,7 @@ impl SpecSession {
         }
         let suffix = suffix_draft.is_some();
         let source = suffix_draft.as_ref().map(|d| d.source.clone());
-        let (drafts, margins) = match suffix_draft {
+        let (mut drafts, mut margins) = match suffix_draft {
             Some(d) => (d.tokens, Vec::new()),
             None => {
                 let draws = sampler.as_deref().cloned();
@@ -857,6 +868,21 @@ impl SpecSession {
             }
         };
         let draft_s = draft_start.elapsed().as_secs_f64();
+        let step_s = draft_s / margins.len().max(1) as f64;
+        // Copied tokens after the MTP part say nothing about the MTP block.
+        let judged = !margins.is_empty() && margins.len() == drafts.len();
+        let mut misses = 0.0;
+        if let (Some(p), true) = (&self.policy, judged) {
+            let mut prev = self.prev;
+            let per_token: Vec<f64> = std::iter::once(&current)
+                .chain(&drafts)
+                .map(|&t| self.misses(&model.moe.warehouse, std::mem::replace(&mut prev, t), t))
+                .collect();
+            let keep = p.keep(&margins, &per_token);
+            drafts.truncate(keep);
+            margins.truncate(keep);
+            misses = per_token[..=keep].iter().sum();
+        }
 
         let mut candidates = Vec::with_capacity(1 + drafts.len());
         candidates.push(current);
@@ -917,9 +943,8 @@ impl SpecSession {
             suffix,
         };
         self.stats.record(&record);
-        // Copied tokens after the MTP part say nothing about the MTP block.
-        if let (Some(p), true) = (&mut self.policy, margins.len() == drafts.len()) {
-            p.record(&margins, accepted, draft_s, verify_s);
+        if let (Some(p), true) = (&mut self.policy, judged) {
+            p.record(&margins, accepted, step_s, verify_s, misses);
         }
         if suffix {
             self.copy_len.update(record.width, accepted);

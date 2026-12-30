@@ -1943,6 +1943,19 @@ impl ExpertWarehouse {
         self.copy_guesses(None);
     }
 
+    /// Experts that `token` will probably miss, counted in copies from RAM.
+    /// `None` when the token was not seen before.
+    pub fn expected_misses(&self, prev: u32, token: u32) -> Option<f64> {
+        /// Copies from RAM that take about as long as one SSD read.
+        const SSD: f64 = 3.0;
+        let experts = self.ahead.as_ref()?.predictor.predict(prev, token)?;
+        let missing = experts.iter().map(|&idx| idx as usize).filter(|&idx| {
+            let early = self.guess.as_ref().is_some_and(|g| g.plan.holds(idx).is_some());
+            self.states[idx].vram_slot.is_none() && !early
+        });
+        Some(missing.map(|idx| if self.states[idx].ram.is_some() { 1.0 } else { SSD }).sum())
+    }
+
     /// The next verification computes `tokens` after `before`.
     pub fn note_verify_tokens(&mut self, before: u32, tokens: &[u32]) {
         if let Some(ahead) = self.ahead.as_mut() {
