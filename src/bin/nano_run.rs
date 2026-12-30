@@ -1090,7 +1090,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             .iter()
             .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
             .collect::<Result<_, _>>()?;
-        let mtp_prompt_entries = prompt_hidden.prefill(&mut model, &tokens, &stream)?;
+        let mtp_prompt_entries = prompt_hidden.prefill(&mut model, &tokens, spec_config.opts.batch_kv, &stream)?;
         let mtp_prompt_s = mtp_prompt_start.elapsed().as_secs_f64();
         if mtp_prompt_entries > 0 {
             println!(

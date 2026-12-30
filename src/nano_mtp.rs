@@ -207,6 +207,8 @@ pub struct NanoMtpModel {
     calib_host_down: Vec<u8>,
     // reusable pinned + device scratch for fast drafting
     concat_pinned: HostPinnedBuf,
+    /// Staging of [`Self::forward_kv_batch`], allocated on first use.
+    kv_batch_pinned: Option<HostPinnedBuf>,
     concat_dev: DeviceBuf<f32>,
     concat_done: GpuEvent,
     concat_pending: bool,
@@ -734,6 +736,7 @@ impl NanoMtpModel {
             calib_host_up,
             calib_host_down,
             concat_pinned,
+            kv_batch_pinned: None,
             concat_dev,
             concat_done,
             concat_pending: false,
@@ -967,6 +970,105 @@ impl NanoMtpModel {
     ) -> Result<(), String> {
         let _ = self.append_kv_step(main_gguf, h_prev, token, stream)?;
         Ok(())
+    }
+
+    /// [`Self::forward_kv_only`] for many tokens in one pass.  `h_prev` holds
+    /// one row per token.  Every kernel is batch-consistent, so the stored rows
+    /// equal those of single steps.
+    pub fn forward_kv_batch(
+        &mut self,
+        main_gguf: &GgufFile,
+        h_prev: &[f32],
+        tokens: &[u32],
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        const CHUNK: usize = 128;
+        let e = self.cfg.n_embd;
+        if h_prev.len() != tokens.len() * e {
+            return Err(format!(
+                "MTP KV batch has {} hidden values for {} tokens",
+                h_prev.len(),
+                tokens.len()
+            ));
+        }
+        // A window smaller than the batch keeps only its newest rows.
+        let skip = tokens.len().saturating_sub(self.kv_window);
+        let (h_prev, tokens) = (&h_prev[skip * e..], &tokens[skip..]);
+        let chunk = CHUNK.min(self.kv_window);
+        for (rows, part) in h_prev.chunks(chunk * e).zip(tokens.chunks(chunk)) {
+            self.append_kv_rows(main_gguf, rows, part, CHUNK, stream)?;
+        }
+        Ok(())
+    }
+
+    fn append_kv_rows(
+        &mut self,
+        main_gguf: &GgufFile,
+        h_prev: &[f32],
+        tokens: &[u32],
+        cap: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let t = tokens.len();
+        let (e, eps) = (self.cfg.n_embd, self.cfg.rms_eps);
+        let (kd, vd) = (self.cfg.key_length, self.cfg.value_length);
+        let idx_dim = self.cfg.indexer_head_size;
+        self.trim_cache_for(t, stream)?;
+        if self.concat_pending {
+            self.concat_done.synchronize()?;
+            self.concat_pending = false;
+        }
+        if self.kv_batch_pinned.is_none() {
+            self.kv_batch_pinned = Some(HostPinnedBuf::alloc(cap * 2 * e * 4, false)?);
+        }
+        let staging = self.kv_batch_pinned.as_mut().unwrap();
+        // SAFETY: the buffer holds `cap >= t` rows of `2 * e` floats and its
+        // last copy was waited for above.
+        let host = unsafe {
+            std::slice::from_raw_parts_mut(staging.as_mut_ptr() as *mut f32, t * 2 * e)
+        };
+        let embedding = if self.own_embedding {
+            &self.gguf
+        } else {
+            main_gguf
+        };
+        for ((dst, h), &token) in host.chunks_mut(2 * e).zip(h_prev.chunks(e)).zip(tokens) {
+            let embed = nano_embedding_row(embedding, e, token)?;
+            dst[..e].copy_from_slice(&rms_norm_host(&embed, &self.enorm_host, eps));
+            dst[e..].copy_from_slice(&rms_norm_host(h, &self.hnorm_host, eps));
+        }
+        let mut concat = DeviceBuf::<f32>::alloc(t * 2 * e)?;
+        gpu::memcpy_h2d_async(
+            concat.as_mut_ptr() as *mut c_void,
+            staging.as_ptr() as *const c_void,
+            t * 2 * e * 4,
+            Some(stream),
+        )?;
+        self.concat_done.record(Some(stream))?;
+        self.concat_pending = true;
+
+        let mut x = DeviceBuf::<f32>::alloc(t * e)?;
+        quant_matmul_q8_1_consistent(&concat, &self.eh_proj, &mut x, t, e, 2 * e, stream)?;
+        let mut attn_in = DeviceBuf::<f32>::alloc(t * e)?;
+        gpu::rms_norm_f32(&x, &self.attn_norm, &mut attn_in, t, e, eps, Some(stream))?;
+        let mut k = DeviceBuf::<f32>::alloc(t * kd)?;
+        let mut v = DeviceBuf::<f32>::alloc(t * vd)?;
+        let mut idx_raw = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        quant_matmul_q8_1_consistent(&attn_in, &self.attn_k, &mut k, t, kd, e, stream)?;
+        quant_matmul_q8_1_consistent(&attn_in, &self.attn_v, &mut v, t, vd, e, stream)?;
+        quant_matmul_q8_1_consistent(&attn_in, &self.idx_k, &mut idx_raw, t, idx_dim, e, stream)?;
+        let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        gpu::nano_sparse_layernorm_f32(
+            &idx_raw,
+            &self.idx_k_norm_w,
+            &self.idx_k_norm_b,
+            &mut idx_k,
+            t,
+            idx_dim,
+            self.cfg.layer_norm_eps,
+            Some(stream),
+        )?;
+        self.cache.append_device(&k, &v, &idx_k, stream)
     }
 
     /// One MTP forward.  `h_prev` is the target's final normalized hidden (or

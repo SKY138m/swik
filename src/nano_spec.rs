@@ -256,6 +256,7 @@ impl PromptHidden {
         &self,
         model: &mut NanoFullModel,
         prompt: &[u32],
+        batch: bool,
         stream: &GpuStream,
     ) -> Result<usize, String> {
         let NanoFullModel { gpu, cpu, mtp, .. } = model;
@@ -264,11 +265,25 @@ impl PromptHidden {
         };
         let e = self.n_embd;
         let rows = self.rows.len() / e;
+        if rows == 0 {
+            return Ok(0);
+        }
         let pairs = rows
             .saturating_sub(1)
             .min(mtp.kv_window.saturating_sub(1));
         // Row `i` holds the state after prompt token `first_row + i`.
         let first_row = prompt.len() - rows;
+        if batch && !mtp.calibration {
+            // Pair `p` joins the state after token `p - 1` with token `p`.
+            let first = rows - 1 - pairs;
+            mtp.forward_kv_batch(
+                &cpu.gguf,
+                &self.rows[first * e..(rows - 1) * e],
+                &prompt[prompt.len() - pairs..],
+                stream,
+            )?;
+            return Ok(pairs);
+        }
         for p in prompt.len() - pairs..prompt.len() {
             let row = p - 1 - first_row;
             let h = &self.rows[row * e..(row + 1) * e];
@@ -805,7 +820,16 @@ impl SpecSession {
             let gguf = &model.cpu.gguf;
             let ready = usize::from(!suffix);
             mtp.truncate_cache(start_cache + ready)?;
-            for j in ready..kept {
+            if self.cfg.opts.batch_kv && ready < kept {
+                let mut rows = Vec::with_capacity((kept - ready) * e);
+                if ready == 0 {
+                    rows.extend_from_slice(&self.h_pending);
+                }
+                rows.extend_from_slice(&plan.hidden[ready.saturating_sub(1) * e..(kept - 1) * e]);
+                mtp.forward_kv_batch(gguf, &rows, &candidates[ready..kept], stream)?;
+            }
+            let single = if self.cfg.opts.batch_kv { kept } else { ready };
+            for j in single..kept {
                 let h = match j {
                     0 => self.h_pending.as_slice(),
                     _ => &plan.hidden[(j - 1) * e..j * e],

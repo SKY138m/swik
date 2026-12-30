@@ -308,7 +308,7 @@ impl ChatBackend for NanoChatBackend {
 
         let _ = self.model.moe.prompt_boundary(&self.stream)?;
 
-        prompt_hidden.prefill(&mut self.model, &prompt_u32, &self.stream)?;
+        prompt_hidden.prefill(&mut self.model, &prompt_u32, self.spec.opts.batch_kv, &self.stream)?;
 
         let prompt_secs = t_pre.elapsed().as_secs_f64();
         let mut current = first_token.ok_or("prompt produced no next token")? as usize;

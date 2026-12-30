@@ -4,12 +4,15 @@
 
 /// Usage lines shared by both programs.
 pub const SPEC_USAGE: &str = "\
-       --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats";
+       --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats\n\
+       --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
     /// Longest suffix draft; 0 keeps the MTP draft width.
     pub long_copy: usize,
+    /// Fill the draft KV in batches instead of token by token.
+    pub batch_kv: bool,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -29,6 +32,7 @@ impl SpecOptions {
     ) -> Result<bool, String> {
         match flag {
             "--mtp-long-copy" => self.long_copy = number(flag, &value()?, 4, 31)?,
+            "--mtp-batch-kv" => self.batch_kv = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -98,6 +102,12 @@ mod tests {
         assert_eq!(parse(&["--mtp-long-copy", "31"]).unwrap().long_copy, 31);
         assert!(parse(&["--mtp-long-copy", "32"]).is_err());
         assert!(parse(&["--mtp-long-copy"]).is_err());
+    }
+
+    #[test]
+    fn switches_combine() {
+        let o = parse(&["--mtp-batch-kv", "--mtp-long-copy", "15"]).unwrap();
+        assert!(o.batch_kv && o.long_copy == 15);
     }
 
     #[test]
