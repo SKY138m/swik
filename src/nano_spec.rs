@@ -583,6 +583,19 @@ impl SpecSession {
         self
     }
 
+    /// Start from what [`Self::into_widths`] of an earlier answer returned.
+    pub fn with_widths(mut self, widths: Option<WidthPolicy>) -> Self {
+        if self.policy.is_some() && widths.is_some() {
+            self.policy = widths;
+        }
+        self
+    }
+
+    /// Acceptance and costs measured so far.
+    pub fn into_widths(self) -> Option<WidthPolicy> {
+        self.policy
+    }
+
     fn remember(&mut self, token: u32) {
         if let Some(s) = self.suffix.as_mut() {
             s.push(token as usize, true);
@@ -1018,6 +1031,19 @@ mod tests {
         s.remember(20);
         let d = s.suffix_draft(3, 7).unwrap();
         assert_eq!((d.tokens, d.source.file), (vec![21, 22, 23], Some(0)));
+    }
+
+    #[test]
+    fn measured_widths_pass_to_the_next_answer() {
+        let auto = SpecConfig { auto: true, ..Default::default() };
+        let mut first = session(auto.clone());
+        for _ in 0..20 {
+            first.policy.as_mut().unwrap().record(&[1.0], 0, 0.002, 0.02, 3.0);
+        }
+        let next = session(auto).with_widths(first.into_widths());
+        assert!(next.policy.as_ref().unwrap().mean_misses() > 1.0);
+        let fixed = SpecConfig { auto: false, ..Default::default() };
+        assert!(session(fixed).with_widths(next.into_widths()).policy.is_none());
     }
 
     fn record(width: usize, accepted: usize, round_s: f64, suffix: bool) -> RoundRecord {

@@ -13,6 +13,7 @@ use crate::nano::layout::NanoLayout;
 use crate::nano_full::NanoFullModel;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_spec::{MtpSource, PromptHidden, SpecConfig, SpecSession};
+use crate::spec_policy::WidthPolicy;
 use crate::probe::{default_cache_path, load_cache};
 use crate::sampling::{SamplingParams, TokenSampler};
 use crate::server::engine::{
@@ -77,6 +78,8 @@ pub struct NanoChatBackend {
     no_prefill_batch: bool,
     spec: SpecConfig,
     files: FileCopies,
+    /// Draft acceptance and costs measured in earlier answers.
+    widths: Option<WidthPolicy>,
     mtp_prefill: usize,
 }
 
@@ -164,6 +167,7 @@ impl NanoChatBackend {
             no_prefill_batch: cfg.no_prefill_batch,
             spec: cfg.spec.clone(),
             files: FileCopies::default(),
+            widths: None,
             mtp_prefill: cfg.mtp_prefill,
         })
     }
@@ -331,6 +335,7 @@ impl ChatBackend for NanoChatBackend {
                 .or_else(|| prompt_hidden.last())
                 .ok_or("MTP drafting needs prompt hidden state")?;
             let mut spec = SpecSession::new(self.spec.clone(), &req.prompt_tokens, hidden)?
+                .with_widths(self.widths.take())
                 .with_files(self.files.prepare(&req.prompt_tokens, &self.tokenizer));
             'answer: while completion_tokens < req.max_tokens {
                 if cancel.load(Ordering::Relaxed) {
@@ -372,6 +377,7 @@ impl ChatBackend for NanoChatBackend {
                 spec.stats.summary(),
                 completion_tokens as f64 / secs.max(1e-9)
             );
+            self.widths = spec.into_widths();
             if let Some(line) = self.model.moe.warehouse.read_ahead_summary() {
                 eprintln!("[swik serve] {line}");
             }

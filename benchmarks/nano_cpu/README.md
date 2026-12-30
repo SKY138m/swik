@@ -1952,6 +1952,7 @@ but **neither speed nor GPU output has been measured yet**.
 - An MTP draft whose last 5 tokens match earlier text continues with that text.
 - Up to 7 MTP tokens per round, chosen by measured acceptance and cost.
   The first draft of a round and later ones have their own acceptance tables.
+  The server keeps them, and the measured costs, for its next answer.
 - That cost includes the experts a token is expected to miss; uncertain last
   drafts that would need many copies are dropped before the verification.
 - The draft KV of all kept tokens, and of the prompt, is filled in one pass.
