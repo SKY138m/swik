@@ -17,7 +17,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 /// Upper bound for device buffers kept for reuse.  Per-layer activations are
@@ -29,47 +29,64 @@ const DEVICE_CACHE_MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct DeviceCache {
-    free: HashMap<usize, Vec<usize>>,
+    /// Buffers per size, with the time the size was last used.
+    free: HashMap<usize, (u64, Vec<usize>)>,
     cached_bytes: usize,
+    clock: u64,
 }
 
-fn device_cache() -> &'static Mutex<DeviceCache> {
+impl DeviceCache {
+    /// Take a buffer of exactly `bytes`, if one is cached.
+    fn take(&mut self, bytes: usize) -> Option<usize> {
+        self.clock += 1;
+        let (used, buffers) = self.free.get_mut(&bytes)?;
+        *used = self.clock;
+        let ptr = buffers.pop()?;
+        self.cached_bytes -= bytes;
+        Some(ptr)
+    }
+
+    /// Keep a buffer for reuse and return the ones to free.  A full cache lets
+    /// go of the sizes unused for longest: those of a long prompt would
+    /// otherwise stay and every later drop would wait for the GPU.
+    fn put(&mut self, ptr: usize, bytes: usize) -> Vec<usize> {
+        if bytes > DEVICE_CACHE_MAX_BUFFER_BYTES {
+            return vec![ptr];
+        }
+        let mut unused = Vec::new();
+        while self.cached_bytes + bytes > DEVICE_CACHE_MAX_BYTES {
+            let Some(size) = self
+                .free
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(&size, _)| size)
+            else {
+                break;
+            };
+            let buffers = &mut self.free.get_mut(&size).unwrap().1;
+            if let Some(old) = buffers.pop() {
+                unused.push(old);
+                self.cached_bytes -= size;
+            }
+            if buffers.is_empty() {
+                self.free.remove(&size);
+            }
+        }
+        self.clock += 1;
+        let entry = self.free.entry(bytes).or_default();
+        entry.0 = self.clock;
+        entry.1.push(ptr);
+        self.cached_bytes += bytes;
+        unused
+    }
+}
+
+fn device_cache() -> MutexGuard<'static, DeviceCache> {
     static CACHE: OnceLock<Mutex<DeviceCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
-}
-
-/// Take a cached device pointer of exactly `bytes` capacity, if one exists.
-fn device_cache_take(bytes: usize) -> Option<*mut c_void> {
-    if bytes == 0 || bytes > DEVICE_CACHE_MAX_BUFFER_BYTES {
-        return None;
-    }
-    let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let slot = cache.free.get_mut(&bytes)?;
-    let ptr = slot.pop()?;
-    if slot.is_empty() {
-        cache.free.remove(&bytes);
-    }
-    cache.cached_bytes = cache.cached_bytes.saturating_sub(bytes);
-    Some(ptr as *mut c_void)
-}
-
-/// Return a buffer to the cache.  Returns `false` when the caller should
-/// release it with `hipFree` instead (too large, or cache is full).
-fn device_cache_put(ptr: *mut c_void, bytes: usize) -> bool {
-    if ptr.is_null() || bytes == 0 || bytes > DEVICE_CACHE_MAX_BUFFER_BYTES {
-        return false;
-    }
-    let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.cached_bytes.saturating_add(bytes) > DEVICE_CACHE_MAX_BYTES {
-        return false;
-    }
-    cache
-        .free
-        .entry(bytes)
-        .or_default()
-        .push(ptr as usize);
-    cache.cached_bytes += bytes;
-    true
+    CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 static FREES: AtomicU64 = AtomicU64::new(0);
@@ -567,8 +584,9 @@ impl<T: GpuScalar> DeviceBuf<T> {
             .ok_or("DeviceBuf byte size overflow")?;
         let mut ptr = ptr::null_mut();
         if bytes > 0 {
-            if let Some(cached) = device_cache_take(bytes) {
-                ptr = cached;
+            let cached = device_cache().take(bytes);
+            if let Some(cached) = cached {
+                ptr = cached as *mut c_void;
             } else {
                 check_hip(unsafe { ffi::my_hip_malloc(&mut ptr, bytes) }, "hip_malloc")?;
             }
@@ -708,8 +726,9 @@ impl<T: GpuScalar> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let bytes = self.len * std::mem::size_of::<T>();
-            if !device_cache_put(self.ptr, bytes) {
-                free_device(self.ptr);
+            let unused = device_cache().put(self.ptr as usize, bytes);
+            for ptr in unused {
+                free_device(ptr as *mut c_void);
             }
             self.ptr = ptr::null_mut();
         }
@@ -6120,4 +6139,37 @@ pub fn attention_dflash_dev_f32(
         },
         "attention_dflash_dev_f32",
     )
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_full_cache_drops_the_sizes_unused_for_longest() {
+        let mut cache = DeviceCache::default();
+        // A long prompt fills the cache with sizes that decoding never asks for.
+        for i in 0..16 {
+            assert!(cache.put(100 + i, 8 * MIB - i).is_empty());
+        }
+        // Decoding brings its own sizes: old ones go, new ones are reused.
+        assert_eq!(cache.put(1, MIB), vec![100]);
+        assert!(cache.put(2, 2 * MIB).is_empty());
+        for _ in 0..50 {
+            assert_eq!(cache.take(MIB), Some(1));
+            assert_eq!(cache.take(2 * MIB), Some(2));
+            assert!(cache.put(1, MIB).is_empty());
+            assert!(cache.put(2, 2 * MIB).is_empty());
+        }
+        assert!(cache.cached_bytes <= DEVICE_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_buffer_over_the_limit_is_freed() {
+        let mut cache = DeviceCache::default();
+        assert_eq!(cache.put(7, DEVICE_CACHE_MAX_BUFFER_BYTES + 1), vec![7]);
+        assert_eq!(cache.cached_bytes, 0);
+    }
 }
