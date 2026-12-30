@@ -12,6 +12,7 @@
 //   - Correctness and readability first; tiling / WMMA / vectorized loads come later.
 
 #include "kernels.h"
+#include "wmma_common.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -19,8 +20,15 @@
 // Workgroup barrier for data exchanged through LDS (__shared__) only.
 // __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
 // in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+#if defined(__AMDGCN__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define LDS_WAIT() __asm__ volatile("s_wait_dscnt 0x0" ::: "memory")
+#else
+#define LDS_WAIT()
+#endif
 #define LDS_BARRIER()                                               \
     do {                                                            \
+        /* Some LLVM versions drop this wait from a "local" fence on gfx12. */ \
+        LDS_WAIT();                                                 \
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
         __builtin_amdgcn_s_barrier();                               \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
@@ -958,7 +966,26 @@ __global__ __launch_bounds__(256) void f32_to_f16_vec4_kernel(
     }
 }
 
-__global__ __launch_bounds__(256, 2) void matmul_wmma_f16_f32_128x128_gfx12_kernel(
+} // extern "C"
+
+namespace {
+
+// ============================================================================
+// Prompt GEMM for RDNA4: X(f16) * W(f16)^T -> Y, K in steps of 64.
+//   - A workgroup (8 waves) owns BM x 128 outputs, BM = 64 * WTM. Each wave
+//     keeps WTM x 4 WMMA tiles in registers.
+//   - The next K step is requested from VRAM before the current one is
+//     multiplied, so no wave waits a full memory round trip per step.
+//   - Barriers are split: a wave signals once it has read the last LDS
+//     fragments, multiplies them, and only then waits for the others.
+//   - Rows past M or N read a clamped valid row. Their products are never
+//     stored, so the load path needs no branches and no zero fill.
+//   - K steps go into every output in ascending order, 16 at a time. That order
+//     decides the bits, so results do not depend on the tile shape.
+// ============================================================================
+
+template <int WTM>
+__global__ __launch_bounds__(256, 2) void prompt_gemm_f16_kernel(
     const _Float16* __restrict__ x,
     const _Float16* __restrict__ w,
     float* __restrict__          y,
@@ -967,136 +994,138 @@ __global__ __launch_bounds__(256, 2) void matmul_wmma_f16_f32_128x128_gfx12_kern
     int32_t                      k,
     int32_t                      num_m_tiles,
     int32_t                      num_n_tiles,
-    int32_t                      group_m_max
+    int32_t                      group_m
 ) {
-    constexpr int BM = 128;
-    constexpr int BN = 128;
-    constexpr int BK = 64;
-    constexpr int PAD = 8; // avoids LDS bank conflicts (stride = 72 halves = 144 B)
+    constexpr int BM  = 64 * WTM;
+    constexpr int BN  = 128;
+    constexpr int BK  = 64;
+    constexpr int ROW = BK + 8;    // 144 B stride avoids LDS bank conflicts
+    constexpr int XP  = BM / 32;   // 16-byte loads per thread and K step
+    constexpr int WP  = BN / 32;
 
+    // Tiles are visited in groups of `group_m` M-tiles: a group sweeps all of W
+    // while its rows of X stay in cache.
     const int bid = static_cast<int>(blockIdx.x);
-    int tile_m, tile_n;
-    if (group_m_max >= num_m_tiles) {
-        tile_m = bid % num_m_tiles;
-        tile_n = bid / num_m_tiles;
-    } else {
-        const int tpg = group_m_max * num_n_tiles;
-        const int gid = bid / tpg;
-        const int fm  = gid * group_m_max;
-        const int gm  = min(group_m_max, num_m_tiles - fm);
-        const int ig  = bid - gid * tpg;
-        tile_m = fm + (ig % gm);
-        tile_n = ig / gm;
-    }
+    const int gid = bid / (group_m * num_n_tiles);
+    const int fm  = gid * group_m;
+    const int gm  = min(group_m, num_m_tiles - fm);
+    const int ig  = bid - fm * num_n_tiles;
+    const int block_m = (fm + ig % gm) * BM;
+    const int block_n = (ig / gm) * BN;
+    const int m_rows  = min(BM, m - block_m);
+    const int n_rows  = min(BN, n - block_n);
 
-    const int block_m = tile_m * BM;
-    const int block_n = tile_n * BN;
-
-    const int tid     = threadIdx.x; // 0..255
+    const int tid     = threadIdx.x;
     const int lane    = tid & 31;
-    const int wave_id = tid >> 5;    // 0..7
-    const int wm_id   = wave_id >> 1; // 0..3 (32 rows/wave = 2 WMMA-16)
-    const int wn_id   = wave_id & 1;  // 0..1 (64 cols/wave = 4 WMMA-16)
+    const int wave_id = tid >> 5;
+    const int wave_m  = (wave_id >> 1) * (WTM * 16);
+    const int wave_n  = (wave_id & 1) * 64;
     const int idx16   = lane & 15;
     const int half16  = lane >> 4;
 
-    __shared__ _Float16 s_a[BM][BK + PAD];
-    __shared__ _Float16 s_b[BN][BK + PAD];
+    __shared__ _Float16 s_a[BM][ROW];
+    __shared__ _Float16 s_b[BN][ROW];
 
-    const int l_col = (tid & 7) * 8; // 0, 8, ..., 56
-    const int l_r0  = tid >> 3;      // 0..31
+    const int l_col = (tid & 7) * 8;
+    const int l_row = tid >> 3;
 
-    const _Float16* xp[4];
-    const _Float16* wp[4];
+    // 32-bit byte offsets from the tile base keep addresses in one VGPR each.
+    const uint32_t row_bytes = static_cast<uint32_t>(k) * 2u;
+    const char* x_tile = reinterpret_cast<const char*>(x) + static_cast<size_t>(block_m) * row_bytes;
+    const char* w_tile = reinterpret_cast<const char*>(w) + static_cast<size_t>(block_n) * row_bytes;
+    uint32_t xo[XP], wo[WP];
     #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const int r = l_r0 + p * 32;
-        xp[p] = (block_m + r < m) ? (x + static_cast<size_t>(block_m + r) * k + l_col) : nullptr;
-        wp[p] = (block_n + r < n) ? (w + static_cast<size_t>(block_n + r) * k + l_col) : nullptr;
+    for (int p = 0; p < XP; ++p) {
+        xo[p] = static_cast<uint32_t>(min(l_row + p * 32, m_rows - 1)) * row_bytes + l_col * 2;
+    }
+    #pragma unroll
+    for (int p = 0; p < WP; ++p) {
+        wo[p] = static_cast<uint32_t>(min(l_row + p * 32, n_rows - 1)) * row_bytes + l_col * 2;
     }
 
-    fp32x8_t acc[2][4];
+    // Waves whose rows or columns are all past the edge only help with loading.
+    const bool live = wave_m < m_rows && wave_n < n_rows;
+
+    wmma::F32x8 acc[WTM][4];
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < WTM; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            acc[i][j] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        }
+        for (int j = 0; j < 4; ++j) acc[i][j] = wmma::F32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     }
 
-    // Prologue: load K-tile 0 into LDS
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const int r = l_r0 + p * 32;
-        *reinterpret_cast<uint4*>(&s_a[r][l_col]) = xp[p] ? *reinterpret_cast<const uint4*>(xp[p]) : uint4{0, 0, 0, 0};
-        *reinterpret_cast<uint4*>(&s_b[r][l_col]) = wp[p] ? *reinterpret_cast<const uint4*>(wp[p]) : uint4{0, 0, 0, 0};
-    }
-    __syncthreads();
-
-    for (int k0 = 0; k0 < k; k0 += BK) {
-        uint4 pa[4], pb[4];
-        const int nk = k0 + BK;
-        const bool has_next = (nk < k);
-
-        // Interleave next-K global prefetches with 4 K-steps of 2x4 WMMAs (32 WMMAs/wave)
+    wmma::U32x4 pa[XP], pb[WP];
+    auto fetch = [&](int k0) {
+        const char* xk = x_tile + static_cast<size_t>(k0) * 2;
+        const char* wk = w_tile + static_cast<size_t>(k0) * 2;
         #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            if (has_next) {
-                pa[ks] = xp[ks] ? *reinterpret_cast<const uint4*>(xp[ks] + nk) : uint4{0, 0, 0, 0};
-                pb[ks] = wp[ks] ? *reinterpret_cast<const uint4*>(wp[ks] + nk) : uint4{0, 0, 0, 0};
-            }
-            const int koff = ks * 16 + half16 * 8;
-            const fp16x8_t af0 = *reinterpret_cast<const fp16x8_t*>(&s_a[wm_id * 32 + idx16][koff]);
-            const fp16x8_t af1 = *reinterpret_cast<const fp16x8_t*>(&s_a[wm_id * 32 + 16 + idx16][koff]);
-            const fp16x8_t bf0 = *reinterpret_cast<const fp16x8_t*>(&s_b[wn_id * 64 + idx16][koff]);
-            const fp16x8_t bf1 = *reinterpret_cast<const fp16x8_t*>(&s_b[wn_id * 64 + 16 + idx16][koff]);
-            const fp16x8_t bf2 = *reinterpret_cast<const fp16x8_t*>(&s_b[wn_id * 64 + 32 + idx16][koff]);
-            const fp16x8_t bf3 = *reinterpret_cast<const fp16x8_t*>(&s_b[wn_id * 64 + 48 + idx16][koff]);
-#if defined(__gfx1200__) || defined(__gfx1201__)
-            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af0, bf0, acc[0][0]);
-            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af0, bf1, acc[0][1]);
-            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af0, bf2, acc[0][2]);
-            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af0, bf3, acc[0][3]);
-            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af1, bf0, acc[1][0]);
-            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af1, bf1, acc[1][1]);
-            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af1, bf2, acc[1][2]);
-            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af1, bf3, acc[1][3]);
-#else
-            (void)af0; (void)af1; (void)bf0; (void)bf1; (void)bf2; (void)bf3;
-#endif
-        }
-
-        if (has_next) {
-            __syncthreads();
+        for (int p = 0; p < WP; ++p) pb[p] = *reinterpret_cast<const wmma::U32x4*>(wk + wmma::opaque(wo[p]));
+        #pragma unroll
+        for (int p = 0; p < XP; ++p) pa[p] = *reinterpret_cast<const wmma::U32x4*>(xk + wmma::opaque(xo[p]));
+    };
+    auto stage = [&]() {
+        #pragma unroll
+        for (int p = 0; p < WP; ++p) *reinterpret_cast<wmma::U32x4*>(&s_b[l_row + p * 32][l_col]) = pb[p];
+        #pragma unroll
+        for (int p = 0; p < XP; ++p) *reinterpret_cast<wmma::U32x4*>(&s_a[l_row + p * 32][l_col]) = pa[p];
+    };
+    wmma::F16x8 af[WTM], bf[4];
+    auto read_frags = [&](int ks) {
+        const int koff = ks * 16 + half16 * 8;
+        #pragma unroll
+        for (int i = 0; i < WTM; ++i) af[i] = *reinterpret_cast<const wmma::F16x8*>(&s_a[wave_m + i * 16 + idx16][koff]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) bf[j] = *reinterpret_cast<const wmma::F16x8*>(&s_b[wave_n + j * 16 + idx16][koff]);
+    };
+    auto multiply = [&]() {
+        #pragma unroll
+        for (int i = 0; i < WTM; ++i) {
             #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int r = l_r0 + p * 32;
-                *reinterpret_cast<uint4*>(&s_a[r][l_col]) = pa[p];
-                *reinterpret_cast<uint4*>(&s_b[r][l_col]) = pb[p];
-            }
-            __syncthreads();
+            for (int j = 0; j < 4; ++j) acc[i][j] = wmma::step_f16(af[i], bf[j], acc[i][j]);
         }
+    };
+
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += BK) {
+        stage();
+        wmma::barrier_arrive();
+        const int next = k0 + BK;
+        if (next < k) fetch(next);
+        wmma::barrier_wait();
+        if (live) {
+            #pragma unroll
+            for (int ks = 0; ks < 3; ++ks) {
+                read_frags(ks);
+                multiply();
+            }
+            read_frags(3);
+        }
+        wmma::barrier_arrive();
+        if (live) multiply();
+        wmma::barrier_wait();
     }
 
-    // Store 2x4 16x16 output tiles
+    if (!live) return;
+    float* y_tile = y + static_cast<size_t>(block_m + wave_m + half16 * 8) * n + (block_n + wave_n + idx16);
+    const int m_left = m_rows - wave_m - half16 * 8;
+    const int n_left = n_rows - wave_n - idx16;
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int bm = block_m + wm_id * 32 + i * 16 + half16 * 8;
+    for (int i = 0; i < WTM; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int gn = block_n + wn_id * 64 + j * 16 + idx16;
-            if (gn < n) {
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int gm = bm + e;
-                    if (gm < m) {
-                        y[static_cast<size_t>(gm) * n + gn] = acc[i][j][e];
-                    }
-                }
+        for (int e = 0; e < 8; ++e) {
+            const int dm = i * 16 + e;
+            if (dm >= m_left) continue;
+            float* row = y_tile + static_cast<size_t>(dm) * n;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j * 16 < n_left) row[j * 16] = acc[i][j][e];
             }
         }
     }
 }
+
+} // namespace
+
+extern "C" {
 
 int32_t my_hip_f32_to_f16(
     const float* src,
@@ -1128,18 +1157,23 @@ int32_t my_hip_matmul_wmma_f16_f32(
     if (m <= 0 || n <= 0 || k <= 0 || (k & 63) != 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    const int32_t num_m = (m + 127) / 128;
-    const int32_t num_n = (n + 127) / 128;
-    // Keep X working set under ~48 MB L3 Infinity Cache: full M-column when X fits, else GROUP_M=8
-    const size_t x_bytes = static_cast<size_t>(m) * static_cast<size_t>(k) * 2u;
-    const int32_t group_m_max = (x_bytes > 48u * 1024u * 1024u) ? 8 : num_m;
-    hipLaunchKernelGGL(
-        matmul_wmma_f16_f32_128x128_gfx12_kernel,
-        dim3(num_m * num_n), dim3(256), 0, static_cast<hipStream_t>(stream),
-        reinterpret_cast<const _Float16*>(x_f16),
-        reinterpret_cast<const _Float16*>(w_f16),
-        y, m, n, k, num_m, num_n, group_m_max
-    );
+    // Each group sweeps all of W once. 16 MB of X per group stays in the
+    // last-level cache next to the part of W in use.
+    const int64_t x_row_bytes = static_cast<int64_t>(k) * 2;
+    const int32_t bm      = (m > 128) ? 256 : 128;
+    const int32_t num_m   = (m + bm - 1) / bm;
+    const int32_t num_n   = (n + 127) / 128;
+    const int64_t fit     = (16LL << 20) / (x_row_bytes * bm);
+    const int32_t group_m = static_cast<int32_t>(fit < 1 ? 1 : (fit > num_m ? num_m : fit));
+    const dim3 grid(static_cast<unsigned int>(num_m) * static_cast<unsigned int>(num_n));
+    const _Float16* x = reinterpret_cast<const _Float16*>(x_f16);
+    const _Float16* w = reinterpret_cast<const _Float16*>(w_f16);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (bm == 256) {
+        hipLaunchKernelGGL(prompt_gemm_f16_kernel<4>, grid, dim3(256), 0, s, x, w, y, m, n, k, num_m, num_n, group_m);
+    } else {
+        hipLaunchKernelGGL(prompt_gemm_f16_kernel<2>, grid, dim3(256), 0, s, x, w, y, m, n, k, num_m, num_n, group_m);
+    }
     return static_cast<int32_t>(hipGetLastError());
 }
 
