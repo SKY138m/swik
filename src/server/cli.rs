@@ -54,6 +54,9 @@ pub struct ServeArgs {
     pub mtp_own_head: bool,
     pub mtp_cpu_share: bool,
     pub mtp_suffix: bool,
+    pub dflash_model: Option<PathBuf>,
+    /// DFlash draft width 1..=15, 0 for no drafting, or `None` to choose per round.
+    pub dflash_draft: Option<usize>,
 }
 
 impl Default for ServeArgs {
@@ -96,6 +99,8 @@ impl Default for ServeArgs {
             mtp_own_head: false,
             mtp_cpu_share: false,
             mtp_suffix: true,
+            dflash_model: None,
+            dflash_draft: None,
         }
     }
 }
@@ -149,7 +154,12 @@ pub fn usage() -> String {
        --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
        --mtp-own-head              Use MTP file's own embedding/output head\n\
        --mtp-cpu-share             Compute some missed experts on the CPU; answers can change\n\
-       --no-mtp-suffix             Disable CPU suffix drafter shortcut"
+       --no-mtp-suffix             Disable CPU suffix drafter shortcut\n\
+       --dflash-model <path.gguf>  Nano DFlash-2 draft GGUF; greedy speculative decoding\n\
+       --dflash-auto               Choose the single-line draft width per round (default)\n\
+       --dflash-draft <0..15|auto> Fixed DFlash width; 0 disables drafting\n\
+       When both draft models are given, the measured faster one (MTP) is used by default;\n\
+       pass only --dflash-model to run DFlash."
         .into()
 }
 
@@ -324,6 +334,22 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--mtp-own-head" => cfg.mtp_own_head = true,
             "--mtp-cpu-share" => cfg.mtp_cpu_share = true,
             "--no-mtp-suffix" => cfg.mtp_suffix = false,
+            "--dflash-model" => cfg.dflash_model = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--dflash-auto" => cfg.dflash_draft = None,
+            "--dflash-draft" => {
+                let raw = next(&mut i, arg)?;
+                cfg.dflash_draft = match raw.as_str() {
+                    "auto" => None,
+                    _ => Some(
+                        raw.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n <= 15)
+                            .ok_or_else(|| {
+                                format!("invalid --dflash-draft: {raw} (use 0..15 or auto)")
+                            })?,
+                    ),
+                };
+            }
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
@@ -364,12 +390,43 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     } else {
         #[cfg(feature = "hip")]
         {
-            use crate::nano_spec::{SpecConfig, MAX_SPEC_WIDTH};
+            use crate::nano_spec::{
+                SpecConfig, AUTO_SPEC_WIDTH, MAX_SPEC_WIDTH, PREFER_DFLASH_WHEN_BOTH,
+            };
             use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
             use crate::warehouse::ReplacePolicy;
 
             let replace = ReplacePolicy::parse(&cfg.replace)
                 .ok_or_else(|| format!("unknown --replace {:?} (use score or lru)", cfg.replace))?;
+            let mtp_requested = cfg.mtp_model.is_some() && cfg.mtp_draft != Some(0);
+            let dflash_requested =
+                cfg.dflash_model.is_some() && cfg.dflash_draft != Some(0);
+            let use_dflash =
+                dflash_requested && (!mtp_requested || PREFER_DFLASH_WHEN_BOTH);
+            if dflash_requested && mtp_requested && !use_dflash {
+                eprintln!(
+                    "[swik serve] both drafters were given; using the measured faster MTP default (pass only --dflash-model to run DFlash)"
+                );
+            }
+            let spec = if use_dflash {
+                SpecConfig {
+                    auto: cfg.dflash_draft.is_none(),
+                    width: cfg
+                        .dflash_draft
+                        .filter(|&n| n > 0)
+                        .unwrap_or(AUTO_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    dflash: true,
+                    ..Default::default()
+                }
+            } else {
+                SpecConfig {
+                    auto: cfg.mtp_draft.is_none(),
+                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    ..Default::default()
+                }
+            };
             let nano_cfg = NanoBackendConfig {
                 model_path: cfg.model.clone().expect("validated above"),
                 served_model_name: cfg.served_model_name.clone(),
@@ -393,14 +450,18 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 counts_file: cfg.counts_file.clone(),
                 default_counts: cfg.default_counts.clone(),
                 warm_start: cfg.warm_start,
-                mtp_model: cfg.mtp_model.clone(),
-                mtp_enabled: cfg.mtp_draft != Some(0),
-                spec: SpecConfig {
-                    auto: cfg.mtp_draft.is_none(),
-                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
-                    suffix: cfg.mtp_suffix,
-                    ..Default::default()
+                mtp_model: if use_dflash {
+                    None
+                } else {
+                    cfg.mtp_model.clone()
                 },
+                mtp_enabled: !use_dflash && cfg.mtp_draft != Some(0),
+                dflash_model: if use_dflash {
+                    cfg.dflash_model.clone()
+                } else {
+                    None
+                },
+                spec,
                 mtp_experts: cfg.mtp_experts,
                 mtp_counts: cfg.mtp_counts.clone(),
                 mtp_expert_ids: cfg.mtp_expert_ids.clone(),
@@ -506,6 +567,20 @@ mod tests {
         assert_eq!(draft("3"), Ok(Some(3)));
         assert!(draft("4").is_err());
         assert!(draft("x").is_err());
+    }
+
+    #[test]
+    fn parses_dflash_model_and_widths() {
+        let auto = parse(&["--fake", "--dflash-model", "d.gguf"]).unwrap();
+        assert_eq!(
+            auto.dflash_model.as_deref(),
+            Some(std::path::Path::new("d.gguf"))
+        );
+        assert_eq!(auto.dflash_draft, None);
+        let fixed = parse(&["--fake", "--dflash-draft", "7"]).unwrap();
+        assert_eq!(fixed.dflash_draft, Some(7));
+        assert!(parse(&["--fake", "--dflash-draft", "16"]).is_err());
+        assert!(parse(&["--fake", "--dflash-model"]).is_err());
     }
 
     #[test]

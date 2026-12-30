@@ -683,11 +683,12 @@ __global__ __launch_bounds__(kScanThreads) void shortlist_f32_kernel(
 }
 
 // Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to the top-16 winners.
-__global__ __launch_bounds__(512) void topk16_logits_f32_kernel(
+__global__ __launch_bounds__(512) void topk_logits_f32_kernel(
     const float* __restrict__ logits,
-    int32_t* __restrict__     out_ids,    // [m, 16]
-    float* __restrict__       out_scores, // [m, 16]
+    int32_t* __restrict__     out_ids,    // [m, top_k]
+    float* __restrict__       out_scores, // [m, top_k]
     int32_t                   n_vocab,
+    int32_t                   top_k,
     float                     scale,
     float                     softcap
 ) {
@@ -695,14 +696,22 @@ __global__ __launch_bounds__(512) void topk16_logits_f32_kernel(
     const int tid = threadIdx.x; // 0..511
     const float* r = logits + static_cast<size_t>(row) * n_vocab;
 
-    // 1-pass per-thread Top-4 (512 x 4 = 2048 candidates -> exact Top-16 in 1 DRAM pass!)
-    float   bv[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
-    int32_t bi[4] = {0, 0, 0, 0};
+    // One DRAM pass per row.  Each thread keeps its eight best entries; the
+    // 512 x 8 candidate pool is large enough for the 16- and 32-entry selector
+    // lists used by Glimmer and Nano DFlash-2.
+    constexpr int32_t BUF = 8;
+    float   bv[BUF];
+    int32_t bi[BUF];
+    #pragma unroll
+    for (int32_t j = 0; j < BUF; ++j) {
+        bv[j] = -FLT_MAX;
+        bi[j] = 0;
+    }
 
     for (int i = tid; i < n_vocab; i += 512) {
         const float v = r[i];
-        if (v > bv[3]) {
-            int pos = 3;
+        if (v > bv[BUF - 1]) {
+            int pos = BUF - 1;
             while (pos > 0 && (v > bv[pos - 1] || (v == bv[pos - 1] && i < bi[pos - 1]))) {
                 bv[pos] = bv[pos - 1];
                 bi[pos] = bi[pos - 1];
@@ -717,9 +726,9 @@ __global__ __launch_bounds__(512) void topk16_logits_f32_kernel(
     __shared__ int32_t s_idx[512];
     int cur_slot = 0;
 
-    for (int k = 0; k < 16; ++k) {
-        s_val[tid] = (cur_slot < 4) ? bv[cur_slot] : -FLT_MAX;
-        s_idx[tid] = (cur_slot < 4) ? bi[cur_slot] : 0;
+    for (int k = 0; k < top_k; ++k) {
+        s_val[tid] = (cur_slot < BUF) ? bv[cur_slot] : -FLT_MAX;
+        s_idx[tid] = (cur_slot < BUF) ? bi[cur_slot] : 0;
         __syncthreads();
         for (int s = 256; s > 0; s >>= 1) {
             if (tid < s) {
@@ -733,14 +742,14 @@ __global__ __launch_bounds__(512) void topk16_logits_f32_kernel(
         }
         const int32_t win_idx = s_idx[0];
         if (tid == 0) {
-            out_ids[row * 16 + k] = win_idx;
+            out_ids[static_cast<size_t>(row) * top_k + k] = win_idx;
             const float raw = s_val[0];
             const float sc = (softcap > 0.0f)
                 ? (softcap * tanhf((raw * scale) / softcap))
                 : (raw * scale);
-            out_scores[row * 16 + k] = sc;
+            out_scores[static_cast<size_t>(row) * top_k + k] = sc;
         }
-        if (cur_slot < 4 && bi[cur_slot] == win_idx) {
+        if (cur_slot < BUF && bi[cur_slot] == win_idx) {
             ++cur_slot;
         }
         __syncthreads();
@@ -764,22 +773,28 @@ __global__ __launch_bounds__(256) void copy_tap_f32_kernel(
 
 __global__ __launch_bounds__(256) void dflash_conv_f32_kernel(
     const float* __restrict__ x,     // [rows, H]
-    const float* __restrict__ delta, // [rows, 1664]
-    const float* __restrict__ base,  // [2, 2, H]
+    const float* __restrict__ delta, // [rows, 2, ck, H / cg]
+    const float* __restrict__ base,  // [2, ck, H]
     float* __restrict__       out,   // [rows, H]
     int32_t                   H,
-    int32_t                   side
+    int32_t                   side,
+    int32_t                   ck,
+    int32_t                   cg
 ) {
     const int b = blockIdx.x;
+    const int ng = H / cg;
+    const size_t dstride = static_cast<size_t>(2 * ck * ng);
     const size_t row = static_cast<size_t>(b) * H;
-    const float* dl = delta + static_cast<size_t>(b) * 1664 + side * 832;
-    const float* bc = base + static_cast<size_t>(side) * 2 * H;
-    const float* bp = bc + H;
+    const float* dl = delta + static_cast<size_t>(b) * dstride
+                    + static_cast<size_t>(side) * ck * ng;
+    const float* bc = base + static_cast<size_t>(side) * ck * H;
     for (int c = threadIdx.x; c < H; c += 256) {
-        const int g = c >> 4;
-        float v = (bc[c] + dl[g]) * x[row + c];
-        if (b > 0) {
-            v = fmaf(bp[c] + dl[416 + g], x[row - H + c], v);
+        const int g = c / cg;
+        float v = 0.0f;
+        for (int tap = 0; tap < ck && tap <= b; ++tap) {
+            const float w = bc[static_cast<size_t>(tap) * H + c]
+                          + dl[static_cast<size_t>(tap) * ng + g];
+            v = fmaf(w, x[row - static_cast<size_t>(tap) * H + c], v);
         }
         out[row + c] = v;
     }
@@ -788,30 +803,36 @@ __global__ __launch_bounds__(256) void dflash_conv_f32_kernel(
 __global__ __launch_bounds__(256) void dflash_conv_add_rms_norm_f32_kernel(
     float* __restrict__       res_io, // [rows, H]
     const float* __restrict__ branch, // [rows, H]
-    const float* __restrict__ delta,  // [rows, 1664]
-    const float* __restrict__ base,   // [2, 2, H]
+    const float* __restrict__ delta,  // [rows, 2, ck, H / cg]
+    const float* __restrict__ base,   // [2, ck, H]
     const float* __restrict__ norm_w, // [H]
     float* __restrict__       out_norm, // [rows - norm_start, H]
     int32_t                   H,
     int32_t                   side,
     float                     eps,
-    int32_t                   norm_start
+    int32_t                   norm_start,
+    int32_t                   ck,
+    int32_t                   cg
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
+    const int ng = H / cg;
+    const size_t dstride = static_cast<size_t>(2 * ck * ng);
     const size_t row = static_cast<size_t>(b) * H;
-    const float* dl = delta + static_cast<size_t>(b) * 1664 + side * 832;
-    const float* bc = base + static_cast<size_t>(side) * 2 * H;
-    const float* bp = bc + H;
+    const float* dl = delta + static_cast<size_t>(b) * dstride
+                    + static_cast<size_t>(side) * ck * ng;
+    const float* bc = base + static_cast<size_t>(side) * ck * H;
 
     float ss = 0.0f;
     for (int c = tid; c < H; c += 256) {
-        const int g = c >> 4;
-        float v = (bc[c] + dl[g]) * branch[row + c];
-        if (b > 0) {
-            v = fmaf(bp[c] + dl[416 + g], branch[row - H + c], v);
+        const int g = c / cg;
+        float v = 0.0f;
+        for (int tap = 0; tap < ck && tap <= b; ++tap) {
+            const float w = bc[static_cast<size_t>(tap) * H + c]
+                          + dl[static_cast<size_t>(tap) * ng + g];
+            v = fmaf(w, branch[row - static_cast<size_t>(tap) * H + c], v);
         }
         const float rv = res_io[row + c] + v;
         res_io[row + c] = rv;
@@ -882,9 +903,31 @@ int32_t my_hip_topk16_logits_f32(
 ) {
     if (m <= 0 || n_vocab < 16) return static_cast<int32_t>(hipErrorInvalidValue);
     hipLaunchKernelGGL(
-        topk16_logits_f32_kernel,
+        topk_logits_f32_kernel,
         dim3(m), dim3(512), 0, static_cast<hipStream_t>(stream),
-        logits, out_ids, out_scores, n_vocab, scale, softcap
+        logits, out_ids, out_scores, n_vocab, 16, scale, softcap
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_topk_logits_f32(
+    const float* logits,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    int32_t      top_k,
+    float        scale,
+    float        softcap,
+    void*        stream
+) {
+    if (m <= 0 || top_k <= 0 || top_k > 32 || n_vocab < top_k) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        topk_logits_f32_kernel,
+        dim3(m), dim3(512), 0, static_cast<hipStream_t>(stream),
+        logits, out_ids, out_scores, n_vocab, top_k, scale, softcap
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -915,13 +958,17 @@ int32_t my_hip_dflash_conv_f32(
     int32_t      rows,
     int32_t      H,
     int32_t      side,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 ) {
-    if (rows <= 0 || H <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    if (rows <= 0 || H <= 0 || ck <= 0 || cg <= 0 || H % cg != 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
     hipLaunchKernelGGL(
         dflash_conv_f32_kernel,
         dim3(rows), dim3(256), 0, static_cast<hipStream_t>(stream),
-        x, delta, base, out, H, side
+        x, delta, base, out, H, side, ck, cg
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -938,13 +985,17 @@ int32_t my_hip_dflash_conv_add_rms_norm_f32(
     int32_t      side,
     float        eps,
     int32_t      norm_start,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 ) {
-    if (rows <= 0 || H <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    if (rows <= 0 || H <= 0 || ck <= 0 || cg <= 0 || H % cg != 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
     hipLaunchKernelGGL(
         dflash_conv_add_rms_norm_f32_kernel,
         dim3(rows), dim3(256), 0, static_cast<hipStream_t>(stream),
-        res_io, branch, delta, base, norm_w, out_norm, H, side, eps, norm_start
+        res_io, branch, delta, base, norm_w, out_norm, H, side, eps, norm_start, ck, cg
     );
     return static_cast<int32_t>(hipGetLastError());
 }

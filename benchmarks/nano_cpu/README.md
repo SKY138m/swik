@@ -2036,3 +2036,110 @@ window was not filled.
   through the sampled MTP path and logged sampled acceptance separately
   (`35/54` drafts, positions 0:18/26, 1:7/11, 2:2/3, 3:1/2, 4:0/1) plus one
   suffix round (`2/7`).
+
+## DFlash-2 decoding
+
+`nano_run generate --dflash-model PATH` and
+`swik serve --dflash-model PATH` use the single-line Nano DFlash-2 drafter in
+`src/dflash.rs`.  The target verifies every token, so greedy answers are the
+target's own argmax.  DFlash drafting is greedy-only; a sampled server request
+uses MTP when MTP is the selected engine, otherwise ordinary decoding.
+
+- The GGUF config reader understands both DFlash-2 shapes:
+  Glimmer's `conv_kernel=2`/`selector_top_k=16` and Nano's
+  `conv_kernel=4`, `conv_group=16`, `sliding_window=4096`,
+  `rope_pattern=[true,true,true,true,false]`,
+  `sliding_window_pattern=[true,true,true,true,false]`, and
+  `selector_top_k=32`.  The last Nano layer attends without RoPE over the full
+  context; the first four use the 4096 sliding window.  The target tap layers
+  are `[1, 11, 20, 30, 40]` (normalized mixer inputs at 1/11/20/30 and the
+  final norm at 40).
+- If `dflash.mask_token_id` is absent, a 3072-wide Nano file uses token 999
+  (the config value of both published Nano DFlash-2 models) and other files
+  keep the Glimmer default 201818.
+- A block `[anchor, mask x 15]` proposes up to 15 candidate tokens in one
+  pass.  The rank-256 predecessor/successor selector walks the top-K
+  candidates.  `WidthPolicy` uses each position's selector-score margin and
+  expected expert misses: `go_on` chooses the verified length, then `keep`
+  trims it once more.  Auto mode starts from a width of 7.  Because one
+  DFlash block computes all rows in a fixed pass, its round block time is a
+  fixed cost and an extra drafted token has zero marginal drafting cost; the
+  policy records that block time separately (`block_s`) and sets the
+  per-token draft cost to zero.  No draft tree is built for Nano.
+- Prompt and verify taps are captured during the target forward pass.  Prompt
+  taps are collected in prefill chunks and ingested into the DFlash KV cache;
+  verify taps are captured for all candidates and only the committed prefix is
+  ingested, overwriting the proposal block rows.  Large prompt chunks hold
+  their F16 taps in host RAM (about 240 MiB / 251.7 MB for an 8192-token
+  chunk).
+- DFlash KV is allocated on the GPU for the target's token capacity
+  (`5 * 2 * (max_tokens + 16) * 1024 * 4` bytes, about 1.25 GiB / 1.34 GB at a
+  32768 context).
+- `--no-mtp-suffix` also turns off the shared suffix shortcut for DFlash.
+  `--dflash-draft N` fixes the width 1..15, `--dflash-auto` chooses it per
+  round, and `--dflash-debug` prints one line per DFlash round.  The server
+  keeps the learned `WidthPolicy` between answers for either drafter.
+- Tested files: the converted TensorFold base `base-q8_0.gguf` and a local
+  IQ2_S-fine-tuned `dflash2-nano-IQ2_S-q8_0.gguf`, both from the TensorFold
+  DFlash-2 config.  The published Code variant
+  (`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`) has the same config values.
+  A Q4_K-quantized file containing Q6_K tensors (`blk.2/4.attn_v`,
+  `blk.2/4.ffn_down`) is rejected by the current GPU weight repacker; use the
+  Q8_0/BF16 file or a Q4_K-only conversion.
+- Both draft models may be passed.  The IQ2_S comparison below measured MTP
+  faster on code, English, and Korean, so MTP is the default when both
+  `--mtp-model` and `--dflash-model` are given; omit the MTP flag to use DFlash.
+
+### DFlash-2 checks
+
+All checks used the official IQ2_S target, the locally converted `q8_0`
+DFlash-2 files, and `--expert-slots 1000`.
+
+- `cargo test --lib`: 206 passed, 2 ignored.  `cargo check --all-targets` and
+  the release builds of `nano_run`, `swik`, `nano_dflash_check`, and
+  `nano_mtp_check` passed.
+- `nano_dflash_check all` compared the generalized kernels with a CPU
+  reference: Nano `h=3072, ck=4, cg=16` and Glimmer `h=6656, ck=2, cg=16`
+  plain conv were bitwise equal; fused conv+residual+RMSNorm had
+  `norm_rel_l2` 4.14e-7 and 4.16e-7; Top-K ids were exact for k=16, k=32, and
+  the k=16 kernel wrapper.
+- Greedy answers: 128 generated tokens matched no-draft for `code-02`,
+  `en-03`, and `ko-03` with both DFlash (`--dflash-model ... --n-gen 128`) and
+  MTP (`--mtp-model ... --mtp-auto --n-gen 128`).  The converted TensorFold
+  base `base-q8_0.gguf` also matched no-draft on all three.
+- Decode time (`[generate] decode_time`, single runs; `--n-gen 128
+  --expert-slots 1000 --hit-timeline`, warm start on, suffix on).  The DFlash
+  column used the IQ2_S-fine-tuned q8_0 file; the MTP column used `--mtp-auto`:
+
+| Question | No draft | MTP auto | DFlash auto |
+| --- | ---: | ---: | ---: |
+| code-02 | 7.658 s | 4.445 s | 4.640 s |
+| en-03 | 7.021 s | 4.271 s | 4.870 s |
+| ko-03 | 5.637 s | 4.208 s | 4.871 s |
+
+  MTP auto drafted/accepted 77/105, 55/89, and 49/104 in its own rounds;
+  DFlash auto drafted/accepted 77/96, 52/85, and 33/99, and emitted 128, 112,
+  and 124 tokens in its DFlash-only rounds (the rest came from suffix rounds
+  where one was available).  Load, expert placement, and thermal state make
+  these single-run numbers noisy; the relative order was the same in an
+  earlier comparison where MTP also won all three prompts.
+- A longer `en-03` run with `--n-gen 512` also kept greedy output identical:
+  MTP auto decoded in 16.342 s (286 rounds, 202/337 drafts accepted), while
+  DFlash auto decoded in 18.929 s (303 DFlash rounds, 188/343 accepted, plus
+  12 suffix rounds).  The longer run also kept acceptance and width decisions
+  stable past the 16-round policy warmup.
+- The converted TensorFold base `base-q8_0.gguf` also ran: decode time was
+  7.640 s (code-02), 5.186 s (en-03), and 5.087 s (ko-03), with DFlash
+  acceptance 69/95, 46/85, and 35/97.
+- Server greedy check: a `/v1/chat/completions` request with `temperature: 0`
+  and 24 tokens returned identical `content` and `reasoning_content` with and
+  without `--dflash-model`; the DFlash request logged
+  `dflash rounds=8 accepted=16/19 (84%) confirmed/round=3.00 ... 26.3 tok/s`
+  and `predicted_ms` 914 versus 1348 for no draft.
+- `nano_mtp_check mxfp4`, `verify`, `observe`, `fresh`, and `heads` pass after
+  the shared kernel changes; the MTP kernels and verification path did not
+  change.
+- `glimmer_run` loaded the existing Glimmer
+  `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` and completed a 6-token run with
+  `--draft-k 3` (4 proposal rounds, 0/9 accepted on the two-token smoke
+  prompt), so the Glimmer config and selector path still execute.

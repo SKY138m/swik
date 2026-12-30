@@ -4035,6 +4035,47 @@ pub fn topk16_logits_f32(
     )
 }
 
+/// Per-row Top-`top_k` (<= 32) over [m, n_vocab] logits with logit_scale +
+/// softcap applied to winners.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_logits_f32(
+    logits: &DeviceBuf<f32>,
+    out_ids: &mut DeviceBuf<i32>,
+    out_scores: &mut DeviceBuf<f32>,
+    m: usize,
+    n_vocab: usize,
+    top_k: usize,
+    scale: f32,
+    softcap: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if top_k == 0 || top_k > 32 {
+        return Err(format!("topk_logits_f32 supports 1..=32 candidates, got {top_k}"));
+    }
+    if logits.len() < m * n_vocab
+        || out_ids.len() < m * top_k
+        || out_scores.len() < m * top_k
+    {
+        return Err("topk_logits_f32 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_topk_logits_f32(
+                logits.as_ptr(),
+                out_ids.as_mut_ptr(),
+                out_scores.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_vocab).map_err(|_| "n_vocab overflow")?,
+                i32::try_from(top_k).map_err(|_| "top_k overflow")?,
+                scale,
+                softcap,
+                stream_ptr(stream),
+            )
+        },
+        "topk_logits_f32",
+    )
+}
+
 /// Copy hidden state [m, dim] into tap buffer [m, n_taps * dim] at slice `tap_idx`.
 pub fn copy_tap_f32(
     src: &DeviceBuf<f32>,
@@ -4074,9 +4115,20 @@ pub fn dflash_conv_f32(
     rows: usize,
     h: usize,
     side: usize,
+    ck: usize,
+    cg: usize,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
-    if x.len() < rows * h || delta.len() < rows * 1664 || base.len() < 4 * h || out.len() < rows * h {
+    if ck == 0 || cg == 0 || h % cg != 0 {
+        return Err(format!("dflash_conv_f32 bad conv shape: h={h} ck={ck} cg={cg}"));
+    }
+    let ng = h / cg;
+    let delta_dim = 2 * ck * ng;
+    if x.len() < rows * h
+        || delta.len() < rows * delta_dim
+        || base.len() < 2 * ck * h
+        || out.len() < rows * h
+    {
         return Err("dflash_conv_f32 buffer too small".into());
     }
     check_hip(
@@ -4089,6 +4141,8 @@ pub fn dflash_conv_f32(
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
                 i32::try_from(h).map_err(|_| "h overflow")?,
                 i32::try_from(side).map_err(|_| "side overflow")?,
+                i32::try_from(ck).map_err(|_| "ck overflow")?,
+                i32::try_from(cg).map_err(|_| "cg overflow")?,
                 stream_ptr(stream),
             )
         },
@@ -4110,9 +4164,22 @@ pub fn dflash_conv_add_rms_norm_f32(
     side: usize,
     eps: f32,
     norm_start: usize,
+    ck: usize,
+    cg: usize,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
-    if res_io.len() < rows * h || branch.len() < rows * h || delta.len() < rows * 1664 || base.len() < 4 * h {
+    if ck == 0 || cg == 0 || h % cg != 0 {
+        return Err(format!(
+            "dflash_conv_add_rms_norm_f32 bad conv shape: h={h} ck={ck} cg={cg}"
+        ));
+    }
+    let ng = h / cg;
+    let delta_dim = 2 * ck * ng;
+    if res_io.len() < rows * h
+        || branch.len() < rows * h
+        || delta.len() < rows * delta_dim
+        || base.len() < 2 * ck * h
+    {
         return Err("dflash_conv_add_rms_norm_f32 buffer too small".into());
     }
     check_hip(
@@ -4129,6 +4196,8 @@ pub fn dflash_conv_add_rms_norm_f32(
                 i32::try_from(side).map_err(|_| "side overflow")?,
                 eps,
                 i32::try_from(norm_start).map_err(|_| "norm_start overflow")?,
+                i32::try_from(ck).map_err(|_| "ck overflow")?,
+                i32::try_from(cg).map_err(|_| "cg overflow")?,
                 stream_ptr(stream),
             )
         },
