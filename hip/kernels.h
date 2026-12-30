@@ -318,6 +318,12 @@ int32_t my_hip_glimmer_gemv_q8_1_f32(
     void*               stream
 );
 
+/// Input of a Glimmer decode step: copies the position and the embedding row (n
+/// floats, a multiple of 4) from mapped host memory.
+int32_t my_hip_glimmer_step_input(
+    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n, void* stream
+);
+
 /// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.
 int32_t my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
     float*       x,

@@ -740,8 +740,14 @@ impl<'a> GlimmerGpuModel<'a> {
             let n_layer = self.cfg.n_layer;
 
             stream.sync()?;
+            state.work.decode_graph = None;
+            let io = match state.work.decode_io.take() {
+                Some(io) => io,
+                None => gpu::GlimmerStepIo::new(n_embd)?,
+            };
             stream.begin_capture()?;
 
+            io.record_input(&mut state.work.decode_pos, &mut state.work.x, s)?;
             // embd_norm + layer 0 pre-attention norm + Q8_1
             gpu::rms_norm_no_weight_f32_inplace(&mut state.work.x, 1, n_embd, eps, s)?;
             gpu::rms_norm_f32(&state.work.x, &self.layers[0].attn_norm, &mut state.work.norm_buf, 1, n_embd, eps, s)?;
@@ -830,22 +836,24 @@ impl<'a> GlimmerGpuModel<'a> {
 
             self.output_weight.decode_gemv(&state.work.q8_1_buf, &mut state.work.logits, s)?;
             // softcap * tanh(x * scale / softcap) is strictly monotonic, so argmax(logits) is identical!
-            gpu::argmax_f32(&state.work.logits, &mut state.work.next_token_idx, s)?;
+            io.record_argmax(&state.work.logits, s)?;
 
             let exec = stream.end_capture_instantiate()?;
             state.work.decode_graph = Some(exec);
+            state.work.decode_io = Some(io);
             state.work.decode_graph_key = key;
         }
 
-        // Upload 1 embedding row (26 KB) + pos (4 B), launch entire 52-layer graph in 1 call!
         self.lookup_embeddings_host(&[token_id], &mut state.work.host_embd_tmp);
-        gpu::copy_prefix_h2d(&mut state.work.x, &state.work.host_embd_tmp, Some(stream))?;
-        let pos_arr = [pos as i32];
-        gpu::copy_prefix_h2d(&mut state.work.decode_pos, &pos_arr, Some(stream))?;
-        state.work.decode_graph.as_ref().unwrap().launch(stream)?;
-
-        let next = state.work.next_token_idx.to_vec(Some(stream))?[0] as usize;
-        Ok(next)
+        let work = &mut state.work;
+        let (Some(graph), Some(io)) = (work.decode_graph.as_ref(), work.decode_io.as_mut())
+        else {
+            return Err("decode graph was not captured".into());
+        };
+        io.set_input(pos as i32, &work.host_embd_tmp)?;
+        // The whole step is one graph launch.
+        graph.launch(stream)?;
+        Ok(io.next_token(stream)? as usize)
     }
 
     /// Cold-cache per-component & per-quant-type decode profiler (all 52 layers + lm_head).
@@ -2298,6 +2306,7 @@ pub struct GlimmerGpuWorkspace {
     pub next_token_idx: DeviceBuf<i32>,
     pub decode_pos: DeviceBuf<i32>,
     pub decode_graph: Option<GpuGraphExec>,
+    decode_io: Option<gpu::GlimmerStepIo>,
     pub decode_graph_key: (usize, usize),
     pub verify_pos: DeviceBuf<i32>,
     pub verify_depths: DeviceBuf<i32>,
@@ -2368,6 +2377,7 @@ impl GlimmerGpuWorkspace {
             next_token_idx: DeviceBuf::alloc(1)?,
             decode_pos: DeviceBuf::alloc(1)?,
             decode_graph: None,
+            decode_io: None,
             decode_graph_key: (0, 0),
             verify_pos: DeviceBuf::alloc(1)?,
             verify_depths: DeviceBuf::alloc(16)?,

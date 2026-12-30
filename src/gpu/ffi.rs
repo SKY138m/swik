@@ -314,6 +314,15 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_glimmer_step_input(
+        host_pos: *const i32,
+        host_x: *const f32,
+        d_pos: *mut i32,
+        x: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
         x: *mut f32,
         delta: *const f32,

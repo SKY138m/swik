@@ -1483,6 +1483,72 @@ pub fn glimmer_gemv_q8_1_f32(
     )
 }
 
+/// What one Glimmer decode step gets from the host and gives back, in pinned
+/// memory that the GPU reads and writes itself.  Copies from and to ordinary
+/// memory leave the GPU idle between two tokens.
+pub struct GlimmerStepIo {
+    host: HostPinnedBuf,
+}
+
+impl GlimmerStepIo {
+    const ROW: usize = 256; // offset of the embedding row; the token and the position come first
+
+    pub fn new(n_embd: usize) -> Result<Self, String> {
+        Ok(Self { host: HostPinnedBuf::alloc(Self::ROW + n_embd * 4, true)? })
+    }
+
+    /// Record the kernel that brings the input of a step into VRAM.
+    pub fn record_input(
+        &self,
+        d_pos: &mut DeviceBuf<i32>,
+        x: &mut DeviceBuf<f32>,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let n = (self.host.len() - Self::ROW) / 4;
+        if d_pos.len() < 1 || x.len() < n {
+            return Err("glimmer_step_input invalid buffer lengths".into());
+        }
+        let base = self.host.device_ptr()? as *const u8;
+        check_hip(
+            unsafe {
+                ffi::my_hip_glimmer_step_input(
+                    base.add(4) as *const i32,
+                    base.add(Self::ROW) as *const f32,
+                    d_pos.as_mut_ptr(),
+                    x.as_mut_ptr(),
+                    i32::try_from(n).map_err(|_| "n_embd overflow")?,
+                    stream_ptr(stream),
+                )
+            },
+            "glimmer_step_input",
+        )
+    }
+
+    /// Record the choice of the next token; [`Self::next_token`] reads it.
+    pub fn record_argmax(&self, logits: &DeviceBuf<f32>, stream: Option<&GpuStream>) -> Result<(), String> {
+        let n = i32::try_from(logits.len()).map_err(|_| "n overflow")?;
+        let out = self.host.device_ptr()? as *mut i32;
+        check_hip(unsafe { ffi::my_hip_argmax_f32(logits.as_ptr(), out, n, stream_ptr(stream)) }, "argmax_f32")
+    }
+
+    /// Set the input of the next step.  No step may be running.
+    pub fn set_input(&mut self, pos: i32, row: &[f32]) -> Result<(), String> {
+        let host = self.host.as_mut_slice();
+        if host.len() != Self::ROW + row.len() * 4 {
+            return Err("glimmer step input has the wrong length".into());
+        }
+        host[4..8].copy_from_slice(&pos.to_ne_bytes());
+        host[Self::ROW..].copy_from_slice(unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) });
+        Ok(())
+    }
+
+    /// Wait for the step on `stream` and return its token.
+    pub fn next_token(&self, stream: &GpuStream) -> Result<i32, String> {
+        stream.sync()?;
+        Ok(unsafe { std::ptr::read_volatile(self.host.as_ptr() as *const i32) })
+    }
+}
+
 /// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.
 #[allow(clippy::too_many_arguments)]
 pub fn post_norm_add_rms_norm_eps_q8_1_f32(

@@ -65,6 +65,26 @@ __global__ __launch_bounds__(256) void glimmer_gemv_kernel(
     if ((threadIdx.x & 31) == 0) p.y[row] = v;
 }
 
+// The position and the embedding row of a step, from pinned host memory.
+__global__ __launch_bounds__(256) void glimmer_step_input_kernel(
+    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n
+) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i < n) *reinterpret_cast<float4*>(x + i) = *reinterpret_cast<const float4*>(host_x + i);
+    if (i == 0) *d_pos = *host_pos;
+}
+
+extern "C" int32_t my_hip_glimmer_step_input(
+    const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n, void* stream
+) {
+    if (n <= 0 || n % 4 != 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        glimmer_step_input_kernel, dim3((n + 1023) / 1024), dim3(256), 0, static_cast<hipStream_t>(stream),
+        host_pos, host_x, d_pos, x, n
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
 extern "C" int32_t my_hip_glimmer_gemv_q8_1_f32(
     const uint8_t* x_q8_1, const SwikGemvPart* parts, int32_t count, int32_t lanes8, int32_t k, void* stream
 ) {
