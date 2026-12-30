@@ -906,6 +906,19 @@ impl NanoMoeModel {
                 actual_slots
             );
         }
+        if !warehouse.config().dry_run {
+            let expert_bytes = warehouse.total_expert_bytes();
+            let spill = warehouse.ssd_spill_bytes();
+            if spill > 0 {
+                let held = expert_bytes - spill;
+                eprintln!(
+                    "[warehouse] RAM+VRAM capacity {:.3} of {:.3} GiB of experts; {:.3} GiB will be read from SSD on demand",
+                    held as f64 / (1u64 << 30) as f64,
+                    expert_bytes as f64 / (1u64 << 30) as f64,
+                    spill as f64 / (1u64 << 30) as f64,
+                );
+            }
+        }
         let mut placed = warehouse.config().counts.as_ref().is_some_and(|cc| !cc.warm_start);
         if let Some(cc) = warehouse.config().counts.clone() {
             let loaded = warehouse.warm_start(Some(stream))?;

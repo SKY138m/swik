@@ -2627,6 +2627,15 @@ impl ExpertWarehouse {
             .sum()
     }
 
+    /// Expert bytes that neither the VRAM slot pools nor the RAM budget can
+    /// hold.  These stay reachable through the model file and are read on
+    /// demand.
+    pub fn ssd_spill_bytes(&self) -> u64 {
+        self.total_expert_bytes().saturating_sub(
+            (self.slot_bytes_total() as u64).saturating_add(self.cfg.ram_limit_bytes),
+        )
+    }
+
     /// Read every expert into RAM.  This is used when the RAM budget can hold
     /// the whole model: after this call VRAM misses are restored from RAM and
     /// cause neither SSD reads nor VRAM-to-RAM copies.  Returns the number of
@@ -5870,6 +5879,14 @@ mod tests {
             assert_eq!(wh.states[idx].fast, 1.0);
             assert_eq!(wh.states[idx].slow, 1.0);
         }
+    }
+
+    #[test]
+    fn ssd_spill_reports_bytes_beyond_vram_and_ram() {
+        let wh = small_model(0);
+        assert_eq!(wh.ssd_spill_bytes(), 16 * 1024 * 1024);
+        let roomy = small_model(32 * 1024 * 1024);
+        assert_eq!(roomy.ssd_spill_bytes(), 0);
     }
 
     #[test]
