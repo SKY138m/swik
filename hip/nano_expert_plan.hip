@@ -150,6 +150,7 @@ struct PassLayer {
 };
 struct PassFetchArgs {
     FetchBoard*     board;
+    uint32_t*       late;     // host-visible, gets 1 when a wait gives up
     const uint32_t* ids;      // of the layer that runs, [items]
     uint64_t        scratch;
     uint64_t        scratch_stride;
@@ -169,7 +170,12 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
     for (int l = 0; l < kBoardLayers; ++l) {
         const PassLayer& layer = a.layer[l];
         if (layer.table == nullptr) continue;
-        if (i == 0) s_copies = board_wait(&a.board->picked[l], a.pass, kBoardPolls) ? 0 : -1;
+        if (i == 0) {
+            const bool there = board_wait(&a.board->picked[l], a.pass, &a.board->lost,
+                                          a.pass * kFetchGroups, kFetchPolls);
+            if (!there) __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            s_copies = there ? 0 : -1;
+        }
         expert_barrier();
         if (s_copies < 0) return;
         board_acquire();
@@ -226,7 +232,7 @@ __global__ void nano_fetch_probe_kernel(FetchBoard* board, uint32_t* seen) {
     if (threadIdx.x != 0) return;
     if (seen == nullptr) {
         __hip_atomic_store(&board->picked[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    } else if (board_wait(&board->picked[0], 1u, kBoardPolls / 30)) {
+    } else if (board_wait(&board->picked[0], 1u, &board->lost, 1u, 5 * kFetchPolls)) {
         __hip_atomic_store(seen, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
@@ -245,16 +251,16 @@ int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream) {
 }
 
 int32_t my_hip_nano_pass_fetch(
-    void* board, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
     int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes, void* stream
 ) {
-    if (board == nullptr || ids == nullptr || scratch == 0 || scratch_slots <= 0 ||
+    if (board == nullptr || late == nullptr || ids == nullptr || scratch == 0 || scratch_slots <= 0 ||
         scratch_slots > kPlanCopies || items <= 0 || items > kFetchBlock || n_layers <= 0 ||
         n_layers > kBoardLayers || tables == nullptr || shapes == nullptr) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    PassFetchArgs a = {static_cast<FetchBoard*>(board), ids, scratch, scratch_stride, pass, items,
+    PassFetchArgs a = {static_cast<FetchBoard*>(board), late, ids, scratch, scratch_stride, pass, items,
                        scratch_slots, {}};
     for (int32_t l = 0; l < n_layers; ++l) {
         const uint32_t* s = shapes + 4 * l;

@@ -784,8 +784,11 @@ impl NanoMoeModel {
             return Ok(());
         }
         stream.sync()?;
-        if let Some(Some(fetch)) = &self.gpu_pass.fetch {
-            fetch.check()?;
+        if std::mem::take(&mut self.gpu_pass.fetching)
+            && let Some(Some(fetch)) = &mut self.gpu_pass.fetch
+            && !fetch.end_pass()?
+        {
+            self.gpu_pass.fetch = Some(None);
         }
         let t = Instant::now();
         let used = self.cfg.n_expert_used;

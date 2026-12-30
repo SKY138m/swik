@@ -52,7 +52,12 @@ pub struct PassFetch {
     stream: GpuStream,
     board: DeviceBuf<u8>,
     late: HostPinnedBuf,
+    /// Number of the pass on the board.
     pass: u32,
+    /// All passes, and those that read missed experts from host memory because
+    /// the copies did not run.
+    passes: u32,
+    lost: u32,
 }
 
 /// How the kernels of one layer talk to [`PassFetch`].
@@ -63,6 +68,7 @@ pub struct FetchMarks {
     pub pass: u32,
     /// Counts for the up and the down matrices.
     copied: [*const u32; 2],
+    lost: *mut u32,
     late: *mut u32,
 }
 
@@ -82,6 +88,8 @@ impl PassFetch {
             board: DeviceBuf::alloc(BOARD_BYTES)?,
             late,
             pass: 0,
+            passes: 0,
+            lost: 0,
         };
         new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
         let board = new.board.device_ptr_mut();
@@ -116,6 +124,7 @@ impl PassFetch {
         if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.count == 0 {
             return Ok(false);
         }
+        let late = self.late.device_ptr()? as *mut u32;
         self.pass += 1;
         let tables: Vec<*const u64> = homes.iter().map(|h| h.map_or(ptr::null(), |h| h.table)).collect();
         let mut shapes = vec![0u32; 4 * homes.len()];
@@ -129,6 +138,7 @@ impl PassFetch {
             unsafe {
                 ffi::my_hip_nano_pass_fetch(
                     self.board.device_ptr_mut(),
+                    late,
                     ids.as_ptr(),
                     scratch.base,
                     scratch.stride as u64,
@@ -154,48 +164,28 @@ impl PassFetch {
             picked: word(0),
             pass: self.pass,
             copied: [word(1), word(2)],
+            lost: unsafe { board.add(3 * BOARD_LAYERS) },
             late: self.late.device_ptr()? as *mut u32,
         })
     }
 
-    /// After the pass has ended: did every expert arrive?
-    pub fn check(&self) -> Result<(), String> {
-        if self.pass % FETCH_SYNC == 0 {
+    /// After the pass has ended.  False once the copies were lost too often to
+    /// be worth it.
+    pub fn end_pass(&mut self) -> Result<bool, String> {
+        self.passes += 1;
+        let lost = self.take_late();
+        if lost || self.pass % FETCH_SYNC == 0 {
             self.stream.sync()?;
         }
-        if self.take_late() {
-            self.stream.sync()?;
-            let mut bytes = vec![0u8; BOARD_BYTES];
-            self.board.copy_to_host(&mut bytes, None)?;
-            return Err(format!(
-                "the copies of missed experts did not run beside the pass: {}",
-                board_state(&bytes, self.pass)
-            ));
+        if lost {
+            // The copies may have stopped halfway, so count from zero again.
+            self.take_late();
+            self.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
+            self.pass = 0;
+            self.lost += 1;
         }
-        Ok(())
+        Ok(self.lost < 8 || self.lost * 16 < self.passes)
     }
-}
-
-/// Which layers of `pass` have picks and copies: runs of layers with the same
-/// passes behind for the picks and the same missing groups for the copies.
-fn board_state(bytes: &[u8], pass: u32) -> String {
-    let word = |row: usize, layer: usize| {
-        let at = 4 * (row * BOARD_LAYERS + layer);
-        u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-    };
-    let mut out = format!("pass {pass}");
-    let mut last = None;
-    for layer in 0..BOARD_LAYERS {
-        let behind = |row: usize, unit: u32| i64::from(pass) * i64::from(unit) - i64::from(word(row, layer));
-        let state = [behind(0, 1), behind(1, FETCH_GROUPS), behind(2, FETCH_GROUPS)];
-        // Layers without experts never move.
-        if word(0, layer) == 0 && word(1, layer) == 0 || last == Some(state) {
-            continue;
-        }
-        out += &format!("; from layer {layer}: {} passes, {} and {} groups behind", state[0], state[1], state[2]);
-        last = Some(state);
-    }
-    out
 }
 
 /// The picks of one layer, grouped by expert, in VRAM.
@@ -324,9 +314,12 @@ impl ExpertPlan {
         up_act: bool,
         stream: &GpuStream,
     ) -> Result<(), String> {
-        let (copied, late, want) = self.marks.map_or((ptr::null(), ptr::null_mut(), 0), |m| {
-            (m.copied[usize::from(!up_act)], m.late, m.pass.wrapping_mul(FETCH_GROUPS))
-        });
+        let (copied, lost, late, want) =
+            self.marks.map_or((ptr::null(), ptr::null_mut(), ptr::null_mut(), 0), |m| {
+                let want = m.pass.wrapping_mul(FETCH_GROUPS);
+                (m.copied[usize::from(!up_act)], m.lost, m.late, want)
+            });
+        let host_offset = if up_act { 0 } else { self.homes.host_down_offset };
         check_hip(
             unsafe {
                 ffi::my_hip_nano_expert_planned(
@@ -340,8 +333,10 @@ impl ExpertPlan {
                     small(w.block_bytes, "block bytes")?,
                     up_act as i32,
                     copied,
+                    lost,
                     late,
                     want,
+                    small(host_offset, "down offset")? as u32,
                     stream.as_ptr(),
                 )
             },

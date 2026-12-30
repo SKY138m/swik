@@ -1655,6 +1655,7 @@ unsafe extern "C" {
 
     pub fn my_hip_nano_pass_fetch(
         board: *mut c_void,
+        late: *mut u32,
         ids: *const u32,
         scratch: u64,
         scratch_stride: u64,
@@ -1680,8 +1681,10 @@ unsafe extern "C" {
         block_bytes: i32,
         up_act: i32,
         copied: *const u32,
+        lost: *mut u32,
         late: *mut u32,
         want: u32,
+        host_offset: u32,
         stream: *mut c_void,
     ) -> i32;
 

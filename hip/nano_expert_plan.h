@@ -31,24 +31,33 @@ constexpr int kBoardLayers = 64;
 struct FetchBoard {
     uint32_t picked[kBoardLayers];     // number of the pass, once the picks are out
     uint32_t copied[2][kBoardLayers];  // plus kFetchGroups once the up / down matrices are there
+    uint32_t lost;                     // kFetchGroups * pass, once a wait of that pass gave up
 };
 static_assert(sizeof(FetchBoard) <= 1024, "gpu::PassFetch reserves 1 KB");
 
-// Polls before a wait gives up: about a second, less than Windows allows.
+// Polls before a wait gives up.  Rarely Windows holds one of the two launches
+// back until the other has ended; the layers then read the missed experts from
+// host memory.  The copies give up first, after some milliseconds.
 #if defined(EMU)
-constexpr uint32_t kBoardPolls = 1u << 30;
+constexpr uint32_t kFetchPolls = 1u << 30;
+constexpr uint32_t kLayerPolls = 1u << 30;
 #else
-constexpr uint32_t kBoardPolls = 3000000;
+constexpr uint32_t kFetchPolls = 20000;
+constexpr uint32_t kLayerPolls = 40000;
 #endif
 
-// Wait until `word` has reached `want`.  Follow with board_acquire() in every
-// thread that reads what was announced.
-__device__ inline bool board_wait(const uint32_t* word, uint32_t want, uint32_t polls) {
+// Wait until `word` has reached `want`; false once `lost` holds `mark`, which a
+// wait that gives up writes there.  Follow with board_acquire() in every thread
+// that reads what was announced.
+__device__ inline bool board_wait(const uint32_t* word, uint32_t want, uint32_t* lost,
+                                  uint32_t mark, uint32_t polls) {
     for (uint32_t i = 0; i < polls; ++i) {
         const uint32_t v = __hip_atomic_load(word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
         if (static_cast<int32_t>(v - want) >= 0) return true;
+        if (__hip_atomic_load(lost, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == mark) return false;
         __builtin_amdgcn_s_sleep(1);
     }
+    __hip_atomic_store(lost, mark, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     return false;
 }
 

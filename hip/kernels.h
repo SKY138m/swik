@@ -1746,15 +1746,17 @@ int32_t my_hip_nano_expert_fetch(
 int32_t my_hip_nano_expert_planned(
     const uint8_t* q8_blocks, void* out, const void* plan, int32_t max_groups, int32_t rows,
     int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act,
-    const uint32_t* copied, uint32_t* late, uint32_t want, void* stream
+    const uint32_t* copied, uint32_t* lost, uint32_t* late, uint32_t want, uint32_t host_offset,
+    void* stream
 );
 
 /// Copy the missed experts of all layers of a pass, on a stream of its own.  A
-/// layer starts when the router has raised its word of `board` to `pass`.
+/// layer starts when the router has raised its word of `board` to `pass`; `late`
+/// gets 1 if that takes too long.
 /// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
 /// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
 int32_t my_hip_nano_pass_fetch(
-    void* board, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
     int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes, void* stream
 );
