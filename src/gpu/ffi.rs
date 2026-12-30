@@ -11,6 +11,17 @@ pub struct SwikGemvPart {
     pub y: *mut f32,
     pub qt: i32,
     pub n: i32,
+    pub at: u64,
+}
+
+/// One entry of the plan of `my_hip_glimmer_warm`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwikWarmLaunch {
+    pub at: u64,
+    pub bytes: u64,
+    pub w: [*const u8; 4],
+    pub size: [u64; 4],
 }
 
 unsafe extern "C" {
@@ -311,6 +322,7 @@ unsafe extern "C" {
         count: i32,
         lanes8: i32,
         k: i32,
+        progress: *mut u64,
         stream: *mut c_void,
     ) -> i32;
 
@@ -321,6 +333,20 @@ unsafe extern "C" {
         x: *mut f32,
         n: i32,
         stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_warm(
+        plan: *const SwikWarmLaunch,
+        count: i32,
+        state: *mut u64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_streams_side_by_side(
+        first: *mut c_void,
+        second: *mut c_void,
+        scratch: *mut u64,
+        yes: *mut i32,
     ) -> i32;
 
     pub fn my_hip_post_norm_add_rms_norm_eps_q8_1_f32(

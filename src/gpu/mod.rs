@@ -1452,22 +1452,35 @@ pub fn glimmer_gemv_q8_1_f32(
     parts: &mut [GemvPart<'_>],
     lanes8: bool,
     k: usize,
+    warmer: &mut GlimmerWarmer,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     if x_q8_1.len() < (k / 32) * 40 || parts.iter().any(|p| p.y.len() < p.n) {
         return Err("glimmer_gemv_q8_1_f32 buffer size mismatch".into());
     }
+    let mut launch = ffi::SwikWarmLaunch { at: warmer.bytes, bytes: 0, w: [ptr::null(); 4], size: [0; 4] };
     let raw = parts
         .iter_mut()
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
+            let at = launch.at + launch.bytes;
+            *launch.w.get_mut(i).ok_or("more than four matrices")? = p.w.as_ptr();
+            launch.size[i] = p.w.len() as u64;
+            launch.bytes += launch.size[i];
             Ok(ffi::SwikGemvPart {
                 w: p.w.as_ptr(),
                 y: p.y.as_mut_ptr(),
                 qt: p.ggml_type as i32,
                 n: i32::try_from(p.n).map_err(|_| "n overflow")?,
+                at,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if warmer.plan.len() + 8 >= warmer.state.len() / 8 {
+        return Err("too many launches for the warmer".into());
+    }
+    warmer.bytes += launch.bytes;
+    warmer.plan.push(launch);
     check_hip(
         unsafe {
             ffi::my_hip_glimmer_gemv_q8_1_f32(
@@ -1476,11 +1489,104 @@ pub fn glimmer_gemv_q8_1_f32(
                 raw.len() as i32,
                 lanes8 as i32,
                 i32::try_from(k).map_err(|_| "k overflow")?,
+                warmer.state.as_mut_ptr() as *mut u64,
                 stream_ptr(stream),
             )
         },
         "glimmer_gemv_q8_1_f32",
     )
+}
+
+/// Keeps VRAM busy between the weight products of a decode step: a small kernel
+/// on a second stream reads the start of the next matrices into the last-level
+/// cache.  It only reads, so answers do not depend on it.
+pub struct GlimmerWarmer {
+    /// `None` when no stream can run beside decode; then nothing is warmed.
+    stream: Option<GpuStream>,
+    plan: Vec<ffi::SwikWarmLaunch>,
+    bytes: u64,
+    plan_dev: Option<DeviceBuf<u8>>,
+    state: DeviceBuf<u8>,
+}
+
+impl GlimmerWarmer {
+    /// Record the plan by passing this to every [`glimmer_gemv_q8_1_f32`] of the step.
+    pub fn new(max_launches: usize, decode: &GpuStream) -> Result<Self, String> {
+        let mut state = DeviceBuf::<u8>::alloc((9 + max_launches) * 8)?;
+        // HIP hands out hardware queues in turn.  Hold on to the streams that do
+        // not fit until one does, so the next one gets another queue.
+        let mut tried = Vec::new();
+        let mut stream = None;
+        while stream.is_none() && tried.len() < 8 {
+            let candidate = GpuStream::new()?;
+            let mut fits = 0;
+            check_hip(
+                unsafe {
+                    ffi::my_hip_streams_side_by_side(
+                        candidate.as_ptr(),
+                        decode.as_ptr(),
+                        state.as_mut_ptr() as *mut u64,
+                        &mut fits,
+                    )
+                },
+                "streams_side_by_side",
+            )?;
+            if fits != 0 {
+                stream = Some(candidate);
+            } else {
+                tried.push(candidate);
+            }
+        }
+        Ok(Self { stream, plan: Vec::new(), bytes: 0, plan_dev: None, state })
+    }
+
+    /// Forget the plan, to record another one.  No step may be running.
+    pub fn clear(&mut self) -> Result<(), String> {
+        if let Some(stream) = &self.stream {
+            stream.sync()?;
+        }
+        self.plan.clear();
+        self.bytes = 0;
+        self.plan_dev = None;
+        Ok(())
+    }
+
+    /// Warm for the step that was just launched.
+    pub fn launch(&mut self) -> Result<(), String> {
+        let Some(stream) = &self.stream else { return Ok(()) };
+        if self.plan_dev.is_none() {
+            let raw = unsafe {
+                std::slice::from_raw_parts(self.plan.as_ptr() as *const u8, std::mem::size_of_val(&self.plan[..]))
+            };
+            self.plan_dev = Some(DeviceBuf::from_slice(raw, Some(stream))?);
+            stream.sync()?;
+        }
+        let plan = self.plan_dev.as_ref().map_or(ptr::null(), |p| p.as_ptr());
+        check_hip(
+            unsafe {
+                ffi::my_hip_glimmer_warm(
+                    plan as *const ffi::SwikWarmLaunch,
+                    self.plan.len() as i32,
+                    self.state.as_mut_ptr() as *mut u64,
+                    stream.as_ptr(),
+                )
+            },
+            "glimmer_warm",
+        )?;
+        // Nothing waits for this stream, so its launches have to be sent off:
+        // "not ready" is the answer to expect.
+        let _ = unsafe { ffi::my_hip_stream_query(stream.as_ptr()) };
+        Ok(())
+    }
+}
+
+impl Drop for GlimmerWarmer {
+    fn drop(&mut self) {
+        // The buffers go back to a pool that other streams take from.
+        if let Some(stream) = &self.stream {
+            let _ = stream.sync();
+        }
+    }
 }
 
 /// What one Glimmer decode step gets from the host and gives back, in pinned

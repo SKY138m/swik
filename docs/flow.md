@@ -92,16 +92,16 @@ x ─┬─ 정규화 → 어텐션 → 정규화 ─(+)─┬─ 정규화 → 
 - `x`를 8비트 정수 묶음(`Q8_1`)으로 바꿔, 양자화를 풀면서 바로 곱합니다.
 - 이어지는 작은 계산은 커널 하나로 합쳤습니다. 메모리를 오가는 횟수가 줄어듭니다.
 - 52층 전체의 실행 순서를 처음 한 번 녹화해 두고(HIP Graph), 다음부터는 재생만 합니다.
+- 작은 계산을 하는 동안에는 메모리가 놉니다. 그 사이 다른 스트림의 작은 커널이 다음 가중치의 앞부분을 캐시로 읽어 둡니다. 읽기만 하므로 답은 바뀌지 않습니다.
 
 | 단계 | 커널 | 파일 |
 |---|---|---|
 | 8비트 묶음 만들기 | `quantize_q8_1` | `hip/quant_matmul.hip` |
-| Q, K, V, 게이트 | `glimmer_gemv_qkvg` | `hip/quant_matmul.hip` |
-| 정규화, RoPE, 캐시 저장 | `glimmer_qk_norm_rope_kv` | `hip/quant_matmul.hip` |
-| 어텐션과 게이트 | `glimmer_attention_step_gate` | `hip/attention.hip` |
-| 출력 곱, FFN의 `down`, 점수 | `matmul_quant_q8_1` | `hip/quant_matmul.hip` |
+| 가중치 곱 전부 (Q·K·V·게이트, 출력, FFN, 점수) | `glimmer_gemv` | `hip/glimmer_decode.hip` |
+| 정규화, RoPE, 캐시 저장, 어텐션과 게이트 | `glimmer_attention_decode` | `hip/attention.hip` |
 | 정규화 + 더하기 + 정규화 | `post_norm_add_rms_norm` | `hip/quant_matmul.hip` |
-| FFN의 `gate`, `up`, SiLU | `glimmer_gemv_ffn_swiglu` | `hip/quant_matmul.hip` |
+| FFN의 SiLU | `swiglu_q8_1` | `hip/quant_matmul.hip` |
+| 곱셈 사이에 다음 가중치 미리 읽기 | `glimmer_warm` | `hip/glimmer_decode.hip` |
 | 가장 높은 점수 고르기 | `argmax` | `hip/elementwise.hip` |
 
 ## 드래프트: 여러 토큰을 미리 맞히기

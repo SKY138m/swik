@@ -21,3 +21,11 @@ Early rows used different model files, so compare within a row, not with the REA
 | IU8 WMMA16 verification | Verify -5.97 / -5.76 / -5.61 ms/r (ko/en/code); code 188.13 tok/s | Yes |
 | IL verify layout + FFN gate/up fusion + tree attention permlane | Verify 35.21 → 32.15 ms/r; code 84.96 → 91.51 tok/s | Yes |
 | Alternative tree-attention groupings (prefix KV sharing, H=16, 16-lane/query, exp2 branch, 2-position prefetch, KCHUNK=64) | 4.04/4.52, 3.82, 3.93, 3.76, 3.62, 6.80 ms; slower than 2.69 ms | No |
+| Decode without a draft: one weight-product kernel for all types, up to 4 matrices per launch | 46.2 → 49.6 tok/s, same bits | Yes |
+| Warm the last-level cache for the next product from a second stream, 8 workgroups that touch one word per cache line | 49.6 → 54.7 tok/s, same bits | Yes |
+| The same warmer with more workgroups, or with groups that read as fast as they can | Slower than 8 light ones: the small kernels wait for single VRAM reads | No |
+| Second stream on any hardware queue | Same queue 62 ms per token; same compute pipe +1.4 ms; needs a queue that passes a two-way timing check | No |
+| Read all inputs first in attention (16 rows at a time) and post-norm | 54.7 → 56.1 tok/s, same bits | Yes |
+| Instruction prefetch in short kernels (`s_prefetch_inst` after setting MODE.SCALAR_PREFETCH_EN; without that bit it does nothing) | 56.1 → 57.7 tok/s, same bits | Yes |
+| QK norm, RoPE and KV write inside the attention kernel | 58.0 → 58.1 tok/s, same bits | Yes |
+| Step input and token through mapped host memory instead of copies | 58.2 → 58.8 tok/s, same bits | Yes |

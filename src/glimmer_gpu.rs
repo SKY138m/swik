@@ -442,9 +442,10 @@ impl GpuQuantMatrix {
         &self,
         x_q8_1: &DeviceBuf<u8>,
         y: &mut DeviceBuf<f32>,
+        warmer: &mut gpu::GlimmerWarmer,
         stream: Option<&GpuStream>,
     ) -> Result<(), String> {
-        gpu::glimmer_gemv_q8_1_f32(x_q8_1, &mut [self.part(y)], false, self.cols, stream)
+        gpu::glimmer_gemv_q8_1_f32(x_q8_1, &mut [self.part(y)], false, self.cols, warmer, stream)
     }
 
     fn matmul_q8_1(
@@ -741,6 +742,12 @@ impl<'a> GlimmerGpuModel<'a> {
 
             stream.sync()?;
             state.work.decode_graph = None;
+            // Finding a stream for the warmer takes a moment; keep it between sessions.
+            let mut warmer = match state.work.decode_warmer.take() {
+                Some(w) => w,
+                None => gpu::GlimmerWarmer::new(4 * n_layer + 1, stream)?,
+            };
+            warmer.clear()?;
             let io = match state.work.decode_io.take() {
                 Some(io) => io,
                 None => gpu::GlimmerStepIo::new(n_embd)?,
@@ -766,6 +773,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     ],
                     true,
                     n_embd,
+                    &mut warmer,
                     s,
                 )?;
 
@@ -790,7 +798,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     eps,
                     s,
                 )?;
-                layer.attn_output.decode_gemv(&state.work.q8_1_buf, &mut state.work.op_out, s)?;
+                layer.attn_output.decode_gemv(&state.work.q8_1_buf, &mut state.work.op_out, &mut warmer, s)?;
 
                 // Fused post_attention_norm(1e-8) + residual_add + ffn_norm(1e-5) + Q8_1
                 gpu::post_norm_add_rms_norm_eps_q8_1_f32(
@@ -810,10 +818,11 @@ impl<'a> GlimmerGpuModel<'a> {
                     &mut [layer.ffn_gate.part(&mut state.work.ffn_gate), layer.ffn_up.part(&mut state.work.ffn_up)],
                     false,
                     n_embd,
+                    &mut warmer,
                     s,
                 )?;
                 gpu::swiglu_q8_1_f32(&state.work.ffn_gate, &state.work.ffn_up, &mut state.work.q8_1_ffn_buf, n_ff, s)?;
-                layer.ffn_down.decode_gemv(&state.work.q8_1_ffn_buf, &mut state.work.op_out, s)?;
+                layer.ffn_down.decode_gemv(&state.work.q8_1_ffn_buf, &mut state.work.op_out, &mut warmer, s)?;
 
                 // Fused post_ffw_norm(1e-8) + residual_add + next_layer attn_norm / output_norm(1e-5) + Q8_1
                 let next_norm = if il + 1 < n_layer {
@@ -834,25 +843,28 @@ impl<'a> GlimmerGpuModel<'a> {
                 )?;
             }
 
-            self.output_weight.decode_gemv(&state.work.q8_1_buf, &mut state.work.logits, s)?;
+            self.output_weight.decode_gemv(&state.work.q8_1_buf, &mut state.work.logits, &mut warmer, s)?;
             // softcap * tanh(x * scale / softcap) is strictly monotonic, so argmax(logits) is identical!
             io.record_argmax(&state.work.logits, s)?;
 
             let exec = stream.end_capture_instantiate()?;
             state.work.decode_graph = Some(exec);
+            state.work.decode_warmer = Some(warmer);
             state.work.decode_io = Some(io);
             state.work.decode_graph_key = key;
         }
 
         self.lookup_embeddings_host(&[token_id], &mut state.work.host_embd_tmp);
         let work = &mut state.work;
-        let (Some(graph), Some(io)) = (work.decode_graph.as_ref(), work.decode_io.as_mut())
+        let (Some(graph), Some(warmer), Some(io)) =
+            (work.decode_graph.as_ref(), work.decode_warmer.as_mut(), work.decode_io.as_mut())
         else {
             return Err("decode graph was not captured".into());
         };
         io.set_input(pos as i32, &work.host_embd_tmp)?;
-        // The whole step is one graph launch.
+        // The whole step is one graph launch; the warmer runs beside it.
         graph.launch(stream)?;
+        warmer.launch()?;
         Ok(io.next_token(stream)? as usize)
     }
 
@@ -2306,6 +2318,7 @@ pub struct GlimmerGpuWorkspace {
     pub next_token_idx: DeviceBuf<i32>,
     pub decode_pos: DeviceBuf<i32>,
     pub decode_graph: Option<GpuGraphExec>,
+    decode_warmer: Option<gpu::GlimmerWarmer>,
     decode_io: Option<gpu::GlimmerStepIo>,
     pub decode_graph_key: (usize, usize),
     pub verify_pos: DeviceBuf<i32>,
@@ -2377,6 +2390,7 @@ impl GlimmerGpuWorkspace {
             next_token_idx: DeviceBuf::alloc(1)?,
             decode_pos: DeviceBuf::alloc(1)?,
             decode_graph: None,
+            decode_warmer: None,
             decode_io: None,
             decode_graph_key: (0, 0),
             verify_pos: DeviceBuf::alloc(1)?,

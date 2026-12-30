@@ -305,7 +305,16 @@ typedef struct {
     float*         y;
     int32_t        qt;
     int32_t        n;
+    uint64_t       at; // weight bytes that decode reads before this matrix
 } SwikGemvPart;
+
+/// The matrices of one launch, for my_hip_glimmer_warm.
+typedef struct {
+    uint64_t       at;       // weight bytes that decode reads before this launch
+    uint64_t       bytes;    // of all its matrices
+    const uint8_t* w[4];
+    uint64_t       size[4];
+} SwikWarmLaunch;
 
 /// Up to four matrices times the same Q8_1 activations, in one launch.
 /// lanes8 picks the lane layout of Q4_K and IQ4_XS, which decides the last bits.
@@ -315,6 +324,7 @@ int32_t my_hip_glimmer_gemv_q8_1_f32(
     int32_t             count,
     int32_t             lanes8,
     int32_t             k,
+    uint64_t*           progress, // receives how far decode has read; may be null
     void*               stream
 );
 
@@ -323,6 +333,20 @@ int32_t my_hip_glimmer_gemv_q8_1_f32(
 int32_t my_hip_glimmer_step_input(
     const int32_t* host_pos, const float* host_x, int32_t* d_pos, float* x, int32_t n, void* stream
 );
+
+/// Reads the start of the next launch's matrices into the last-level cache while
+/// decode is between weight products.  Runs on its own stream next to one token.
+/// state: 8 + count 64-bit words; the first is `progress` of the products.
+int32_t my_hip_glimmer_warm(
+    const SwikWarmLaunch* plan,
+    int32_t               count,
+    uint64_t*             state,
+    void*                 stream
+);
+
+/// *yes = 1 when each of the two streams can run a kernel while the other one
+/// runs one.  Takes about 10 ms.  scratch: two 64-bit words on the GPU.
+int32_t my_hip_streams_side_by_side(void* first, void* second, uint64_t* scratch, int32_t* yes);
 
 /// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.
 int32_t my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
