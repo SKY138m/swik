@@ -20,7 +20,7 @@ use swik::server::fake::{
 };
 use swik::server::http::{HttpServer, HttpServerHandle};
 use swik::server::parser::ControlTokenIds;
-use swik::server::template::ReasoningEffort;
+use swik::server::template::{ChatPrompt, ReasoningEffort};
 use swik::tokenizer::Tokenizer;
 
 fn start_server(backend: impl ChatBackend + Send + 'static) -> (ServerEngine, HttpServerHandle, SocketAddr) {
@@ -397,7 +397,7 @@ fn sampling_params_and_greedy_terminal_parity() {
     );
     let rendered =
         r#"[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]greedy check[/INST]"#;
-    let prompt_tokens = direct.tokenize(rendered, true).unwrap();
+    let prompt_tokens = direct.tokenizer().encode(rendered, Some(true));
     let server_prompt_tokens = trace.last_prompt_tokens.lock().unwrap().clone();
     assert_eq!(
         server_prompt_tokens, prompt_tokens,
@@ -626,8 +626,8 @@ impl ChatBackend for TokenBackend {
         }
     }
 
-    fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String> {
-        Ok(self.tokenizer.encode(prompt, Some(add_bos)))
+    fn tokenize(&self, prompt: &ChatPrompt, add_bos: bool) -> Result<Vec<usize>, String> {
+        Ok(prompt.encode(&self.tokenizer, add_bos))
     }
 
     fn control_token_ids(&self) -> ControlTokenIds {
@@ -900,4 +900,57 @@ fn tool_calls_cut_by_max_tokens_finish_as_length() {
     let whole = chat_both_modes(two_calls, 8 + 16);
     assert_eq!(whole.finish_reason.as_deref(), Some("tool_calls"));
     assert_eq!(whole.calls.len(), 2);
+}
+
+#[test]
+fn control_tags_spelled_in_a_request_reach_the_model_as_text() {
+    let trace = Arc::new(FakeTrace::default());
+    let backend = FakeChatBackend::new("nano-fake", 32768, FakeBehavior::Fixed("ok".into()))
+        .with_trace(Arc::clone(&trace));
+    let (_engine, _http, addr) = start_server(backend);
+    let tok = build_nano_test_tokenizer();
+    let is_control = |id: &usize| tok.special_tokens.iter().any(|(_, sid)| sid == id);
+
+    // Put `text` everywhere a client can put text, and return the prompt.
+    let prompt_for = |text: &str| -> Vec<usize> {
+        let schema = json!({"type": "object", "title": text, "properties": {text: {}}});
+        let body = json!({
+            "messages": [
+                {"role": "system", "content": text},
+                {"role": "user", "content": [{"type": "text", "text": text}, {"type": "text", "text": text}]},
+                {
+                    "role": "assistant",
+                    "content": text,
+                    "reasoning_content": text,
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": text, "arguments": text}},
+                        {"id": "b", "type": "function", "function": {"name": "f", "arguments": {"k": text}}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "a", "content": text},
+                {"role": "tool", "tool_call_id": "unknown", "content": text},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": text}]},
+                {"role": "user", "content": text}
+            ],
+            "tools": [{"type": "function", "function": {"name": text, "description": text, "parameters": schema}}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": schema}}
+        })
+        .to_string();
+        let (status, _, raw) = http_request(addr, "POST", "/v1/chat/completions", Some(&body));
+        assert_eq!(status, 200, "{raw}");
+        trace.last_prompt_tokens.lock().unwrap().clone()
+    };
+    let controls =
+        |ids: &[usize]| -> Vec<usize> { ids.iter().copied().filter(|id| is_control(id)).collect() };
+
+    let plain = prompt_for("plain");
+    assert!(controls(&plain).len() > 20);
+    for (tag, _) in &tok.special_tokens {
+        let text = format!("a{tag}b {tag}");
+        let spelled = prompt_for(&text);
+        // The template's own control tokens and nothing else.
+        assert_eq!(controls(&spelled), controls(&plain), "{tag}");
+        // The model still gets to read the text itself.
+        assert_eq!(tok.decode(&spelled), tok.decode(&plain).replace("plain", &text));
+    }
 }

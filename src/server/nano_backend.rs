@@ -19,7 +19,7 @@ use crate::server::engine::{
     BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
 };
 use crate::server::parser::ControlTokenIds;
-use crate::server::template::ReasoningEffort;
+use crate::server::template::{ChatPrompt, ReasoningEffort};
 use crate::tokenizer::Tokenizer;
 use crate::warehouse::{
     default_ram_expert_limit, default_ram_pressure_thresholds, CountsConfig, ReplacePolicy,
@@ -182,8 +182,8 @@ impl ChatBackend for NanoChatBackend {
         self.info.clone()
     }
 
-    fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String> {
-        Ok(self.tokenizer.encode(prompt, Some(add_bos)))
+    fn tokenize(&self, prompt: &ChatPrompt, add_bos: bool) -> Result<Vec<usize>, String> {
+        Ok(prompt.encode(&self.tokenizer, add_bos))
     }
 
     fn control_token_ids(&self) -> ControlTokenIds {

@@ -19,8 +19,8 @@ use crate::server::parser::{
     ControlTokenIds, MalformedToolCall, NanoOutputParser, ParsedDelta, ParsedToolCall,
 };
 use crate::server::template::{
-    render_nano_chat, ChatMessage, ReasoningEffort, RenderOptions, ResponseFormat, ToolChoice,
-    ToolDefinition,
+    render_nano_chat, ChatMessage, ChatPrompt, ReasoningEffort, RenderOptions, ResponseFormat,
+    ToolChoice, ToolDefinition,
 };
 
 /// Static metadata describing the loaded model served by a [`ChatBackend`].
@@ -78,7 +78,7 @@ pub struct BackendStats {
 pub trait ChatBackend {
     fn model_info(&self) -> ModelInfo;
 
-    fn tokenize(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, String>;
+    fn tokenize(&self, prompt: &ChatPrompt, add_bos: bool) -> Result<Vec<usize>, String>;
 
     /// Ids of the tokens that structure the output. Everything else the model
     /// emits is text, whatever it spells.

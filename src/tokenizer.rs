@@ -157,7 +157,8 @@ Use the appropriate recipient for each message:\n\n\
         out
     }
 
-    /// Encode UTF-8 text into token IDs.
+    /// Encode UTF-8 text into token IDs. Text that spells a special token
+    /// becomes that token, so use [`Self::encode_text`] for untrusted text.
     pub fn encode(&self, text: &str, add_bos_override: Option<bool>) -> Vec<usize> {
         let mut out = Vec::new();
         let should_add_bos = add_bos_override.unwrap_or(self.add_bos);
@@ -201,6 +202,13 @@ Use the appropriate recipient for each message:\n\n\
             }
         }
 
+        out
+    }
+
+    /// Encode text without special tokens: a spelled-out `</s>` stays text.
+    pub fn encode_text(&self, text: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.encode_ordinary(text, &mut out);
         out
     }
 
