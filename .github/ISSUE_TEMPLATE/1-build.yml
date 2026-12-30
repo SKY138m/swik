@@ -1,0 +1,25 @@
+name: Build problem
+description: swik does not compile or link
+labels: [bug]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse HEAD`
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: OS, and the output of `hipcc --version` and `rustc --version`
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Build command and full output
+      render: shell
+    validations:
+      required: true
