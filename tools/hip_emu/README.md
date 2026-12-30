@@ -14,9 +14,10 @@ five minutes; the work directory keeps the build and `*.txt` logs.
 It writes a random 7-layer model (GDP, sparse, MoE, dense and no-FFN layers,
 32 experts, real widths), builds both revisions with `hipcc` from this folder,
 and runs decode, verify + commit, a 34-token prompt, decode with captured expert
-graphs, and decode with 60% of the missed experts on the CPU through
-`NanoFullModel`. It also runs one sparse layer past 2,048 cached tokens, and
-checks that every verify row has the bits of the same token decoded alone.
+graphs, decode with 60% of the missed experts on the CPU, and decode + verify
+with few expert slots, so that most picks come from RAM or the SSD (`ram`),
+through `NanoFullModel`. It also runs one sparse layer past 2,048 cached tokens,
+and checks that every verify row has the bits of the same token decoded alone.
 Every logit and hidden value must be equal. Then
 `nano_kernel_check` of the new revision compares single kernels with the ones
 they replaced. If the old revision has no `quant_gemv.hip`, it gets the new one,
@@ -31,16 +32,21 @@ rounding step of Q8_1, so a few tokens differ by up to about 0.5%.
 ## How it works
 
 - `hip/hip_runtime.h`: every GPU thread is a fiber. Waves of 32 meet at each
-  shuffle and workgroups at each barrier; workgroups run one after another.
+  shuffle and workgroups at each barrier; workgroups run one after another,
+  the last one first.
   `__shared__` is a static variable. WMMA, DPP8, permlane and dot products are
   plain C++.
 - `hipcc`: turns `build.rs` calls into `clang++` calls with floating-point
   contraction on, like the real `hipcc`.
 - `runtime.cc`: replaces `runtime.hip` (host memory, no real streams) and the
   slow parts of `matmul.hip`. `EMU_MATMUL=1` emulates `matmul.hip` as well.
-- `drive.rs`: the comparison run.
+- Kernels launched beside each other (`src/gpu/beside.rs`) are held back and run
+  in reverse order, so a kernel that needs another one of its set reads old data.
+- `drive.rs`: the comparison run. It also prints the launches, copies, events
+  and waits of each token.
+- `SWIK_EMU_UNMAPPED=1`: no host memory is mapped for the GPU.
 
-It cannot see races between workgroups, streams that lack an event, missing
+It cannot see races inside a launch, streams that lack an event, missing
 memory fences, or code under `SB32_GFX12_ASM` (inline assembly).
 
 To compile one kernel: `tools/hip_emu/hipcc -c hip/x.hip -o /tmp/x.o`.

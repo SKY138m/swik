@@ -34,7 +34,9 @@ enum{RUN,WAVE,BAR,DONE};
 struct Fiber{void*sp;char*stk;int st;dim3 t;unsigned seq;uint64_t v[2];};
 extern Fiber*cur;extern dim3 g_block,g_grid,g_dim;extern std::vector<Fiber>fb;extern void*main_sp;
 extern "C" void emu_switch(void**from,void*to);
-void run(dim3 grid,dim3 block,std::function<void()>*f);
+void run(dim3 grid,dim3 block,std::function<void()>*f);void flush();
+// Set by hip/launch.h before each launch that can start beside earlier ones.
+extern thread_local bool beside_aware;
 inline void yield(int st){Fiber*c=cur;c->st=st;emu_switch(&c->sp,main_sp);}
 template<class T>inline T shf(T v,int src){static_assert(sizeof(T)<=8);Fiber*c=cur;int me=c->t.x;int p=c->seq&1;c->v[p]=0;memcpy(&c->v[p],&v,sizeof v);c->seq++;yield(WAVE);
  int base=me&~31;src&=31;T r;if((size_t)(base+src)>=fb.size())return v;memcpy(&r,&fb[base+src].v[p],sizeof r);return r;}
@@ -96,8 +98,9 @@ inline int __clz(int v){return v?__builtin_clz(v):32;}
 inline int __popc(unsigned v){return __builtin_popcount(v);}
 enum{hipHostMallocMapped=2,hipHostMallocWriteCombined=4,hipHostMallocPortable=1};
 inline int hipHostMalloc(void**p,size_t b,unsigned=0){*p=aligned_alloc(4096,(b+4095)&~(size_t)4095);return 0;}
-inline int hipHostFree(void*p){free(p);return 0;}
-inline int hipHostGetDevicePointer(void**d,void*h,unsigned){*d=h;return 0;}
+inline int hipHostFree(void*p){emu::flush();free(p);return 0;}
+// SWIK_EMU_UNMAPPED=1: a system that grants no host memory to the GPU.
+inline int hipHostGetDevicePointer(void**d,void*h,unsigned){if(getenv("SWIK_EMU_UNMAPPED"))return 801;*d=h;return 0;}
 inline uint4 make_uint4(unsigned a,unsigned b,unsigned c,unsigned d){return {a,b,c,d};}
 template<class T>inline T __ldg(const T*p){return *p;}
 #include <type_traits>

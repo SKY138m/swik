@@ -11,7 +11,7 @@ use swik::{
 };
 
 unsafe extern "C" {
-    fn emu_launches() -> i64;
+    fn emu_counts(out: *mut i64);
 }
 
 fn noise(n: usize, seed: u64) -> Vec<f32> {
@@ -73,7 +73,7 @@ fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, out_path, mode] = &args[..] else {
-        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap|sparse|verify".into());
+        return Err("usage: hip_emu_drive MODEL OUT decode|ram|prompt|graph|overlap|sparse|verify".into());
     };
     let stream = GpuStream::new()?;
     let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
@@ -82,7 +82,12 @@ fn main() -> Result<(), String> {
         warehouse.ram_limit_bytes = 2 << 30;
         warehouse.cpu_copies = true;
     }
-    let mut m = NanoFullModel::from_cpu(cpu, 80, 4200, warehouse, &stream)?;
+    // "ram" has 12 slots per layer for 32 experts, so most picks are misses.
+    let slots = if mode == "ram" { 48 } else { 80 };
+    if mode == "ram" {
+        warehouse.ram_limit_bytes = 2 << 30;
+    }
+    let mut m = NanoFullModel::from_cpu(cpu, slots, 4200, warehouse, &stream)?;
     match mode.as_str() {
         "overlap" => {
             // validate_cpu_activation would fail here: libm tanhf is not the GPU one.
@@ -92,12 +97,19 @@ fn main() -> Result<(), String> {
         _ => {}
     }
     let mut out: Vec<f32> = Vec::new();
-    let mut last = 0i64;
+    let mut last = [0i64; 7];
+    // Launches, how many of them waited for the ones before, copies, how many
+    // of those are launches as well (small ones), and event and stream waits.
     let mut show = |name: &str, x: &[f32]| {
         let top = (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap();
-        let total = unsafe { emu_launches() };
-        println!("{name}: top {top} {:.6}, {} launches", x[top], total - last);
-        last = total;
+        let mut now = [0i64; 7];
+        unsafe { emu_counts(now.as_mut_ptr()) };
+        let d: Vec<i64> = now.iter().zip(last).map(|(a, b)| a - b).collect();
+        println!(
+            "{name}: top {top} {:.6}, {} launches ({} in order), {} copies ({} small), {} events, {} stream waits, {} host waits",
+            x[top], d[0], d[1], d[2], d[3], d[4], d[5], d[6]
+        );
+        last = now;
     };
 
     if mode == "verify" {
@@ -134,7 +146,7 @@ fn main() -> Result<(), String> {
         // Verify batches that keep a part, all and half of their tokens.
         let batches: [(&[u32], usize); 3] =
             [(&[9, 8, 7, 6], 2), (&[1, 2], 2), (&[100, 101, 102, 103, 104, 105], 3)];
-        let batches = if mode == "decode" { &batches[..] } else { &[] };
+        let batches = if mode == "decode" || mode == "ram" { &batches[..] } else { &[] };
         for &(tokens, keep) in batches {
             let mut plan = m.forward_verify(tokens, &stream)?;
             show("verify", &plan.logits);
