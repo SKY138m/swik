@@ -28,7 +28,7 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_opts::{CopyLength, SpecOptions};
+use crate::spec_opts::{CopyLength, CopyResume, SpecOptions};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -489,6 +489,13 @@ pub struct SpecRound {
     pub timings: Option<FullTimings>,
 }
 
+/// Tokens copied from earlier text.
+struct SuffixDraft {
+    tokens: Vec<u32>,
+    /// Where they stand in the token history.
+    source: std::ops::Range<usize>,
+}
+
 /// Drafting state of one answer.
 pub struct SpecSession {
     cfg: SpecConfig,
@@ -496,6 +503,8 @@ pub struct SpecSession {
     suffix: Option<SuffixDrafter>,
     /// Present with `--mtp-long-copy`.
     copy_len: Option<CopyLength>,
+    /// Present with `--mtp-copy-resume`.
+    copy_resume: Option<CopyResume>,
     /// Target hidden state that produced `current`.
     h_pending: Vec<f32>,
     slow_streak: u32,
@@ -549,6 +558,7 @@ impl SpecSession {
                 ..Default::default()
             },
             copy_len: (cfg.opts.long_copy > 0).then(|| CopyLength::new(cfg.opts.long_copy)),
+            copy_resume: cfg.opts.copy_resume.then(CopyResume::default),
             cfg,
             h_pending: last_hidden,
             slow_streak: 0,
@@ -569,7 +579,7 @@ impl SpecSession {
 
     /// `width` is the round's MTP draft width and the shortest useful draft;
     /// long copies may go on to `limit` tokens.
-    fn suffix_draft(&self, width: usize, limit: usize) -> Option<Vec<u32>> {
+    fn suffix_draft(&self, width: usize, limit: usize) -> Option<SuffixDraft> {
         let max_len = match &self.copy_len {
             Some(c) => c.get().clamp(width, limit.max(width)),
             None => width,
@@ -578,11 +588,16 @@ impl SpecSession {
             0 => width,
             n => n.min(width),
         };
-        let draft = self
-            .suffix
-            .as_ref()?
-            .peek_long(max_len, min_len, self.cfg.suffix_key)?;
-        draft.into_iter().map(|t| u32::try_from(t).ok()).collect()
+        let suffix = self.suffix.as_ref()?;
+        let hist = suffix.history();
+        let source = suffix
+            .find_long(max_len, min_len, self.cfg.suffix_key)
+            .or_else(|| self.copy_resume.as_ref()?.find(hist, max_len, min_len))?;
+        let tokens = hist[source.clone()]
+            .iter()
+            .map(|&t| u32::try_from(t).ok())
+            .collect::<Option<_>>()?;
+        Some(SuffixDraft { tokens, source })
     }
 
     /// Confirm `current` and as many drafted tokens as the target agrees with.
@@ -759,7 +774,7 @@ impl SpecSession {
         model: &mut NanoFullModel,
         current: u32,
         width: usize,
-        suffix_draft: Option<Vec<u32>>,
+        suffix_draft: Option<SuffixDraft>,
         mut sampler: Option<&mut TokenSampler>,
         stream: &GpuStream,
     ) -> Result<SpecRound, String> {
@@ -767,7 +782,7 @@ impl SpecSession {
         let round_start = Instant::now();
         let start_cache = if use_mtp {
             let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-            let entries = 1 + suffix_draft.as_ref().map_or(width, Vec::len);
+            let entries = 1 + suffix_draft.as_ref().map_or(width, |d| d.tokens.len());
             mtp.trim_cache_for(entries, stream)?;
             mtp.cache_tokens()
         } else {
@@ -775,8 +790,9 @@ impl SpecSession {
         };
         let draft_start = Instant::now();
         let suffix = suffix_draft.is_some();
+        let source = suffix_draft.as_ref().map(|d| d.source.clone());
         let (drafts, margins) = match suffix_draft {
-            Some(d) => (d, Vec::new()),
+            Some(d) => (d.tokens, Vec::new()),
             None => self.mtp_draft(model, current, width, stream)?,
         };
         let draft_s = draft_start.elapsed().as_secs_f64();
@@ -864,6 +880,9 @@ impl SpecSession {
         candidates.truncate(kept);
         for &token in &candidates[1..] {
             self.remember(token);
+        }
+        if let (Some(source), Some(r), Some(s)) = (source, &mut self.copy_resume, &self.suffix) {
+            r.note(source, accepted, s.history().len());
         }
         Ok(SpecRound {
             tokens: candidates,

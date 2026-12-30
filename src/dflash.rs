@@ -965,28 +965,35 @@ impl SuffixDrafter {
         min_draft: usize,
         key_len: usize,
     ) -> Option<Vec<usize>> {
+        self.find_long(max_draft, min_draft, key_len)
+            .map(|r| self.hist[r].to_vec())
+    }
+
+    /// The history range that [`Self::peek_long`] would copy.
+    pub fn find_long(
+        &self,
+        max_draft: usize,
+        min_draft: usize,
+        key_len: usize,
+    ) -> Option<std::ops::Range<usize>> {
         let n = self.hist.len();
         if max_draft == 0 || min_draft == 0 || min_draft > max_draft || key_len < 2 {
             return None;
         }
-        if n < key_len + 1 {
-            return None;
-        }
         let max_pos = n.checked_sub(2 + min_draft)?;
-        if max_pos < key_len - 1 {
+        if n < key_len + 1 || max_pos < key_len - 1 {
             return None;
         }
         let key = &self.hist[n - key_len..n];
-        for pos in (key_len - 1..=max_pos).rev() {
-            if &self.hist[pos + 1 - key_len..=pos] == key {
-                let end = (pos + 1 + max_draft).min(n - 1);
-                let len = end - (pos + 1);
-                if len >= min_draft {
-                    return Some(self.hist[pos + 1..end].to_vec());
-                }
-            }
-        }
-        None
+        (key_len - 1..=max_pos)
+            .rev()
+            .find(|&pos| &self.hist[pos + 1 - key_len..=pos] == key)
+            .map(|pos| pos + 1..(pos + 1 + max_draft).min(n - 1))
+    }
+
+    /// Prompt tokens followed by generated tokens.
+    pub fn history(&self) -> &[usize] {
+        &self.hist
     }
 }
 

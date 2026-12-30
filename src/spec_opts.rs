@@ -5,7 +5,8 @@
 /// Usage lines shared by both programs.
 pub const SPEC_USAGE: &str = "\
        --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats\n\
-       --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass";
+       --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass\n\
+       --mtp-copy-resume           Continue a copied passage after a small edit in it";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
@@ -13,6 +14,8 @@ pub struct SpecOptions {
     pub long_copy: usize,
     /// Fill the draft KV in batches instead of token by token.
     pub batch_kv: bool,
+    /// Look for the rest of a copied passage near the place where it diverged.
+    pub copy_resume: bool,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -33,6 +36,7 @@ impl SpecOptions {
         match flag {
             "--mtp-long-copy" => self.long_copy = number(flag, &value()?, 4, 31)?,
             "--mtp-batch-kv" => self.batch_kv = true,
+            "--mtp-copy-resume" => self.copy_resume = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -87,6 +91,51 @@ impl CopyLength {
     }
 }
 
+/// Finds the rest of a copied passage after an edit.  The place where the copy
+/// diverged is known, so a short match near it is enough.
+#[derive(Clone, Debug, Default)]
+pub struct CopyResume {
+    /// Source index of the first token that was not copied, and the history
+    /// length at that moment.
+    diverged: Option<(usize, usize)>,
+}
+
+impl CopyResume {
+    /// Matching tokens needed near the old position.
+    const KEY: usize = 3;
+    /// Source tokens searched after the divergence, and a few before it.
+    const AHEAD: usize = 96;
+    const BEHIND: usize = 8;
+    /// Generated tokens after which the old position is forgotten.
+    const PATIENCE: usize = 96;
+
+    /// A draft copied from `source` was accepted for its first `accepted`
+    /// tokens; `history` is the token count after they were added.
+    pub fn note(&mut self, source: std::ops::Range<usize>, accepted: usize, history: usize) {
+        self.diverged = Some((source.start + accepted, history));
+    }
+
+    /// Source range to copy next, nearest to the old position.
+    pub fn find(
+        &self,
+        hist: &[usize],
+        max_draft: usize,
+        min_draft: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let (at, since) = self.diverged?;
+        let n = hist.len();
+        if n < Self::KEY || n - since.min(n) > Self::PATIENCE {
+            return None;
+        }
+        let key = &hist[n - Self::KEY..];
+        let last = (at + Self::AHEAD).min(n.checked_sub(2 + min_draft.max(1))?);
+        (at.saturating_sub(Self::BEHIND).max(Self::KEY - 1)..=last)
+            .filter(|&p| &hist[p + 1 - Self::KEY..=p] == key)
+            .min_by_key(|&p| (p + 1).abs_diff(at))
+            .map(|p| p + 1..(p + 1 + max_draft).min(n - 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +157,23 @@ mod tests {
     fn switches_combine() {
         let o = parse(&["--mtp-batch-kv", "--mtp-long-copy", "15"]).unwrap();
         assert!(o.batch_kv && o.long_copy == 15);
+    }
+
+    #[test]
+    fn copy_resumes_after_an_edit() {
+        // Source 100..160 was copied up to 110, where 110 became 7, 8.
+        let mut hist: Vec<usize> = (100..160).chain(100..110).collect();
+        let mut r = CopyResume::default();
+        assert_eq!(r.find(&hist, 7, 3), None);
+        r.note(8..15, 2, hist.len());
+        hist.extend([7, 8]);
+        assert_eq!(r.find(&hist, 7, 3), None);
+        hist.extend([111, 112, 113]);
+        assert_eq!(r.find(&hist, 7, 3), Some(14..21));
+        // Long after the divergence the old position no longer counts.
+        hist.extend(std::iter::repeat_n(9, 100));
+        hist.extend([111, 112, 113]);
+        assert_eq!(r.find(&hist, 7, 3), None);
     }
 
     #[test]
