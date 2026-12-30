@@ -32,7 +32,7 @@ int32_t my_hip_set_device(int32_t){return 0;}
 int32_t my_hip_mem_free(size_t*b){*b=(size_t)16<<30;return 0;}
 int32_t my_hip_wmma_gfx12_supported(){return 1;}
 int32_t my_hip_pci_bus_id(int32_t,char*b,int32_t l){snprintf(b,l,"0000:00:00.0");return 0;}
-int32_t my_hip_device_info(int32_t,char*n,size_t nl,char*a,size_t al,size_t*m){snprintf(n,nl,"emu");snprintf(a,al,"gfx1201");*m=(size_t)16<<30;return 0;}
+int32_t my_hip_device_info(int32_t,char*n,size_t nl,char*a,size_t al,size_t*m,int32_t*ws){snprintf(n,nl,"emu");snprintf(a,al,"gfx1201");*m=(size_t)16<<30;*ws=32;return 0;}
 int32_t my_hip_device_cu_count(int32_t,int32_t*c){*c=64;return 0;}
 int32_t my_hip_versions(int32_t*a,int32_t*b){*a=*b=0;return 0;}
 int32_t my_hip_event_synchronize(void*){return 0;}
@@ -57,7 +57,8 @@ int32_t my_hip_graph_exec_destroy(void*g){delete (emu::Graph*)g;return 0;}
 }
 // Plain versions of the matmul.hip functions that Nano calls.
 #ifndef EMU_MATMUL
-extern "C" int32_t my_hip_matmul_f32(){__builtin_abort();}
+extern "C" int32_t my_hip_matmul_f32(const float*x,const float*w,float*y,int32_t m,int32_t n,int32_t k,void*){
+ for(int i=0;i<m;i++)for(int j=0;j<n;j++){float s=0;for(int c=0;c<k;c++)s+=x[(long)i*k+c]*w[(long)j*k+c];y[(long)i*n+j]=s;}return 0;}
 extern "C" int32_t my_hip_matmul_wmma(const float*x,const uint16_t*w,float*y,int32_t m,int32_t n,int32_t k,void*){
  const _Float16*f=(const _Float16*)w;for(int i=0;i<m;i++)for(int j=0;j<n;j++){float s=0;for(int c=0;c<k;c++)s+=(float)(_Float16)x[(long)i*k+c]*(float)f[(long)j*k+c];y[(long)i*n+j]=s;}return 0;}
 extern "C" int32_t my_hip_f32_to_f16(const float*x,uint16_t*y,int64_t n,void*){for(int64_t i=0;i<n;i++)((_Float16*)y)[i]=(_Float16)x[i];return 0;}

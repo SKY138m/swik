@@ -3,9 +3,10 @@
 //! `compare.sh` copies this file into both trees.
 
 use swik::{
-    gpu::GpuStream,
-    nano::{cpu::NanoCpuModel, expert::CpuKernel},
+    gpu::{DeviceBuf, GpuStream},
+    nano::{KvFormat, cpu::NanoCpuModel, expert::CpuKernel},
     nano_full::NanoFullModel,
+    nano_sparse::SparseKvCache,
     warehouse::WarehouseConfig,
 };
 
@@ -13,10 +14,66 @@ unsafe extern "C" {
     fn emu_launches() -> i64;
 }
 
+fn noise(n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// One sparse layer past 2,048 cached tokens, on a cache of random rows:
+/// single tokens, a verify batch, and a prompt chunk that crosses 2,048.
+/// Returns what must not change; the prompt rows are compared with the
+/// one-token path instead, because old revisions select wrong cells for them.
+fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
+    let (e, il) = (m.cfg.n_embd, 0);
+    let mut out = Vec::new();
+    let filled = |tokens: usize| -> Result<SparseKvCache, String> {
+        let mut kv = SparseKvCache::new(&m.cfg, 8192, KvFormat::F16, stream)?;
+        let cache = kv.layer_mut(il).ok_or("layer 0 is not sparse")?;
+        let rows = |width: usize, seed: u64| {
+            DeviceBuf::from_slice(&noise(tokens * width, seed), Some(stream))
+        };
+        cache.append_device(&rows(256, 11)?, &rows(256, 12)?, &rows(128, 13)?, stream)?;
+        Ok(kv)
+    };
+    let x = noise(40 * e, 14);
+    for (start, batch) in [(2035usize, 1usize), (2047, 1), (2044, 8), (5000, 1), (5000, 4)] {
+        let mut kv = filled(start)?;
+        let x = DeviceBuf::from_slice(&x[..batch * e], Some(stream))?;
+        let y = m.sparse.forward(il, &x, batch, kv.layer_mut(il).unwrap(), stream)?;
+        out.extend(y.to_vec(Some(stream))?);
+    }
+    let mut kv = filled(2035)?;
+    let x_all = DeviceBuf::from_slice(&x, Some(stream))?;
+    let y = m.sparse.forward_prompt(il, &x_all, 40, kv.layer_mut(il).unwrap(), stream)?;
+    let y = y.to_vec(Some(stream))?;
+    let mut kv = filled(2035)?;
+    for row in 0..40 {
+        let x = DeviceBuf::from_slice(&x[row * e..(row + 1) * e], Some(stream))?;
+        let one = m.sparse.forward(il, &x, 1, kv.layer_mut(il).unwrap(), stream)?;
+        let one = one.to_vec(Some(stream))?;
+        let y = &y[row * e..(row + 1) * e];
+        let (diff, norm) = one.iter().zip(y).fold((0.0f64, 0.0f64), |(d, n), (a, b)| {
+            (d + ((a - b) as f64).powi(2), n + (*a as f64).powi(2))
+        });
+        if row % 3 == 0 {
+            let cells = 2036 + row;
+            println!("prompt row of {cells} cells: {:.3} off one token", (diff / norm).sqrt());
+        }
+    }
+    Ok(out)
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, out_path, mode] = &args[..] else {
-        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap".into());
+        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap|sparse".into());
     };
     let stream = GpuStream::new()?;
     let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
@@ -43,7 +100,9 @@ fn main() -> Result<(), String> {
         last = total;
     };
 
-    if mode != "prompt" {
+    if mode == "sparse" {
+        out = sparse(&m, &stream)?;
+    } else if mode != "prompt" {
         let mut decode = |m: &mut NanoFullModel, token: u32| -> Result<(), String> {
             let s = m.forward_token_hidden(token, true, true, false, &stream)?;
             let logits = s.logits.ok_or("no logits")?;

@@ -7,7 +7,7 @@
 //! block products in a different order.
 
 use std::time::Instant;
-use swik::gpu::{self, DeviceBuf, GpuStream, nano_reference as old};
+use swik::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf, nano_reference as old};
 
 type R<T> = Result<T, String>;
 
@@ -40,6 +40,12 @@ impl Rng {
             if bytes == 56 {
                 // iq1_m spreads its scale over the top bits of four words.
                 block[55] = block[55] & 0x0f | 0x10;
+            }
+            if bytes == 100 {
+                // rp2_iq1 has the 2-bit codes 0, 1 and 2 only.
+                for v in &mut block[..64] {
+                    *v &= !((*v >> 1 & 0x55) & *v);
+                }
             }
         }
         v
@@ -119,6 +125,8 @@ fn check_gemv(c: &mut Check, rng: &mut Rng) -> R<()> {
         ("iq1_s", 19, 50, 256, vec![0]),
         ("iq1_m", 29, 56, 256, vec![]),
         ("iq4_xs", 23, 136, 256, vec![0]),
+        ("q2_0", 42, 18, 64, vec![0]),
+        ("rp2_iq1", 50, 100, 256, (64..96).step_by(2).collect()),
     ] {
         let w = c.dev(&rng.blocks(n * k / elems, size, &scales))?;
         let mut rows: Vec<Vec<f32>> = Vec::new();
@@ -139,6 +147,42 @@ fn check_gemv(c: &mut Check, rng: &mut Rng) -> R<()> {
         // Decode and verify must agree on every bit.
         let label = format!("gemv {name} decode == verify");
         c.bits(&label, &bytes(&rows[0]), &bytes(&rows[1][..n]));
+    }
+
+    // Several products in one launch: the bits of the single launches.
+    let sizes = [(12u32, 144usize, 3072usize), (18, 98, 512), (12, 144, 64)];
+    let w = sizes
+        .iter()
+        .map(|&(_, size, n)| c.dev(&rng.blocks(n * k / 256, size, &[0])))
+        .collect::<R<Vec<_>>>()?;
+    for m in [1usize, 2, 4] {
+        for count in 1..=sizes.len() {
+            let s = Some(&c.stream);
+            let mut one = Vec::new();
+            for (&(ty, _, n), w) in sizes.iter().zip(&w).take(count) {
+                let mut y = DeviceBuf::<f32>::alloc(m * n)?;
+                gpu::matmul_quant_q8_1_batch_consistent_f32(&x_q8, w, &mut y, ty, m, n, k, s)?;
+                one.extend(y.to_vec(s)?);
+            }
+            let mut ys = sizes[..count]
+                .iter()
+                .map(|&(_, _, n)| DeviceBuf::<f32>::alloc(m * n))
+                .collect::<R<Vec<_>>>()?;
+            let mut jobs: Vec<_> = sizes
+                .iter()
+                .zip(&w)
+                .zip(&mut ys)
+                .map(|((&(exec_type, _, n), w), y)| gpu::QuantGemv {
+                    x_q8: &x_q8, w, exec_type, n, k, y,
+                })
+                .collect();
+            gpu::quant_gemv_multi_f32(&mut jobs, m, s)?;
+            let mut all = Vec::new();
+            for y in &ys {
+                all.extend(y.to_vec(s)?);
+            }
+            c.bits(&format!("gemv {count} jobs m={m}"), &bytes(&one), &bytes(&all));
+        }
     }
     Ok(())
 }
@@ -225,10 +269,13 @@ fn check_step(c: &mut Check, rng: &mut Rng) -> R<()> {
         c.dev(&rng.f32s(EMBD, 0.5, 1.5))?,
         c.dev(&rng.f32s(EMBD, 0.5, 1.5))?,
     ];
-    for m in [1usize, 4] {
+    for (m, two_updates) in [(1usize, false), (4, false), (1, true), (4, true)] {
         let n = m * EMBD;
         let host = rng.f32s(n * STREAMS, -3.0, 3.0);
-        let update = c.dev(&rng.f32s(n, -1.0, 1.0))?;
+        let half = [rng.f32s(n, -1.0, 1.0), rng.f32s(n, -1.0, 1.0)];
+        let sum: Vec<f32> = half[0].iter().zip(&half[1]).map(|(a, b)| a + b).collect();
+        let update = c.dev(if two_updates { &sum } else { &half[0] })?;
+        let half = [c.dev(&half[0])?, c.dev(&half[1])?];
         let (mut sa, mut sb) = (c.dev(&host)?, c.dev(&host)?);
         let mut raw = DeviceBuf::<f32>::alloc(n)?;
         let mut fa = [DeviceBuf::<f32>::alloc(n)?, DeviceBuf::<f32>::alloc(n)?];
@@ -258,8 +305,8 @@ fn check_step(c: &mut Check, rng: &mut Rng) -> R<()> {
             let write = gpu::StepWrite {
                 mix: &mix,
                 write_w: &write_w,
-                update_a: &update,
-                update_b: None,
+                update_a: &half[0],
+                update_b: two_updates.then_some(&half[1]),
             };
             let mut reads = [
                 gpu::StepRead {
@@ -291,7 +338,7 @@ fn check_step(c: &mut Check, rng: &mut Rng) -> R<()> {
             q0.to_vec(s)?,
             q1.to_vec(s)?,
         ];
-        let label = format!("streams write + 2 reads m={m}");
+        let label = format!("streams write + 2 reads m={m} two updates={two_updates}");
         c.bits(&label, &old_out.concat(), &new_out.concat());
         c.times(t_old, t_new);
     }
@@ -375,6 +422,17 @@ fn check_gdp(c: &mut Check, rng: &mut Rng) -> R<()> {
         }
         c.bits(&format!("gdp core t={t}"), &outs[0], &outs[1]);
         c.times(t_old, t_new);
+
+        // State only, as the prompt path uses it.
+        let mut conv_only = DeviceBuf::<f32>::alloc(3 * channels)?;
+        let mut state_only = DeviceBuf::<f32>::alloc(h * 8192)?;
+        let s = Some(&c.stream);
+        gpu::nano_gdp_core_f32(
+            &core, Some(&conv0), &mut conv_only, Some(&state0), &mut state_only, None, t, h,
+            l2_eps, decay_min, scale, rms_eps, s,
+        )?;
+        let only = [bytes(&conv_only.to_vec(s)?), bytes(&state_only.to_vec(s)?)].concat();
+        c.bits(&format!("gdp core t={t} without output"), &outs[0][..only.len()], &only);
     }
     Ok(())
 }
@@ -427,6 +485,34 @@ fn check_router(c: &mut Check, rng: &mut Rng) -> R<()> {
             println!("{:4} router {name} m={m} experts", mark(same_ids));
             c.times(t_old, t_new);
         }
+    }
+
+    // Scores that are NaN must still give different experts that exist.
+    let n_expert = 500usize;
+    let weights = rng.f32s(n_expert * EMBD, -0.02, 0.02);
+    let packed = gpu::RouterGate::upload(&weights, n_expert, EMBD, Some(&c.stream))?;
+    for (name, nan_bias, bad_x) in [("one NaN", 1usize, false), ("few numbers", 495, false), ("all NaN", 0, true)] {
+        let s = Some(&c.stream);
+        let mut b = rng.f32s(n_expert, -0.1, 0.1);
+        b[..nan_bias].fill(f32::NAN);
+        let mut row = x_host[..EMBD].to_vec();
+        if bad_x {
+            row[7] = f32::NAN;
+        }
+        let (row, b) = (c.dev(&row)?, c.dev(&b)?);
+        let mut scratch = gpu::RouterScratch::new(1, n_expert, s)?;
+        let mut p = DeviceBuf::<f32>::alloc(used)?;
+        let mut i = DeviceBuf::<u32>::alloc(used)?;
+        gpu::nano_router_f32(
+            &row, &packed, &b, &mut scratch, &mut p, &mut i, None, 1, used, false, s,
+        )?;
+        let ids = i.to_vec(s)?;
+        let numbers = if bad_x { 0 } else { used.min(n_expert - nan_bias) };
+        let ok = ids.iter().all(|&v| (v as usize) < n_expert)
+            && (1..used).all(|k| !ids[..k].contains(&ids[k]))
+            && ids[..numbers].iter().all(|&v| v as usize >= nan_bias);
+        c.failed += !ok as usize;
+        println!("{:4} router with {name}: {ids:?}", mark(ok));
     }
     Ok(())
 }
@@ -486,6 +572,46 @@ fn check_ffn(c: &mut Check, rng: &mut Rng) -> R<()> {
     let (a, b) = (a.to_vec(s)?, b.to_vec(s)?);
     c.bits("combine + norm + q8_1", &a, &b);
     c.times(t_old, t_new);
+
+    // First token again, with some experts in host memory behind a flag.
+    let one = gpu::q8_1_bytes(d);
+    let rows = down.to_vec(Some(&c.stream))?;
+    let gpu_mask = 0b10_1100_1011u64;
+    let mut packed = Vec::new();
+    let mut host = HostPinnedBuf::alloc(used * d * 4, true)?;
+    let mut words = HostPinnedBuf::alloc(128, true)?;
+    for e in 0..used {
+        let row = bytes(&rows[e * d..(e + 1) * d]);
+        if gpu_mask >> e & 1 == 1 {
+            packed.extend(&rows[e * d..(e + 1) * d]);
+        } else {
+            host.as_mut_slice()[e * d * 4..(e + 1) * d * 4].copy_from_slice(&row);
+        }
+    }
+    let packed = c.dev(&packed)?;
+    for (name, flag) in [("ready", 7i32), ("missing", 6)] {
+        words.as_mut_slice().fill(0);
+        words.as_mut_slice()[..4].copy_from_slice(&flag.to_le_bytes());
+        let mut q8 = c.dev(&vec![0x55u8; one])?;
+        let choices = gpu::CpuChoices {
+            down: host.device_ptr()? as *const f32,
+            gpu_mask,
+            flag: words.device_ptr()? as *const i32,
+            expected_flag: 7,
+            max_spins: 1000,
+            status: (words.device_ptr()? as usize + 64) as *mut i32,
+        };
+        let s = Some(&c.stream);
+        gpu::nano_combine_norm_q8(&packed, Some(choices), &weights, &norm, &mut q8, 1, used, d, eps, s)?;
+        let q8 = q8.to_vec(s)?;
+        let status = i32::from_le_bytes(words.as_mut_slice()[64..68].try_into().unwrap());
+        if flag == 7 {
+            c.bits("combine with host experts", &a[..one], &q8);
+        }
+        let ok = if flag == 7 { status == 0 } else { status == -1 && q8.iter().all(|&v| v == 0x55) };
+        c.failed += !ok as usize;
+        println!("{:4} combine with host flag {name}: status {status}", mark(ok));
+    }
     Ok(())
 }
 
