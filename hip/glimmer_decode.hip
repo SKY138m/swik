@@ -53,6 +53,7 @@ __global__ __launch_bounds__(256) void glimmer_gemv_kernel(
     const glimmer::X* __restrict__ x, Parts parts, int32_t k
 ) {
     __shared__ uint64_t lut[1024];
+    swik_prefetch::code<16>();
     int group = blockIdx.x, m = 0;
     while (m + 1 < parts.count && group >= (parts.p[m].n + 7) / 8) group -= (parts.p[m++].n + 7) / 8;
     const SwikGemvPart p = parts.p[m];

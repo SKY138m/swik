@@ -730,11 +730,16 @@ int32_t my_hip_attention_step_dev_f32(
     void*          stream
 );
 
-/// Fused Glimmer M==1 attention + elementwise sigmoid gate -> Q8_1 (head_dim == 128).
-int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+/// Glimmer M==1 between two weight products (head_dim == 128): QK norm, RoPE when
+/// swa_window > 0, the KV cache row, attention, elementwise sigmoid gate -> Q8_1.
+int32_t my_hip_glimmer_attention_decode_q8_1_f32(
     const float*   q,
-    const float*   k_cache,
-    const float*   v_cache,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
     const float*   elem_gate,
     uint8_t*       out_q8_1,
     const int32_t* d_pos,
@@ -742,6 +747,8 @@ int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
     int32_t        n_kv_heads,
     int32_t        head_dim,
     int32_t        swa_window,
+    float          freq_base,
+    float          eps,
     void*          stream
 );
 

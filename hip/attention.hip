@@ -10,6 +10,8 @@
 
 #include <float.h>
 #include <hip/hip_runtime.h>
+
+#include "prefetch.h"
 #include <math.h>
 
 // Workgroup barrier for data exchanged through LDS (__shared__) only.
@@ -624,60 +626,134 @@ __device__ __forceinline__ int32_t attn_wave32_sum_i32(int32_t v) {
     return v;
 }
 
-// Fused Glimmer Decode (M == 1) 4-wave Split-K attention + elementwise sigmoid gate -> Q8_1!
-__global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_kernel(
+// Glimmer decode (M == 1), all that happens between two weight products: RMS
+// norm of Q and K, RoPE, the KV cache row, 4-wave split-K attention and the
+// elementwise sigmoid gate -> Q8_1.
+__global__ __launch_bounds__(128) void glimmer_attention_decode_d128_kernel(
     const float* __restrict__   q,
-    const float* __restrict__   k_cache,
-    const float* __restrict__   v_cache,
+    const float* __restrict__   k_in,
+    const float* __restrict__   v_in,
+    const float* __restrict__   q_norm,
+    const float* __restrict__   k_norm,
+    float*                      k_cache,
+    float*                      v_cache,
     const float* __restrict__   elem_gate,
     AttnQ81Block* __restrict__  out_q8_1,
     const int32_t* __restrict__ d_pos,
     int32_t                     n_heads,
     int32_t                     n_kv_heads,
-    int32_t                     swa_window
+    int32_t                     swa_window, // 0: attend to everything, without RoPE
+    float                       freq_base,
+    float                       eps
 ) {
+    swik_prefetch::code<100>();
     const int pos     = *d_pos;
     const int h       = blockIdx.x;
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5; // 0..3
-    if (h >= n_heads) return;
 
     const int gqa_ratio = n_heads / n_kv_heads;
     const int kv_h      = h / gqa_ratio;
     const int kv_stride = n_kv_heads * 128;
+    const size_t q_off  = static_cast<size_t>(h) * 128 + lane * 4;
+    const size_t kv_row = static_cast<size_t>(kv_h) * 128 + lane * 4;
     constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    // Two waves norm and rotate Q, two do the K row of this position.
+    const float4 v_new = *reinterpret_cast<const float4*>(v_in + kv_row);
+    __shared__ float s_w[4];
+    __shared__ float s_qk[256];
+    {
+        const bool   is_q = wave_id < 2;
+        const int    i0   = 2 * (threadIdx.x & 63);
+        const float2 in   = *reinterpret_cast<const float2*>(is_q ? q + h * 128 + i0 : k_in + kv_h * 128 + i0);
+        const float2 nw   = *reinterpret_cast<const float2*>((is_q ? q_norm : k_norm) + i0);
+        float x0 = in.x, x1 = in.y;
+        const float ss = wave32_allreduce_sum_permlane(fmaf(x0, x0, x1 * x1));
+        if (lane == 0) s_w[wave_id] = ss;
+        LDS_BARRIER();
+        const int   w   = is_q ? 0 : 2;
+        const float inv = rsqrtf((s_w[w] + s_w[w + 1]) / 128.0f + eps);
+        x0 = x0 * inv * nw.x;
+        x1 = x1 * inv * nw.y;
+        if (swa_window > 0) {
+            const float freq  = powf(freq_base, -static_cast<float>(i0) / 128.0f);
+            const float theta = static_cast<float>(pos) * freq;
+            float s_val, c_val;
+            sincosf(theta, &s_val, &c_val);
+            const float r0 = x0 * c_val - x1 * s_val;
+            const float r1 = x0 * s_val + x1 * c_val;
+            x0 = r0;
+            x1 = r1;
+        }
+        s_qk[(is_q ? 0 : 128) + i0]     = x0;
+        s_qk[(is_q ? 0 : 128) + i0 + 1] = x1;
+        LDS_BARRIER();
+    }
+    const float4 q4    = *reinterpret_cast<const float4*>(s_qk + lane * 4);
+    const float4 k_new = *reinterpret_cast<const float4*>(s_qk + 128 + lane * 4);
+    if (wave_id == 0 && h % gqa_ratio == 0) {
+        const size_t off = static_cast<size_t>(pos) * kv_stride + kv_row;
+        *reinterpret_cast<float4*>(k_cache + off) = k_new;
+        *reinterpret_cast<float4*>(v_cache + off) = v_new;
+    }
 
     int start_pos = 0;
     if (swa_window > 0 && pos >= swa_window) {
         start_pos = pos - swa_window + 1;
     }
 
-    const size_t q_off = static_cast<size_t>(h) * 128 + lane * 4;
-    const float4 q4    = *reinterpret_cast<const float4*>(q + q_off);
-
     float  m_max = -FLT_MAX;
     float  l_sum = 0.0f;
     float4 acc   = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int k_pos = start_pos + wave_id; k_pos <= pos; k_pos += kDecodeSplitWaves) {
-        const size_t kv_off =
-            static_cast<size_t>(k_pos) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-        const float4 k4 = *reinterpret_cast<const float4*>(k_cache + kv_off);
-        float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-        dot = wave32_allreduce_sum(dot);
-
+    const auto dot_q = [&](const float4& k4) __attribute__((always_inline)) {
+        return fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
+    };
+    const auto add = [&](float dot, const float4& v4, bool used) __attribute__((always_inline)) {
         const float score = dot * scale_log2;
         const float m_new = fmaxf(m_max, score);
         const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
         const float p     = exp2f(score - m_new);
+        const float  l = l_sum * alpha + p;
+        const float4 a = {fmaf(p, v4.x, acc.x * alpha), fmaf(p, v4.y, acc.y * alpha),
+                          fmaf(p, v4.z, acc.z * alpha), fmaf(p, v4.w, acc.w * alpha)};
+        l_sum = used ? l : l_sum;
+        acc.x = used ? a.x : acc.x;
+        acc.y = used ? a.y : acc.y;
+        acc.z = used ? a.z : acc.z;
+        acc.w = used ? a.w : acc.w;
+        m_max = used ? m_new : m_max;
+    };
 
-        const float4 v4 = *reinterpret_cast<const float4*>(v_cache + kv_off);
-        l_sum = l_sum * alpha + p;
-        acc.x = fmaf(p, v4.x, acc.x * alpha);
-        acc.y = fmaf(p, v4.y, acc.y * alpha);
-        acc.z = fmaf(p, v4.z, acc.z * alpha);
-        acc.w = fmaf(p, v4.w, acc.w * alpha);
-        m_max = m_new;
+    // Read and score kAhead rows of K and V at once: one row at a time spends
+    // most of the time waiting, for VRAM and then for each step of the sums.
+    constexpr int kAhead = 16;
+    for (int first = start_pos + wave_id; first < pos; first += kAhead * kDecodeSplitWaves) {
+        // The rows of the next round: every wave asks for its share of them.
+        const int    share = (h * kDecodeSplitWaves + wave_id) * 4096 / static_cast<int>(sizeof(float));
+        const size_t next  = static_cast<size_t>(first - wave_id + kAhead * kDecodeSplitWaves) * kv_stride + share;
+        if (share < kAhead * kDecodeSplitWaves * kv_stride && next + 1024 <= static_cast<size_t>(pos) * kv_stride) {
+            swik_prefetch::data(k_cache + next);
+            swik_prefetch::data(v_cache + next);
+        }
+        float4 ks[kAhead], vs[kAhead];
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) {
+            const int    k_pos  = min(first + j * kDecodeSplitWaves, pos - 1);
+            const size_t kv_off = static_cast<size_t>(k_pos) * kv_stride + kv_row;
+            ks[j] = *reinterpret_cast<const float4*>(k_cache + kv_off);
+            vs[j] = *reinterpret_cast<const float4*>(v_cache + kv_off);
+        }
+        float dot[kAhead];
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) dot[j] = dot_q(ks[j]);
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) dot[j] = wave32_allreduce_sum_permlane(dot[j]);
+        #pragma unroll
+        for (int j = 0; j < kAhead; ++j) add(dot[j], vs[j], first + j * kDecodeSplitWaves < pos);
+    }
+    if ((pos - start_pos) % kDecodeSplitWaves == wave_id) {
+        add(wave32_allreduce_sum_permlane(dot_q(k_new)), v_new, true);
     }
 
     __shared__ float  s_m[kDecodeSplitWaves];
@@ -1250,10 +1326,14 @@ int32_t my_hip_attention_batch_gated_f32(
     return static_cast<int32_t>(hipGetLastError());
 }
 
-int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+int32_t my_hip_glimmer_attention_decode_q8_1_f32(
     const float*   q,
-    const float*   k_cache,
-    const float*   v_cache,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
     const float*   elem_gate,
     uint8_t*       out_q8_1,
     const int32_t* d_pos,
@@ -1261,16 +1341,18 @@ int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
     int32_t        n_kv_heads,
     int32_t        head_dim,
     int32_t        swa_window,
+    float          freq_base,
+    float          eps,
     void*          stream
 ) {
     if (head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     hipLaunchKernelGGL(
-        glimmer_attention_decode_gate_q8_1_d128_kernel,
+        glimmer_attention_decode_d128_kernel,
         dim3(n_heads), dim3(kDecodeSplitWaves * 32), 0, static_cast<hipStream_t>(stream),
-        q, k_cache, v_cache, elem_gate, reinterpret_cast<AttnQ81Block*>(out_q8_1),
-        d_pos, n_heads, n_kv_heads, swa_window
+        q, k_in, v_in, q_norm, k_norm, k_cache, v_cache, elem_gate, reinterpret_cast<AttnQ81Block*>(out_q8_1),
+        d_pos, n_heads, n_kv_heads, swa_window, freq_base, eps
     );
     return static_cast<int32_t>(hipGetLastError());
 }

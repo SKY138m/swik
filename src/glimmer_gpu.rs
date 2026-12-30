@@ -765,25 +765,12 @@ impl<'a> GlimmerGpuModel<'a> {
 
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
-                gpu::glimmer_qk_norm_rope_kv_dev_f32(
-                    &mut state.work.q,
+                gpu::glimmer_attention_decode_q8_1_f32(
+                    &state.work.q,
                     &state.work.k,
                     &state.work.v,
                     &layer.attn_q_norm,
                     &layer.attn_k_norm,
-                    k_cache,
-                    v_cache,
-                    &state.work.decode_pos,
-                    n_head,
-                    n_kv,
-                    head_dim,
-                    layer.is_swa,
-                    self.cfg.rope_freq_base,
-                    eps,
-                    s,
-                )?;
-                gpu::glimmer_attention_step_gate_q8_1_dev_f32(
-                    &state.work.q,
                     k_cache,
                     v_cache,
                     &state.work.attn_gate,
@@ -793,6 +780,8 @@ impl<'a> GlimmerGpuModel<'a> {
                     n_kv,
                     head_dim,
                     swa,
+                    self.cfg.rope_freq_base,
+                    eps,
                     s,
                 )?;
                 layer.attn_output.decode_gemv(&state.work.q8_1_buf, &mut state.work.op_out, s)?;

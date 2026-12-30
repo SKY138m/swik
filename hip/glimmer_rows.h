@@ -6,6 +6,8 @@
 // adds up changes the last bits of the answer.
 #pragma once
 
+#include "prefetch.h"
+
 #include "quant_sb32.h"
 
 #include <type_traits>
@@ -253,6 +255,7 @@ __device__ __forceinline__ float sum(float v) {
 // Row `row` of w times x; U steps are loaded before the first of them is used.
 template <int QT, int U>
 __device__ __forceinline__ float row(const X* x, const uint8_t* w, int row, int k, const uint64_t* lut) {
+    swik_prefetch::code<20>();
     constexpr Layout L = layout(QT);
     constexpr int kElems = L == kQ80 ? 32 : L == kQ20 ? 64 : 256;
     constexpr int kStep = L == kSub8 ? 1 : L == kQ20 ? 2 : 4; // blocks per step

@@ -4254,12 +4254,17 @@ pub fn kv_cache_write_dev_f32(
     )
 }
 
-/// Fused Glimmer M==1 attention + elementwise sigmoid gate -> Q8_1 (head_dim == 128).
+/// Glimmer M==1 between two weight products (head_dim == 128): QK norm, RoPE with
+/// `swa_window`, the KV cache row, attention, elementwise sigmoid gate -> Q8_1.
 #[allow(clippy::too_many_arguments)]
-pub fn glimmer_attention_step_gate_q8_1_dev_f32(
+pub fn glimmer_attention_decode_q8_1_f32(
     q: &DeviceBuf<f32>,
-    k_cache: &DeviceBuf<f32>,
-    v_cache: &DeviceBuf<f32>,
+    k_in: &DeviceBuf<f32>,
+    v_in: &DeviceBuf<f32>,
+    q_norm: &DeviceBuf<f32>,
+    k_norm: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
     elem_gate: &DeviceBuf<f32>,
     out_q8_1: &mut DeviceBuf<u8>,
     d_pos: &DeviceBuf<i32>,
@@ -4267,15 +4272,21 @@ pub fn glimmer_attention_step_gate_q8_1_dev_f32(
     n_kv_heads: usize,
     head_dim: usize,
     swa_window: Option<usize>,
+    freq_base: f32,
+    eps: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     let swa = i32::try_from(swa_window.unwrap_or(0)).map_err(|_| "swa overflow")?;
     check_hip(
         unsafe {
-            ffi::my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+            ffi::my_hip_glimmer_attention_decode_q8_1_f32(
                 q.as_ptr(),
-                k_cache.as_ptr(),
-                v_cache.as_ptr(),
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                q_norm.as_ptr(),
+                k_norm.as_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
                 elem_gate.as_ptr(),
                 out_q8_1.as_mut_ptr(),
                 d_pos.as_ptr(),
@@ -4283,10 +4294,12 @@ pub fn glimmer_attention_step_gate_q8_1_dev_f32(
                 i32::try_from(n_kv_heads).map_err(|_| "n_kv_heads overflow")?,
                 i32::try_from(head_dim).map_err(|_| "head_dim overflow")?,
                 swa,
+                freq_base,
+                eps,
                 stream_ptr(stream),
             )
         },
-        "glimmer_attention_step_gate_q8_1_dev_f32",
+        "glimmer_attention_decode_q8_1_f32",
     )
 }
 

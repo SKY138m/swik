@@ -1105,10 +1105,14 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+    pub fn my_hip_glimmer_attention_decode_q8_1_f32(
         q: *const f32,
-        k_cache: *const f32,
-        v_cache: *const f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
         elem_gate: *const f32,
         out_q8_1: *mut u8,
         d_pos: *const i32,
@@ -1116,6 +1120,8 @@ unsafe extern "C" {
         n_kv_heads: i32,
         head_dim: i32,
         swa_window: i32,
+        freq_base: f32,
+        eps: f32,
         stream: *mut c_void,
     ) -> i32;
 

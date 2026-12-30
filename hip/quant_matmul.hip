@@ -17,6 +17,7 @@
 //        (zero 256-float local array spill; exact F32 activations).
 
 #include "kernels.h"
+#include "prefetch.h"
 #include "quant_tables.h"
 
 #include <hip/hip_fp16.h>
@@ -1904,12 +1905,14 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
     float                     post_eps,
     float                     next_eps
 ) {
+    swik_prefetch::code<50>();
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wave_id = tid >> 5; // 0..31
     __shared__ float s_sum[32];
 
-    float d_reg[7];
+    // Every input is read at the start, so the kernel waits for VRAM once.
+    float d_reg[7], x_reg[7], pw_reg[7], nw_reg[7];
     float ss = 0.0f;
     #pragma unroll
     for (int j = 0; j < 7; ++j) {
@@ -1918,6 +1921,9 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
             const int idx = (blk << 5) + lane;
             const float v = delta[idx];
             d_reg[j] = v;
+            x_reg[j] = x[idx];
+            pw_reg[j] = post_w[idx];
+            nw_reg[j] = next_w[idx];
             ss = fmaf(v, v, ss);
         }
     }
@@ -1938,7 +1944,7 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
         const int blk = j * 32 + wave_id;
         if (blk < 208) {
             const int idx = (blk << 5) + lane;
-            const float val = fmaf(d_reg[j] * inv_post, post_w[idx], x[idx]);
+            const float val = fmaf(d_reg[j] * inv_post, pw_reg[j], x_reg[j]);
             x[idx] = val;
             nv[j] = val;
             ss2 = fmaf(val, val, ss2);
@@ -1958,8 +1964,7 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
     for (int j = 0; j < 7; ++j) {
         const int blk = j * 32 + wave_id;
         if (blk < 208) {
-            const int idx = (blk << 5) + lane;
-            const float v = nv[j] * inv_next * next_w[idx];
+            const float v = nv[j] * inv_next * nw_reg[j];
             wave32_emit_q8_1_reg(v, lane, &out_q8_1[blk]);
         }
     }
@@ -2043,6 +2048,7 @@ __global__ __launch_bounds__(128) void swiglu_q8_1_kernel(
     Q81Block* __restrict__    out_q8_1,
     int32_t                   n_blocks
 ) {
+    swik_prefetch::code<9>();
     const int lane = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
     const int blk = blockIdx.x * 4 + wave_id;
