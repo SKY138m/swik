@@ -109,10 +109,11 @@ __global__ void __launch_bounds__(kPlanItems) nano_expert_plan_kernel(const Plan
     }
 }
 
-constexpr int kFetchGroups = 128;
-constexpr int kFetchBlock = 256;
-constexpr int kFetchSteps = 4;
-constexpr int kFetchUnits = kFetchBlock * kFetchSteps; // 16 KB per piece
+// 64 KB on their way at a time keep PCIe 5 x16 busy.  With more, kernels beside
+// the copy wait behind its queue: a VRAM read of 7.5 us took 40 us and longer
+// beside 128 groups with four loads each.
+constexpr int kFetchGroups = 16;
+constexpr int kFetchBlock = 256; // units of 16 bytes: 4 KB per piece
 
 // One matrix of every missed expert.
 struct FetchArgs {
@@ -123,21 +124,18 @@ struct FetchArgs {
 };
 
 __global__ void __launch_bounds__(kFetchBlock) nano_expert_fetch_kernel(const FetchArgs a) {
-    const int pieces = (a.units + kFetchUnits - 1) / kFetchUnits;
+    const int pieces = (a.units + kFetchBlock - 1) / kFetchBlock;
     const int total = a.plan->n_copies * pieces;
     for (int piece = blockIdx.x; piece < total; piece += kFetchGroups) {
         const int job = piece / pieces;
         const uint64_t src = a.plan->copy_src[job] + a.host_offset;
         const uint64_t dst = a.plan->copy_dst[job] + a.offset;
-        const uint32_t unit0 = static_cast<uint32_t>(piece % pieces) * kFetchUnits + threadIdx.x;
-#pragma unroll
-        for (int k = 0; k < kFetchSteps; ++k) {
-            const uint32_t unit = unit0 + k * kFetchBlock;
-            if (unit >= a.units) break;
-            const uint64_t at = static_cast<uint64_t>(unit) * 16;
-            const uint4 v = *reinterpret_cast<const uint4*>(src + at);
-            *reinterpret_cast<uint4*>(dst + at) = v;
-        }
+        const uint32_t unit = static_cast<uint32_t>(piece % pieces) * kFetchBlock + threadIdx.x;
+        if (unit >= a.units) continue;
+        const uint64_t at = static_cast<uint64_t>(unit) * 16;
+        // The store waits for the load, and the next load comes after it.
+        const uint4 v = *reinterpret_cast<const uint4*>(src + at);
+        *reinterpret_cast<uint4*>(dst + at) = v;
     }
 }
 
