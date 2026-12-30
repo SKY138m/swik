@@ -13,7 +13,8 @@ five minutes; the work directory keeps the build and `*.txt` logs.
 
 It writes a random 7-layer model (GDP, sparse, MoE, dense and no-FFN layers,
 32 experts, real widths), builds both revisions with `hipcc` from this folder,
-and runs decode, verify + commit, and a 34-token prompt through
+and runs decode, verify + commit, a 34-token prompt, decode with captured expert
+graphs, and decode with 60% of the missed experts on the CPU through
 `NanoFullModel`. Every logit and hidden value must be equal. Then
 `nano_kernel_check` of the new revision compares single kernels with the ones
 they replaced. If the old revision has no `quant_gemv.hip`, it gets the new one,
@@ -32,6 +33,6 @@ because that kernel alone rounds differently (see the note in `compare.sh`).
 - `drive.rs`: the comparison run.
 
 It cannot see races between workgroups, streams that lack an event, missing
-memory fences, code under `SB32_GFX12_ASM` (inline assembly), or HIP graphs.
+memory fences, or code under `SB32_GFX12_ASM` (inline assembly).
 
 To compile one kernel: `tools/hip_emu/hipcc -c hip/x.hip -o /tmp/x.o`.

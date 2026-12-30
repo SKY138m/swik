@@ -5,7 +5,13 @@ namespace emu{Fiber*cur;dim3 g_block,g_grid,g_dim;std::vector<Fiber>fb;void*main
 static const size_t SS=65536;
 extern "C" void emu_entry(){(*fn)();cur->st=DONE;emu_switch(&cur->sp,main_sp);abort();}
 asm(".text\n.globl emu_switch\nemu_switch:\n push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n mov %rsp,(%rdi)\n mov %rsi,%rsp\n pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n");
-std::mutex mu; long launches,groups; void run(dim3 grid,dim3 block,std::function<void()>*f){std::lock_guard<std::mutex> lk(mu);launches++;groups+=grid.x*grid.y;fn=f;size_t n=block.x;g_grid=grid;g_dim=block;static std::vector<char*>st;
+std::mutex mu; long launches,groups;
+// A captured graph is the list of launches and copies made between begin and end.
+typedef std::vector<std::function<void()>> Graph;
+static thread_local Graph*capture;
+void run(dim3 grid,dim3 block,std::function<void()>*f){
+ if(capture){capture->push_back([grid,block,k=*f]()mutable{run(grid,block,&k);});return;}
+ std::lock_guard<std::mutex> lk(mu);launches++;groups+=grid.x*grid.y;fn=f;size_t n=block.x;g_grid=grid;g_dim=block;static std::vector<char*>st;
  while(st.size()<n)st.push_back((char*)mmap(0,SS,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
  fb.assign(n,Fiber{});
  for(unsigned y=0;y<grid.y;y++)for(unsigned x=0;x<grid.x;x++){g_block=dim3(x,y,0);
@@ -17,8 +23,9 @@ std::mutex mu; long launches,groups; void run(dim3 grid,dim3 block,std::function
    if(alld)break;if(!any)abort();for(auto&q:fb)if(q.st==BAR)q.st=RUN;}
  }}
 }
+static int copy(void*d,const void*s,size_t b){if(emu::capture){emu::capture->push_back([=]{memmove(d,s,b);});return 0;}memmove(d,s,b);return 0;}
 extern "C" {
-long emu_launches(){return emu::launches;} long emu_copies; long emu_copy_count(){return emu_copies;}
+long emu_launches(){return emu::launches;}
 const char* my_hip_error_string(int32_t e){return "emu error";}
 int32_t my_hip_device_count(int32_t*c){*c=1;return 0;}
 int32_t my_hip_set_device(int32_t){return 0;}
@@ -32,9 +39,9 @@ int32_t my_hip_event_synchronize(void*){return 0;}
 int32_t my_hip_event_query(void*){return 0;}
 int32_t my_hip_malloc(void**p,size_t b){*p=aligned_alloc(256,(b+511)&~(size_t)255);memset(*p,0xAB,(b+511)&~(size_t)255);return 0;}
 int32_t my_hip_free(void*p){free(p);return 0;}
-int32_t my_hip_memcpy_h2d(void*d,const void*s,size_t b,void*){emu_copies++;memmove(d,s,b);return 0;}
-int32_t my_hip_memcpy_d2h(void*d,const void*s,size_t b,void*){emu_copies++;memmove(d,s,b);return 0;}
-int32_t my_hip_memcpy_d2d(void*d,const void*s,size_t b,void*){emu_copies++;memmove(d,s,b);return 0;}
+int32_t my_hip_memcpy_h2d(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
+int32_t my_hip_memcpy_d2h(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
+int32_t my_hip_memcpy_d2d(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
 int32_t my_hip_stream_create(void**s){*s=malloc(8);return 0;}
 int32_t my_hip_stream_destroy(void*s){free(s);return 0;}
 int32_t my_hip_stream_sync(void*){return 0;}
@@ -43,10 +50,10 @@ int32_t my_hip_event_destroy(void*e){free(e);return 0;}
 int32_t my_hip_event_record(void*,void*){return 0;}
 int32_t my_hip_stream_wait_event(void*,void*){return 0;}
 int32_t my_hip_event_elapsed_ms(float*m,void*,void*){*m=0;return 0;}
-int32_t my_hip_stream_begin_capture(void*){return 1;}
-int32_t my_hip_stream_end_capture_instantiate(void*,void**){return 1;}
-int32_t my_hip_graph_launch(void*,void*){return 1;}
-int32_t my_hip_graph_exec_destroy(void*){return 0;}
+int32_t my_hip_stream_begin_capture(void*){emu::capture=new emu::Graph;return 0;}
+int32_t my_hip_stream_end_capture_instantiate(void*,void**g){*g=emu::capture;emu::capture=nullptr;return 0;}
+int32_t my_hip_graph_launch(void*g,void*){for(auto&f:*(emu::Graph*)g)f();return 0;}
+int32_t my_hip_graph_exec_destroy(void*g){delete (emu::Graph*)g;return 0;}
 }
 // Plain versions of the matmul.hip functions that Nano calls.
 #ifndef EMU_MATMUL

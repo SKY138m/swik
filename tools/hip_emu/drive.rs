@@ -3,7 +3,10 @@
 //! `compare.sh` copies this file into both trees.
 
 use swik::{
-    gpu::GpuStream, nano::cpu::NanoCpuModel, nano_full::NanoFullModel, warehouse::WarehouseConfig,
+    gpu::GpuStream,
+    nano::{cpu::NanoCpuModel, expert::CpuKernel},
+    nano_full::NanoFullModel,
+    warehouse::WarehouseConfig,
 };
 
 unsafe extern "C" {
@@ -13,11 +16,24 @@ unsafe extern "C" {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, out_path, mode] = &args[..] else {
-        return Err("usage: hip_emu_drive MODEL OUT decode|prompt".into());
+        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap".into());
     };
     let stream = GpuStream::new()?;
     let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
-    let mut m = NanoFullModel::from_cpu(cpu, 80, 4200, WarehouseConfig::vram_only(), &stream)?;
+    let mut warehouse = WarehouseConfig::vram_only();
+    if mode == "overlap" {
+        warehouse.ram_limit_bytes = 2 << 30;
+        warehouse.cpu_copies = true;
+    }
+    let mut m = NanoFullModel::from_cpu(cpu, 80, 4200, warehouse, &stream)?;
+    match mode.as_str() {
+        "overlap" => {
+            // validate_cpu_activation would fail here: libm tanhf is not the GPU one.
+            m.moe.configure_cpu_experts(CpuKernel::Avx2, 1, 40, true, false)?;
+        }
+        "graph" => m.enable_expert_graphs(&stream)?,
+        _ => {}
+    }
     let mut out: Vec<f32> = Vec::new();
     let mut last = 0i64;
     let mut show = |name: &str, x: &[f32]| {
@@ -27,7 +43,7 @@ fn main() -> Result<(), String> {
         last = total;
     };
 
-    if mode == "decode" {
+    if mode != "prompt" {
         let mut decode = |m: &mut NanoFullModel, token: u32| -> Result<(), String> {
             let s = m.forward_token_hidden(token, true, true, false, &stream)?;
             let logits = s.logits.ok_or("no logits")?;
@@ -38,10 +54,12 @@ fn main() -> Result<(), String> {
         };
         decode(&mut m, 5)?;
         decode(&mut m, 77)?;
+        decode(&mut m, 300)?;
         // Verify batches that keep a part, all and half of their tokens.
         let batches: [(&[u32], usize); 3] =
             [(&[9, 8, 7, 6], 2), (&[1, 2], 2), (&[100, 101, 102, 103, 104, 105], 3)];
-        for (tokens, keep) in batches {
+        let batches = if mode == "decode" { &batches[..] } else { &[] };
+        for &(tokens, keep) in batches {
             let mut plan = m.forward_verify(tokens, &stream)?;
             show("verify", &plan.logits);
             out.extend(&plan.logits);
