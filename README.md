@@ -125,7 +125,7 @@ Have one of the untested cards? [Tell me how it went](https://github.com/SKY138m
 
 ## Docs
 
-[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
+[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
 
 ## Credits
 

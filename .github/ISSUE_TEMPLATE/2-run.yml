@@ -1,0 +1,38 @@
+name: Problem while running
+description: A crash, wrong output, or lower speed than expected
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse HEAD`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Graphics card, OS and ROCm or HIP SDK version
+      placeholder: RX 9070 16 GB, Ubuntu 24.04, ROCm 7.2
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Command and full output
+      render: shell
+    validations:
+      required: true
