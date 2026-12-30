@@ -57,6 +57,11 @@ constexpr int lut_bytes(int32_t qt) {
          : (qt == kIQ3_XXS || qt == kQ2_0) ? 1024 : 0;
 }
 
+// Inline assembly only in the device pass for gfx12.
+#if defined(__AMDGCN__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define SB32_GFX12_ASM 1
+#endif
+
 template <typename T>
 __device__ __forceinline__ T rd(const uint8_t* p) {
     T v;
@@ -437,12 +442,35 @@ __device__ __forceinline__ float swap8f(float v) {
     return __uint_as_float(swap8<K>(__float_as_uint(v)));
 }
 
+// v[lane] + v[lane ^ K] as one instruction.  From the intrinsics the compiler
+// makes three (copy, DPP move, add), and the reductions run once per row,
+// token and step.
+#if defined(SB32_GFX12_ASM)
+#define SB32_ADD_XOR(NAME, OP, T, SEL)                                         \
+    __device__ __forceinline__ T NAME(T v) {                                   \
+        T r;                                                                   \
+        asm(OP " %0, %1, %1 dpp8:" SEL : "=&v"(r) : "v"(v));                   \
+        return r;                                                              \
+    }
+SB32_ADD_XOR(add_xor4i, "v_add_nc_u32_dpp", int32_t, "[4,5,6,7,0,1,2,3]")
+SB32_ADD_XOR(add_xor2i, "v_add_nc_u32_dpp", int32_t, "[2,3,0,1,6,7,4,5]")
+SB32_ADD_XOR(add_xor1i, "v_add_nc_u32_dpp", int32_t, "[1,0,3,2,5,4,7,6]")
+SB32_ADD_XOR(add_xor4f, "v_add_f32_dpp", float, "[4,5,6,7,0,1,2,3]")
+SB32_ADD_XOR(add_xor2f, "v_add_f32_dpp", float, "[2,3,0,1,6,7,4,5]")
+SB32_ADD_XOR(add_xor1f, "v_add_f32_dpp", float, "[1,0,3,2,5,4,7,6]")
+#undef SB32_ADD_XOR
+#else
+__device__ __forceinline__ int32_t add_xor4i(int32_t v) { return v + __shfl_xor(v, 4); }
+__device__ __forceinline__ int32_t add_xor2i(int32_t v) { return v + __shfl_xor(v, 2); }
+__device__ __forceinline__ int32_t add_xor1i(int32_t v) { return v + __shfl_xor(v, 1); }
+__device__ __forceinline__ float add_xor4f(float v) { return v + __shfl_xor(v, 4); }
+__device__ __forceinline__ float add_xor2f(float v) { return v + __shfl_xor(v, 2); }
+__device__ __forceinline__ float add_xor1f(float v) { return v + __shfl_xor(v, 1); }
+#endif
+
 // Sum over each group of 8 lanes; every lane of the group gets the sum.
 __device__ __forceinline__ int32_t sum8(int32_t v) {
-    v += static_cast<int32_t>(swap8<4>(static_cast<uint32_t>(v)));
-    v += static_cast<int32_t>(swap8<2>(static_cast<uint32_t>(v)));
-    v += static_cast<int32_t>(swap8<1>(static_cast<uint32_t>(v)));
-    return v;
+    return add_xor1i(add_xor2i(add_xor4i(v)));
 }
 
 __device__ __forceinline__ float lane_value(float v, int lane) {
@@ -453,12 +481,18 @@ __device__ __forceinline__ float lane_value(float v, int lane) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t first_lane(uint32_t v) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_readlane(v, 0);
+#else
+    return __shfl(v, 0);
+#endif
+}
+
 // Sum over the wave in one fixed order: 4, 2, 1 inside groups of 8 lanes, then
 // ((g0 + g1) + (g2 + g3)).
 __device__ __forceinline__ float sum32(float v) {
-    v += swap8f<4>(v);
-    v += swap8f<2>(v);
-    v += swap8f<1>(v);
+    v = add_xor1f(add_xor2f(add_xor4f(v)));
     return (lane_value(v, 0) + lane_value(v, 8)) + (lane_value(v, 16) + lane_value(v, 24));
 }
 

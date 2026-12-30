@@ -221,8 +221,7 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
                 float dot = row[0] * k[0];
 #pragma unroll
                 for (int e = 1; e < kElems; ++e) dot = fmaf(row[e], k[e], dot);
-                dot = dot + swap8f<1>(dot);
-                dot = dot + swap8f<2>(dot);
+                dot = sb32::add_xor2f(sb32::add_xor1f(dot));
                 const float b = 1.0f / (1.0f + expf(-beta_in[0][s]));
                 const float delta = (s_v[s][j] - dot) * b;
 #pragma unroll
@@ -232,8 +231,7 @@ __global__ void __launch_bounds__(256) nano_gdp_core_kernel(const CoreArgs a) {
                 float qdot = row[0] * s_qk[0][sub];
 #pragma unroll
                 for (int e = 1; e < kElems; ++e) qdot = fmaf(row[e], s_qk[0][e * kSub + sub], qdot);
-                qdot = qdot + swap8f<1>(qdot);
-                qdot = qdot + swap8f<2>(qdot);
+                qdot = sb32::add_xor2f(sb32::add_xor1f(qdot));
                 if (sub == 0) s_out[j] = qdot * a.scale;
             }
             lds_barrier();

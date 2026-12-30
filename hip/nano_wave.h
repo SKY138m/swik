@@ -53,10 +53,7 @@ __device__ __forceinline__ float swap_by8f(float v) {
 __device__ __forceinline__ float sum_wave_16_to_1(float v) {
     v = v + swap16f(v);
     v = v + swap_by8f(v);
-    v = v + swap8f<4>(v);
-    v = v + swap8f<2>(v);
-    v = v + swap8f<1>(v);
-    return v;
+    return sb32::add_xor1f(sb32::add_xor2f(sb32::add_xor4f(v)));
 }
 
 template <int K>
