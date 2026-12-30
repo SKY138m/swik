@@ -251,6 +251,10 @@ impl TokenSampler {
         if total <= 0.0 {
             return Ok(probs[0].0);
         }
+        // In token order rather than by probability, so that two similar
+        // distributions with the same random number mostly pick the same token
+        // even when they rank the candidates differently.
+        probs.sort_unstable_by_key(|&(id, _)| id);
         let target = self.rng.next_f64() * total;
         let mut acc = 0.0f64;
         for &(id, p) in &probs {
@@ -300,6 +304,23 @@ pub fn argmax_logits(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn similar_distributions_pick_the_same_token() {
+        // The two rank tokens 1 and 2 differently; their overlap is 98%.
+        let target = [0.0f32, 2.02, 2.00, 0.5];
+        let draft = [0.0f32, 2.00, 2.02, 0.5];
+        let params = SamplingParams {
+            seed: Some(7),
+            ..SamplingParams::nano_default()
+        };
+        let mut a = TokenSampler::new(params).unwrap();
+        let mut b = a.clone();
+        let same = (0..2000)
+            .filter(|_| a.sample_logits(&target).unwrap() == b.sample_logits(&draft).unwrap())
+            .count();
+        assert!(same > 1900, "{same}");
+    }
 
     #[test]
     fn nano_defaults_match_model_card() {

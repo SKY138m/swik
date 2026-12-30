@@ -1959,3 +1959,5 @@ but **neither speed nor GPU output has been measured yet**.
   tool calls write them.
 - A draft step scores the first 131,072 rows of the output head, or all of
   them while more than 2% of the last 256 tokens lie outside.
+- When the answer is sampled, a draft token is drawn from the draft logits with
+  the random number that will pick the target token at that position.

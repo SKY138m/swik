@@ -16,6 +16,7 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glimmer_gpu::GpuQuantMatrix;
+use crate::sampling::TokenSampler;
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig};
 use crate::nano::sparse::{
@@ -225,6 +226,8 @@ pub struct NanoMtpModel {
     hidden_pinned: HostPinnedBuf,
     next_idx_pinned: HostPinnedBuf,
     margin_pinned: HostPinnedBuf,
+    /// Logits of a sampled draft step.
+    logits_pinned: Option<HostPinnedBuf>,
     h_chain_dev: DeviceBuf<f32>,
     h_norm_tmp_dev: DeviceBuf<f32>,
     // optional own head
@@ -753,6 +756,7 @@ impl NanoMtpModel {
             hidden_pinned,
             next_idx_pinned,
             margin_pinned,
+            logits_pinned: None,
             h_chain_dev,
             h_norm_tmp_dev,
             own_output_matrix,
@@ -1097,8 +1101,9 @@ impl NanoMtpModel {
 
     /// Fast single-sync MTP draft step keeping `h_out` resident on GPU across
     /// chained draft steps (`h_prev_host = Some(h)` on step 0, `None` on steps
-    /// `1..width`).  Returns `(next_token, top2_margin)` without copying full
-    /// logits or hidden vectors to host.
+    /// `1..width`).  Returns `(next_token, top2_margin)`.  `head_rows` rows of
+    /// the output head are scored.  With `sampler` the token is drawn from the
+    /// draft logits instead of being the most likely one.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_draft_step_gpu(
         &mut self,
@@ -1106,43 +1111,12 @@ impl NanoMtpModel {
         main_gguf: &GgufFile,
         h_prev_host: Option<&[f32]>,
         token: u32,
-        want_margin: bool,
         head_rows: usize,
+        sampler: Option<&mut TokenSampler>,
         stream: &GpuStream,
     ) -> Result<(u32, f32), String> {
         if self.calibration {
-            let h_host = h_prev_host
-                .ok_or("calibration mode requires host h_prev on every MTP step")?;
-            let step = self.forward_step_with_options(
-                gpu,
-                main_gguf,
-                h_host,
-                token,
-                want_margin,
-                true,
-                stream,
-            )?;
-            let next = step.next_token.ok_or("MTP produced no draft token")?;
-            let margin = if let Some(logits) = step.logits.as_ref() {
-                let mut v1 = f32::NEG_INFINITY;
-                let mut v2 = f32::NEG_INFINITY;
-                for &v in logits {
-                    if v > v1 {
-                        v2 = v1;
-                        v1 = v;
-                    } else if v > v2 {
-                        v2 = v;
-                    }
-                }
-                if v1.is_finite() && v2.is_finite() {
-                    v1 - v2
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            return Ok((next, margin));
+            return Err("calibration runs whole MTP steps".into());
         }
 
         let cfg = self.cfg.clone();
@@ -1364,31 +1338,35 @@ impl NanoMtpModel {
         let head = self.own_output_matrix.as_ref().unwrap_or(&gpu.output);
         let rows = head_rows.clamp(1, cfg.n_vocab);
         let logits_dev = qmatmul(&self.h_chain_dev, head, rows, e, stream)?;
-        if want_margin {
-            gpu::nano_mtp_argmax_top2_f32(
-                &logits_dev,
-                &mut self.next_idx_dev,
-                &mut self.margin_dev,
-                Some(stream),
-            )?;
+        gpu::nano_mtp_argmax_top2_f32(
+            &logits_dev,
+            &mut self.next_idx_dev,
+            &mut self.margin_dev,
+            Some(stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            self.next_idx_pinned.as_mut_ptr() as *mut c_void,
+            self.next_idx_dev.device_ptr(),
+            4,
+            Some(stream),
+        )?;
+        gpu::memcpy_d2h_async(
+            self.margin_pinned.as_mut_ptr() as *mut c_void,
+            self.margin_dev.device_ptr(),
+            4,
+            Some(stream),
+        )?;
+        if sampler.is_some() {
+            let host = match self.logits_pinned.as_mut() {
+                Some(host) => host,
+                None => self
+                    .logits_pinned
+                    .insert(HostPinnedBuf::alloc(cfg.n_vocab * 4, false)?),
+            };
             gpu::memcpy_d2h_async(
-                self.next_idx_pinned.as_mut_ptr() as *mut c_void,
-                self.next_idx_dev.device_ptr(),
-                4,
-                Some(stream),
-            )?;
-            gpu::memcpy_d2h_async(
-                self.margin_pinned.as_mut_ptr() as *mut c_void,
-                self.margin_dev.device_ptr(),
-                4,
-                Some(stream),
-            )?;
-        } else {
-            gpu::argmax_f32(&logits_dev, &mut self.next_idx_dev, Some(stream))?;
-            gpu::memcpy_d2h_async(
-                self.next_idx_pinned.as_mut_ptr() as *mut c_void,
-                self.next_idx_dev.device_ptr(),
-                4,
+                host.as_mut_ptr() as *mut c_void,
+                logits_dev.device_ptr() as *const c_void,
+                rows * 4,
                 Some(stream),
             )?;
         }
@@ -1408,12 +1386,15 @@ impl NanoMtpModel {
         }
         self.calls += 1;
 
-        let next_id = unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) } as u32;
-        let margin = if want_margin {
-            unsafe { *(self.margin_pinned.as_ptr() as *const f32) }
-        } else {
-            0.0
+        let next_id = match (sampler, self.logits_pinned.as_ref()) {
+            // SAFETY: the buffer holds `n_vocab >= rows` floats and the stream
+            // was synchronized above.
+            (Some(sampler), Some(host)) => sampler.sample_logits(unsafe {
+                std::slice::from_raw_parts(host.as_ptr() as *const f32, rows)
+            })?,
+            _ => unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
         };
+        let margin = unsafe { *(self.margin_pinned.as_ptr() as *const f32) };
         Ok((next_id, margin))
     }
 

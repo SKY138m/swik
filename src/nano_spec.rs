@@ -760,13 +760,17 @@ impl SpecSession {
     }
 
     /// Draft with the MTP block; the first entry it appends to the draft KV is
-    /// the pair for `current`.
+    /// the pair for `current`.  `draws` is a copy of the answer's sampler: each
+    /// draft uses the random number that will pick the target token at its
+    /// position, so equal distributions give equal tokens.
+    #[allow(clippy::too_many_arguments)]
     fn mtp_draft(
         &self,
         model: &mut NanoFullModel,
         current: u32,
         width: usize,
         limit: usize,
+        mut draws: Option<TokenSampler>,
         stream: &GpuStream,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let NanoFullModel { gpu, cpu, mtp, moe, .. } = model;
@@ -792,8 +796,8 @@ impl SpecSession {
                     &cpu.gguf,
                     h.as_deref(),
                     token,
-                    true,
                     head_rows,
+                    draws.as_mut(),
                     stream,
                 )?
             };
@@ -847,7 +851,10 @@ impl SpecSession {
         let source = suffix_draft.as_ref().map(|d| d.source.clone());
         let (drafts, margins) = match suffix_draft {
             Some(d) => (d.tokens, Vec::new()),
-            None => self.mtp_draft(model, current, width, limit, stream)?,
+            None => {
+                let draws = sampler.as_deref().cloned();
+                self.mtp_draft(model, current, width, limit, draws, stream)?
+            }
         };
         let draft_s = draft_start.elapsed().as_secs_f64();
 
