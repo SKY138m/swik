@@ -126,9 +126,7 @@ impl NanoChatBackend {
             &stream,
         )?;
         configure_cpu_experts(cfg, &mut model, &stream)?;
-        model.moe.verify_skip_share = cfg.spec.opts.skip_miss;
-        model.moe.verify_promote_tokens = cfg.spec.opts.promote.max(1);
-        if cfg.spec.opts.prefetch {
+        if model.mtp.is_some() {
             model.moe.warehouse.enable_read_ahead()?;
         }
 
@@ -313,7 +311,7 @@ impl ChatBackend for NanoChatBackend {
 
         let _ = self.model.moe.prompt_boundary(&self.stream)?;
 
-        prompt_hidden.prefill(&mut self.model, &prompt_u32, self.spec.opts.batch_kv, &self.stream)?;
+        prompt_hidden.prefill(&mut self.model, &prompt_u32, &self.stream)?;
 
         let prompt_secs = t_pre.elapsed().as_secs_f64();
         let mut current = first_token.ok_or("prompt produced no next token")? as usize;

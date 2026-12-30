@@ -28,21 +28,20 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_opts::{accepts, copy_after_drafts, CopyLength, CopyResume, SpecOptions, WidthPolicy};
+use crate::spec_policy::{copy_after_drafts, CopyLength, CopyResume, WidthPolicy};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
-/// Longest MTP draft of one round without `--mtp-wide`.
+/// Longest fixed MTP draft of one round.
 pub const MAX_SPEC_WIDTH: usize = 3;
-/// Longest MTP draft with `--mtp-wide`.
-const WIDE_SPEC_WIDTH: usize = 7;
-/// `--mtp-auto` stops a draft chain when the top-1/top-2 margin after step 0
-/// or step 1 is below these values.
-const AUTO_MARGINS: [f32; 2] = [1.5, 2.0];
-/// `--mtp-extend`: lowest margin of the draft token before the copied part, and
-/// the longest copied part without `--mtp-long-copy`.
+/// Longest MTP draft that `--mtp-auto` may choose.
+const AUTO_SPEC_WIDTH: usize = 7;
+/// Longest copy of earlier text in one round.
+const COPY_MAX: usize = 31;
+/// Tokens, MTP drafts included, that must match earlier text before a draft
+/// continues with that text, and the lowest margin of the last MTP token.
+const EXTEND_KEY: usize = 5;
 const EXTEND_MARGIN: f32 = 2.0;
-const EXTEND_MAX: usize = 7;
 /// First ordinary-decode probe, the interval between probes, and its length.
 const PROBE_FIRST_ROUND: u64 = 64;
 const PROBE_INTERVAL: u64 = 128;
@@ -262,7 +261,6 @@ impl PromptHidden {
         &self,
         model: &mut NanoFullModel,
         prompt: &[u32],
-        batch: bool,
         stream: &GpuStream,
     ) -> Result<usize, String> {
         let NanoFullModel { gpu, cpu, mtp, .. } = model;
@@ -279,7 +277,7 @@ impl PromptHidden {
             .min(mtp.kv_window.saturating_sub(1));
         // Row `i` holds the state after prompt token `first_row + i`.
         let first_row = prompt.len() - rows;
-        if batch && !mtp.calibration {
+        if !mtp.calibration {
             // Pair `p` joins the state after token `p - 1` with token `p`.
             let first = rows - 1 - pairs;
             mtp.forward_kv_batch(
@@ -293,11 +291,7 @@ impl PromptHidden {
         for p in prompt.len() - pairs..prompt.len() {
             let row = p - 1 - first_row;
             let h = &self.rows[row * e..(row + 1) * e];
-            if mtp.calibration {
-                mtp.forward_step(gpu, &cpu.gguf, h, prompt[p], false, stream)?;
-            } else {
-                mtp.forward_kv_only(&cpu.gguf, h, prompt[p], stream)?;
-            }
+            mtp.forward_step(gpu, &cpu.gguf, h, prompt[p], false, stream)?;
         }
         Ok(pairs)
     }
@@ -319,8 +313,6 @@ pub struct SpecConfig {
     pub suffix_min: usize,
     /// History tokens that must match before a suffix draft is used.
     pub suffix_key: usize,
-    /// Optional ideas, all off by default.
-    pub opts: SpecOptions,
     /// Print one line per round.
     pub debug: bool,
     /// Collect per-phase timings (adds device synchronization).
@@ -336,7 +328,6 @@ impl Default for SpecConfig {
             suffix_only: false,
             suffix_min: 0,
             suffix_key: 8,
-            opts: SpecOptions::default(),
             debug: false,
             timing: false,
         }
@@ -401,7 +392,7 @@ pub struct SpecStats {
     /// Ordinary decode tokens and time spent measuring the no-draft baseline.
     pub auto_probe_tokens: u64,
     pub auto_probe_time_s: f64,
-    pub by_width: [SpecWidthStats; WIDE_SPEC_WIDTH + 1],
+    pub by_width: [SpecWidthStats; AUTO_SPEC_WIDTH + 1],
     pub auto_baseline_tok_s: Option<f64>,
     pub auto_disabled_mtp_round: Option<u64>,
     pub auto_disable_mtp_rate_tok_s: Option<f64>,
@@ -509,12 +500,10 @@ pub struct SpecSession {
     /// Token before `current`.
     prev: u32,
     suffix: Option<SuffixDrafter>,
-    /// Present with `--mtp-long-copy`.
-    copy_len: Option<CopyLength>,
-    /// Present with `--mtp-wide`.
+    copy_len: CopyLength,
+    copy_resume: CopyResume,
+    /// Draft width chosen per round; absent with a fixed width.
     policy: Option<WidthPolicy>,
-    /// Present with `--mtp-copy-resume`.
-    copy_resume: Option<CopyResume>,
     /// Target hidden state that produced `current`.
     h_pending: Vec<f32>,
     slow_streak: u32,
@@ -568,9 +557,9 @@ impl SpecSession {
                 disabled: cfg.suffix_only,
                 ..Default::default()
             },
-            copy_len: (cfg.opts.long_copy > 0).then(|| CopyLength::new(cfg.opts.long_copy)),
-            policy: (cfg.auto && cfg.opts.wide > 0).then(WidthPolicy::default),
-            copy_resume: cfg.opts.copy_resume.then(CopyResume::default),
+            copy_len: CopyLength::new(COPY_MAX),
+            copy_resume: CopyResume::default(),
+            policy: cfg.auto.then(WidthPolicy::default),
             cfg,
             h_pending: last_hidden,
             slow_streak: 0,
@@ -592,10 +581,7 @@ impl SpecSession {
     /// `width` is the round's MTP draft width and the shortest useful draft;
     /// long copies may go on to `limit` tokens.
     fn suffix_draft(&self, width: usize, limit: usize) -> Option<SuffixDraft> {
-        let max_len = match &self.copy_len {
-            Some(c) => c.get().clamp(width, limit.max(width)),
-            None => width,
-        };
+        let max_len = self.copy_len.get().clamp(width, limit.max(width));
         let min_len = match self.cfg.suffix_min {
             0 => width,
             n => n.min(width),
@@ -604,7 +590,7 @@ impl SpecSession {
         let hist = suffix.history();
         let source = suffix
             .find_long(max_len, min_len, self.cfg.suffix_key)
-            .or_else(|| self.copy_resume.as_ref()?.find(hist, max_len, min_len))?;
+            .or_else(|| self.copy_resume.find(hist, max_len, min_len))?;
         let tokens = hist[source.clone()]
             .iter()
             .map(|&t| u32::try_from(t).ok())
@@ -636,7 +622,7 @@ impl SpecSession {
             return self.probe_step(model, current, sampler, stream);
         }
         let width = if self.cfg.auto && !self.stats.disabled {
-            MAX_SPEC_WIDTH.max(self.cfg.opts.wide)
+            AUTO_SPEC_WIDTH
         } else {
             self.cfg.width
         }
@@ -645,9 +631,10 @@ impl SpecSession {
         // that it is slower than the warm ordinary rate.
         let suffix_allowed = self.cfg.suffix_only || !self.stats.auto_suffix_disabled;
         // Most draft tokens that copied text may bring a round to.
-        let limit = match self.copy_len {
-            Some(_) => model.prepare_wide_verify(self.cfg.opts.long_copy + 1, stream)? - 1,
-            None => VERIFY_MAX_TOKENS - 1,
+        let limit = if self.suffix.is_some() {
+            model.prepare_wide_verify(COPY_MAX + 1, stream)? - 1
+        } else {
+            VERIFY_MAX_TOKENS - 1
         }
         .min(remaining - 1);
         let suffix_draft = if self.stats.disabled && !suffix_allowed {
@@ -742,15 +729,11 @@ impl SpecSession {
 
     /// Earlier text that continues `drafts`, up to `limit` draft tokens in all.
     fn extension(&self, drafts: &[u32], limit: usize) -> Option<Vec<u32>> {
-        if self.cfg.opts.extend == 0 {
-            return None;
-        }
-        let longest = self.copy_len.as_ref().map_or(EXTEND_MAX, CopyLength::get);
         copy_after_drafts(
             self.suffix.as_ref()?.history(),
             drafts,
-            self.cfg.opts.extend,
-            longest.min(limit.saturating_sub(drafts.len())),
+            EXTEND_KEY,
+            self.copy_len.get().min(limit.saturating_sub(drafts.len())),
         )
     }
 
@@ -770,7 +753,7 @@ impl SpecSession {
         let mut margins = Vec::with_capacity(width);
         let mut token = current;
         let mut h_host = Some(self.h_pending.clone());
-        for step in 0..width {
+        for _ in 0..width {
             let (draft, margin) = if mtp.calibration {
                 let h = h_host.take().ok_or("MTP hidden state is missing")?;
                 let out =
@@ -780,19 +763,16 @@ impl SpecSession {
             } else {
                 // Later steps chain from the hidden state left on the GPU.
                 let h = h_host.take();
-                let want_margin = self.cfg.auto || self.cfg.debug || self.cfg.opts.extend > 0;
                 mtp.forward_draft_step_gpu(
                     gpu,
                     &cpu.gguf,
                     h.as_deref(),
                     token,
-                    want_margin,
+                    true,
                     stream,
                 )?
             };
-            if self.cfg.opts.prefetch {
-                moe.warehouse.read_ahead(token, draft);
-            }
+            moe.warehouse.read_ahead(token, draft);
             drafts.push(draft);
             margins.push(margin);
             token = draft;
@@ -802,11 +782,7 @@ impl SpecSession {
                     break;
                 }
             }
-            let go_on = match &self.policy {
-                Some(p) => p.go_on(&margins),
-                None => !self.cfg.auto || AUTO_MARGINS.get(step).is_none_or(|&t| margin >= t),
-            };
-            if !go_on {
+            if self.policy.as_ref().is_some_and(|p| !p.go_on(&margins)) {
                 break;
             }
         }
@@ -834,16 +810,13 @@ impl SpecSession {
             0
         };
         let draft_start = Instant::now();
-        if self.cfg.opts.prefetch {
-            let w = &mut model.moe.warehouse;
-            w.begin_read_ahead();
-            w.read_ahead(self.prev, current);
-            let copied = suffix_draft.as_ref().map_or(&[][..], |d| &d.tokens);
-            let mut prev = current;
-            for &token in copied {
-                w.read_ahead(prev, token);
-                prev = token;
-            }
+        let w = &mut model.moe.warehouse;
+        w.begin_read_ahead();
+        w.read_ahead(self.prev, current);
+        let mut prev = current;
+        for &token in suffix_draft.as_ref().map_or(&[][..], |d| &d.tokens) {
+            w.read_ahead(prev, token);
+            prev = token;
         }
         let suffix = suffix_draft.is_some();
         let source = suffix_draft.as_ref().map(|d| d.source.clone());
@@ -856,12 +829,9 @@ impl SpecSession {
         let mut candidates = Vec::with_capacity(1 + drafts.len());
         candidates.push(current);
         candidates.extend_from_slice(&drafts);
-        if self.cfg.opts.prefetch {
-            model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
-        }
+        model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
         let verify_start = Instant::now();
-        let margin = self.cfg.opts.accept_margin;
-        let mut plan = if sampler.is_some() || margin > 0.0 {
+        let mut plan = if sampler.is_some() {
             model.forward_verify_sampled(&candidates, self.cfg.timing, stream)?
         } else {
             model.forward_verify_argmax_timed(&candidates, self.cfg.timing, stream)?
@@ -874,12 +844,7 @@ impl SpecSession {
                 Some(s) => s.sample_logits(model.verify_logits(&plan, accepted)?)?,
                 None => plan.argmax_ids[accepted],
             };
-            let Some(&draft) = drafts.get(accepted) else {
-                break token;
-            };
-            let near = margin > 0.0
-                && accepts(model.verify_logits(&plan, accepted)?, token, draft, margin);
-            if draft != token && !near {
+            if drafts.get(accepted) != Some(&token) {
                 break token;
             }
             accepted += 1;
@@ -901,21 +866,13 @@ impl SpecSession {
             let gguf = &model.cpu.gguf;
             let ready = usize::from(!suffix);
             mtp.truncate_cache(start_cache + ready)?;
-            if self.cfg.opts.batch_kv && ready < kept {
+            if ready < kept {
                 let mut rows = Vec::with_capacity((kept - ready) * e);
                 if ready == 0 {
                     rows.extend_from_slice(&self.h_pending);
                 }
                 rows.extend_from_slice(&plan.hidden[ready.saturating_sub(1) * e..(kept - 1) * e]);
                 mtp.forward_kv_batch(gguf, &rows, &candidates[ready..kept], stream)?;
-            }
-            let single = if self.cfg.opts.batch_kv { kept } else { ready };
-            for j in single..kept {
-                let h = match j {
-                    0 => self.h_pending.as_slice(),
-                    _ => &plan.hidden[(j - 1) * e..j * e],
-                };
-                mtp.forward_kv_only(gguf, h, candidates[j], stream)?;
             }
         }
         self.h_pending = plan.hidden[accepted * e..kept * e].to_vec();
@@ -932,8 +889,8 @@ impl SpecSession {
         if let (Some(p), true) = (&mut self.policy, margins.len() == drafts.len()) {
             p.record(&margins, accepted, draft_s, verify_s);
         }
-        if let (true, Some(c)) = (suffix, self.copy_len.as_mut()) {
-            c.update(record.width, accepted);
+        if suffix {
+            self.copy_len.update(record.width, accepted);
         }
         if self.cfg.auto && self.stats.disabled {
             self.judge_suffix(&record);
@@ -951,8 +908,8 @@ impl SpecSession {
             self.remember(token);
         }
         self.prev = candidates[accepted];
-        if let (Some(source), Some(r), Some(s)) = (source, &mut self.copy_resume, &self.suffix) {
-            r.note(source, accepted, s.history().len());
+        if let (Some(source), Some(s)) = (source, &self.suffix) {
+            self.copy_resume.note(source, accepted, s.history().len());
         }
         Ok(SpecRound {
             tokens: candidates,

@@ -865,7 +865,7 @@ pub struct ExpertWarehouse {
     /// buffer for speculative verification SSD misses (remains `None` when
     /// MTP verify is not used).
     verify_ssd: Option<VerifySsdReader>,
-    /// Present with `--mtp-prefetch`.
+    /// Present while drafting.
     ahead: Option<ExpertAhead>,
     /// Experts the running load has marked resident before their bytes were
     /// read.  A failed load takes these marks back.

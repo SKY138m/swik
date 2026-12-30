@@ -1939,38 +1939,18 @@ The experiment was therefore not adopted and no output kernel was changed.
 - The output-head bound measurement had 0 violations in 134,217,728 word
   scores; the largest `|exact - approx| / bound` ratio was 0.1828.
 
-## Optional MTP ideas
+## MTP decoding
 
-Every idea is a separate commit and a separate switch of both `nano_run
-generate` and `swik serve`.  All are off by default.  They were written
-without a GPU at hand: unit tests cover the host logic and the kernels
-compile, but **neither speed nor GPU output has been measured yet**.
+`nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting
+loop.  The target model decides every token; what follows only changes how many
+of them one round confirms and what a round costs.  These parts were written
+without a GPU at hand: unit tests cover the host logic and the kernels compile,
+but **neither speed nor GPU output has been measured yet**.
 
-| Switch | Idea | Output |
-|---|---|---|
-| `--mtp-long-copy N` | Copies of repeated text grow to N (4..31) tokens per round | same |
-| `--mtp-batch-kv` | Draft KV of all kept tokens, and of the prompt, in one pass | same |
-| `--mtp-copy-resume` | After an edit inside a copy, 3 matching tokens nearby restart it | same |
-| `--mtp-extend N` | An MTP draft whose last N tokens match earlier text continues with it | same |
-| `--mtp-wide N` | Up to N (4..7) MTP tokens, chosen by measured gain and cost | same |
-| `--mtp-prefetch` | SSD experts of drafted tokens are read during drafting | same |
-| `--mtp-promote N` | Missed experts of the first N verified tokens may stay in VRAM | same |
-| `--mtp-skip-miss F` | Missed experts with a weight share below F are left out | may differ |
-| `--mtp-accept-margin X` | Drafts within X logits of the chosen token are kept | may differ |
-| `--mtp-fast` | The seven "same" ideas: 31, on, on, 5, 7, on, 4 | same |
-
-"Same" means that the target model still decides every token.  Batches of
-different sizes can still break an exact floating-point tie differently.
-
-`mtp_options.py` measures them one after another, each against plain
-`--mtp-auto`, and prints one table:
-
-```
-python3 benchmarks/nano_cpu/mtp_options.py --model NANO.gguf --mtp-model MTP.gguf \
-  --out-dir runs/mtp_options -- --expert-slots 5000
-```
-
-It runs new code (`code`) and a rewrite of a given file (`edit`), because the
-copy ideas help only where text repeats.  `--only NAME,...` picks
-configurations, `--n-gen` sets the answer length, and finished runs in the
-output directory are reused.
+- Copies of repeated text grow up to 31 tokens per round while they are right.
+- After an edit inside a copy, 3 matching tokens nearby restart it.
+- An MTP draft whose last 5 tokens match earlier text continues with that text.
+- Up to 7 MTP tokens per round, chosen by measured acceptance and cost.
+- The draft KV of all kept tokens, and of the prompt, is filled in one pass.
+- SSD experts of drafted tokens are read while drafting.
+- Missed experts of the first 4 verified tokens may stay in VRAM.

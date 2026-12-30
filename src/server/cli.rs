@@ -13,7 +13,6 @@ use crate::server::engine::ServerEngine;
 use crate::server::fake::FakeChatBackend;
 use crate::server::http::HttpServer;
 use crate::server::template::ReasoningEffort;
-use crate::spec_opts::{SpecOptions, SPEC_USAGE};
 
 #[derive(Clone, Debug)]
 pub struct ServeArgs {
@@ -54,11 +53,6 @@ pub struct ServeArgs {
     pub mtp_prefill: usize,
     pub mtp_own_head: bool,
     pub mtp_suffix: bool,
-    pub mtp_suffix_only: bool,
-    pub mtp_suffix_min: usize,
-    pub mtp_suffix_key: usize,
-    pub mtp_debug: bool,
-    pub spec_opts: SpecOptions,
 }
 
 impl Default for ServeArgs {
@@ -100,17 +94,12 @@ impl Default for ServeArgs {
             mtp_prefill: 2048,
             mtp_own_head: false,
             mtp_suffix: true,
-            mtp_suffix_only: false,
-            mtp_suffix_min: 0,
-            mtp_suffix_key: 8,
-            mtp_debug: false,
-            spec_opts: SpecOptions::default(),
         }
     }
 }
 
 pub fn usage() -> String {
-    let main = "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
+    "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
      \n\
      Usage:\n\
        swik serve --model <path.gguf> [options]\n\
@@ -157,12 +146,8 @@ pub fn usage() -> String {
        --mtp-kv <N>                Rolling MTP KV window (default: 4096)\n\
        --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
        --mtp-own-head              Use MTP file's own embedding/output head\n\
-       --no-mtp-suffix             Disable CPU suffix drafter shortcut\n\
-       --mtp-suffix-only           Draft only with the CPU suffix drafter\n\
-       --mtp-suffix-min <N>        Shortest suffix draft (default: 0 = the draft width)\n\
-       --mtp-suffix-key <N>        Tokens that must match for a suffix draft (default: 8)\n\
-       --mtp-debug                 Print one line per draft round";
-    format!("{main}\n\nDrafting ideas (all off by default):\n{SPEC_USAGE}")
+       --no-mtp-suffix             Disable CPU suffix drafter shortcut"
+        .into()
 }
 
 pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
@@ -335,35 +320,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             }
             "--mtp-own-head" => cfg.mtp_own_head = true,
             "--no-mtp-suffix" => cfg.mtp_suffix = false,
-            "--mtp-suffix-only" => cfg.mtp_suffix_only = true,
-            "--mtp-suffix-min" => {
-                let raw = next(&mut i, arg)?;
-                cfg.mtp_suffix_min = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --mtp-suffix-min: {raw}"))?;
-            }
-            "--mtp-suffix-key" => {
-                let raw = next(&mut i, arg)?;
-                cfg.mtp_suffix_key = raw
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (2..=64).contains(n))
-                    .ok_or_else(|| format!("invalid --mtp-suffix-key: {raw} (use 2..64)"))?;
-            }
-            "--mtp-debug" => cfg.mtp_debug = true,
-            other => {
-                if !cfg.spec_opts.take(other, &mut || next(&mut i, other))? {
-                    return Err(format!("unknown argument for `swik serve`: {other}"));
-                }
-            }
+            other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
     }
 
     cfg.sampling.validate()?;
-    if cfg.mtp_suffix_only && !cfg.mtp_suffix {
-        return Err("give only one of --mtp-suffix-only and --no-mtp-suffix".into());
-    }
     if !cfg.fake && cfg.model.is_none() {
         return Err("provide `--model <path.gguf>` or `--fake`".into());
     }
@@ -433,12 +395,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                     auto: cfg.mtp_draft.is_none(),
                     width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
                     suffix: cfg.mtp_suffix,
-                    suffix_only: cfg.mtp_suffix_only,
-                    suffix_min: cfg.mtp_suffix_min,
-                    suffix_key: cfg.mtp_suffix_key,
-                    opts: cfg.spec_opts.clone(),
-                    debug: cfg.mtp_debug,
-                    timing: false,
+                    ..Default::default()
                 },
                 mtp_experts: cfg.mtp_experts,
                 mtp_counts: cfg.mtp_counts.clone(),
@@ -542,7 +499,6 @@ mod tests {
         assert_eq!(draft("3"), Ok(Some(3)));
         assert!(draft("4").is_err());
         assert!(draft("x").is_err());
-        assert!(parse(&["--fake", "--mtp-suffix-only", "--no-mtp-suffix"]).is_err());
     }
 
     #[test]

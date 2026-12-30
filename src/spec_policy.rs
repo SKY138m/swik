@@ -1,119 +1,5 @@
-//! Switches of the optional Nano drafting ideas, shared by the command lines
-//! of `nano_run` and `swik serve`.  Every idea is off by default so that each
-//! one can be measured alone.
-
-/// Usage lines shared by both programs.
-pub const SPEC_USAGE: &str = "\
-       --mtp-fast                  All ideas below that keep the output (later flags override)\n\
-       --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats\n\
-       --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass\n\
-       --mtp-copy-resume           Continue a copied passage after a small edit in it\n\
-       --mtp-extend <N>            Lengthen an MTP draft with earlier text once N tokens match (3..16)\n\
-       --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost\n\
-       --mtp-prefetch              Read predicted experts from the SSD while drafting\n\
-       --mtp-promote <N>           Keep missed experts of the first N verified tokens in VRAM (2..8)\n\
-       --mtp-skip-miss <F>         Skip experts outside VRAM whose weight share is below F\n\
-                                   (0.01..0.09; may change the output)\n\
-       --mtp-accept-margin <X>     Keep a draft token whose logit is within X of the chosen one\n\
-                                   (0.05..3; may change the output)";
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SpecOptions {
-    /// Longest suffix draft; 0 keeps the MTP draft width.
-    pub long_copy: usize,
-    /// Fill the draft KV in batches instead of token by token.
-    pub batch_kv: bool,
-    /// Look for the rest of a copied passage near the place where it diverged.
-    pub copy_resume: bool,
-    /// Tokens, MTP drafts included, that must match earlier text before the
-    /// draft continues with that text; 0 is off.
-    pub extend: usize,
-    /// Longest MTP draft chosen by [`WidthPolicy`]; 0 keeps the fixed rule.
-    pub wide: usize,
-    /// Read the experts that drafted tokens used before from the SSD early.
-    pub prefetch: bool,
-    /// Weight share below which a missed expert is skipped; 0 is off.
-    pub skip_miss: f32,
-    /// Verified tokens whose missed experts may stay in VRAM; 0 means only
-    /// the first, which is always kept.
-    pub promote: usize,
-    /// Largest logit distance at which a draft replaces the target's choice;
-    /// 0 keeps only exact matches.
-    pub accept_margin: f32,
-}
-
-fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
-    raw.parse::<usize>()
-        .ok()
-        .filter(|n| (min..=max).contains(n))
-        .ok_or_else(|| format!("invalid {flag}: {raw} (use {min}..{max})"))
-}
-
-fn decimal(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, String> {
-    raw.parse::<f32>()
-        .ok()
-        .filter(|n| (min..=max).contains(n))
-        .ok_or_else(|| format!("invalid {flag}: {raw} (use {min}..{max})"))
-}
-
-impl SpecOptions {
-    /// Take `flag` if it belongs to this module.  `value` returns the argument
-    /// after the flag and is called only by flags that have one.
-    pub fn take(
-        &mut self,
-        flag: &str,
-        value: &mut dyn FnMut() -> Result<String, String>,
-    ) -> Result<bool, String> {
-        match flag {
-            "--mtp-fast" => {
-                *self = Self {
-                    long_copy: 31,
-                    batch_kv: true,
-                    copy_resume: true,
-                    extend: 5,
-                    wide: 7,
-                    prefetch: true,
-                    promote: 4,
-                    // Lossy ideas stay as they were set.
-                    skip_miss: self.skip_miss,
-                    accept_margin: self.accept_margin,
-                }
-            }
-            "--mtp-long-copy" => self.long_copy = number(flag, &value()?, 4, 31)?,
-            "--mtp-batch-kv" => self.batch_kv = true,
-            "--mtp-copy-resume" => self.copy_resume = true,
-            "--mtp-extend" => self.extend = number(flag, &value()?, 3, 16)?,
-            "--mtp-wide" => self.wide = number(flag, &value()?, 4, 7)?,
-            "--mtp-prefetch" => self.prefetch = true,
-            "--mtp-skip-miss" => self.skip_miss = decimal(flag, &value()?, 0.01, 0.09)?,
-            "--mtp-accept-margin" => self.accept_margin = decimal(flag, &value()?, 0.05, 3.0)?,
-            "--mtp-promote" => self.promote = number(flag, &value()?, 2, 8)?,
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    /// Collect the options from a whole command line, ignoring other flags.
-    pub fn from_args(args: &[String]) -> Result<Self, String> {
-        let mut out = Self::default();
-        for (i, flag) in args.iter().enumerate() {
-            out.take(flag, &mut || {
-                args.get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("{flag} needs a value"))
-            })?;
-        }
-        Ok(out)
-    }
-}
-
-/// Whether `draft` stands in for the target's `chosen` token.
-pub fn accepts(logits: &[f32], chosen: u32, draft: u32, margin: f32) -> bool {
-    match (logits.get(draft as usize), logits.get(chosen as usize)) {
-        (Some(d), Some(c)) => *d >= *c - margin,
-        _ => false,
-    }
-}
+//! Drafting decisions of the Nano speculative loop that need no GPU: how long
+//! a draft gets and which earlier text it copies.
 
 /// History tokens that followed the latest place where the last `key_len`
 /// tokens of `hist` + `drafts` stand.  At least two tokens are returned.
@@ -334,38 +220,6 @@ impl CopyResume {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<SpecOptions, String> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        SpecOptions::from_args(&args)
-    }
-
-    #[test]
-    fn long_copy_is_parsed_and_checked() {
-        assert_eq!(parse(&["--other", "1"]).unwrap(), SpecOptions::default());
-        assert_eq!(parse(&["--mtp-long-copy", "31"]).unwrap().long_copy, 31);
-        assert!(parse(&["--mtp-long-copy", "32"]).is_err());
-        assert!(parse(&["--mtp-long-copy"]).is_err());
-    }
-
-    #[test]
-    fn preset_keeps_lossy_ideas_off_and_can_be_adjusted() {
-        let o = parse(&["--mtp-fast", "--mtp-wide", "4"]).unwrap();
-        assert_eq!((o.wide, o.long_copy, o.batch_kv), (4, 31, true));
-        assert_eq!((o.skip_miss, o.accept_margin), (0.0, 0.0));
-        let o = parse(&["--mtp-skip-miss", "0.03", "--mtp-fast"]).unwrap();
-        assert_eq!(o.skip_miss, 0.03);
-    }
-
-    #[test]
-    fn switches_combine() {
-        let o = parse(&["--mtp-batch-kv", "--mtp-long-copy", "15"]).unwrap();
-        assert!(o.batch_kv && o.long_copy == 15);
-        assert_eq!(parse(&["--mtp-promote", "4"]).unwrap().promote, 4);
-        assert_eq!(parse(&["--mtp-skip-miss", "0.05"]).unwrap().skip_miss, 0.05);
-        assert!(parse(&["--mtp-skip-miss", "0.5"]).is_err());
-        assert!(parse(&["--mtp-skip-miss", "NaN"]).is_err());
-    }
-
     #[test]
     fn copy_resumes_after_an_edit() {
         // Source 100..160 was copied up to 110, where 110 became 7, 8.
@@ -419,15 +273,6 @@ mod tests {
         // Tokens that cost as much as a whole round are not worth a guess.
         let dear = trained(1.0, 30.0);
         assert!(!dear.go_on(&[5.0, 5.0]));
-    }
-
-    #[test]
-    fn near_ties_are_accepted_within_the_margin() {
-        let logits = [1.0, 9.0, 8.8, f32::NAN];
-        assert!(accepts(&logits, 1, 2, 0.3));
-        assert!(!accepts(&logits, 1, 2, 0.1));
-        assert!(!accepts(&logits, 1, 3, 3.0));
-        assert!(!accepts(&logits, 1, 4, 3.0));
     }
 
     #[test]
