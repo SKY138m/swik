@@ -1953,6 +1953,8 @@ but **neither speed nor GPU output has been measured yet**.
 - Up to 7 MTP tokens per round, chosen by measured acceptance and cost.
 - The draft KV of all kept tokens, and of the prompt, is filled in one pass.
 - SSD experts of drafted tokens are read while drafting.
+- RAM experts of drafted tokens are copied into spare VRAM slots while drafting
+  and while earlier layers are verified, on a separate stream.
 - Missed experts of the first 4 verified tokens may stay in VRAM.
 - Files that the prompt lists with line numbers are also copied without the
   numbers, and passages of the prompt in the escaped form of a JSON string, as

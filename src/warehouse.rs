@@ -29,6 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::expert_ahead::{ExpertPredictor, ReadAhead, ReadFn};
+use crate::expert_guess::GuessPool;
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf};
 
 const PAGE: usize = crate::platform::PAGE_SIZE;
@@ -805,6 +806,8 @@ pub struct PressureReport {
 }
 
 pub struct ExpertWarehouse {
+    /// Early VRAM copies.  First, so that it is dropped before the RAM it reads.
+    guess: Option<GuessPool>,
     specs: Vec<ExpertSpec>,
     lookup: HashMap<(u32, u32), usize>,
     layers: Vec<LayerState>,
@@ -930,6 +933,8 @@ struct ExpertAhead {
     reader: Arc<ReadAhead>,
     /// Token before the running verification, and its tokens.
     verifying: Option<(u32, Vec<u32>)>,
+    /// Drafting rounds so far.
+    rounds: u64,
 }
 
 struct SsdPoolShared {
@@ -1443,6 +1448,7 @@ impl ExpertWarehouse {
             ram,
             cfg,
             clock: 0,
+            guess: None,
             direct_file,
             buffered_file,
             direct_io_active,
@@ -1804,6 +1810,7 @@ impl ExpertWarehouse {
             predictor: ExpertPredictor::new(REMEMBERED_TOKENS),
             reader: Arc::new(ReadAhead::new(readers, BUDGET)?),
             verifying: None,
+            rounds: 0,
         });
         // The verification reader picks the cache up when it is created.
         self.verify_ssd = None;
@@ -1837,12 +1844,86 @@ impl ExpertWarehouse {
 
     /// A new round starts: reads guessed for the last one are dropped.
     pub fn begin_read_ahead(&mut self) {
-        if let Some(ahead) = &self.ahead {
-            ahead.reader.cancel_queued();
+        let Some(ahead) = self.ahead.as_mut() else {
+            return;
+        };
+        ahead.reader.cancel_queued();
+        ahead.rounds += 1;
+        // The first round allocates the buffers of the verification itself.
+        if ahead.rounds == 2 {
+            self.open_guess_pool();
+        }
+        if let Some(guess) = self.guess.as_mut() {
+            guess.plan.next_round();
         }
     }
 
-    /// Queue the SSD experts that `token` used the last time it was seen.
+    /// Take spare VRAM for early copies, if there is any.
+    fn open_guess_pool(&mut self) {
+        const MIN_SLOTS: usize = 12;
+        const MAX_SLOTS: usize = 64;
+        const HEADROOM: usize = 192 << 20;
+        let stride = self.layers.iter().map(|l| l.geometry.slot_bytes).max().unwrap_or(0);
+        let free = gpu::free_mem_bytes(0).unwrap_or(0).saturating_sub(HEADROOM);
+        let slots = (free / stride.max(1)).min(MAX_SLOTS);
+        if stride == 0 || slots < MIN_SLOTS {
+            eprintln!("[mtp] no spare VRAM for early expert copies");
+            return;
+        }
+        self.guess = GuessPool::new(slots, stride)
+            .map_err(|e| eprintln!("[mtp] no early expert copies: {e}"))
+            .ok();
+    }
+
+    /// Queue early copies of guessed experts.  `verifying` is the layer whose
+    /// own copies are already queued.
+    pub fn copy_guesses(&mut self, verifying: Option<u32>) {
+        let Some(mut guess) = self.guess.take() else {
+            return;
+        };
+        match self.queue_guesses(&mut guess, verifying) {
+            Ok(()) => self.guess = Some(guess),
+            Err(e) => eprintln!("[mtp] early expert copies stopped: {e}"),
+        }
+    }
+
+    fn queue_guesses(&mut self, guess: &mut GuessPool, verifying: Option<u32>) -> Result<(), String> {
+        // Few at a time while known misses need the bus as well.
+        let limit = match (verifying.is_some(), guess.plan.trusted()) {
+            (false, true) => 24,
+            (false, false) => 8,
+            (true, true) => 6,
+            (true, false) => return Ok(()),
+        };
+        let mut running = guess.running()?;
+        while running < limit {
+            let next = guess.plan.next(verifying, |idx| {
+                let st = &self.states[idx];
+                st.vram_slot.is_none() && st.ram.is_some_and(|r| self.ram.range_is_pinned(r))
+            });
+            let Some((idx, slot)) = next else {
+                break;
+            };
+            let pos = self.layer_pos[&self.specs[idx].layer];
+            let down_offset = self.layers[pos].geometry.down_offset;
+            let addr = guess.addr(slot);
+            self.enqueue_h2d_from_ram_to_addr(idx, addr, down_offset, Some(&guess.stream))?;
+            guess.queued(slot)?;
+            running += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether an early copy of this expert is in VRAM or on its way.
+    pub fn has_guess(&self, layer: u32, expert: u32) -> bool {
+        match (&self.guess, self.lookup.get(&(layer, expert))) {
+            (Some(guess), Some(&idx)) => guess.plan.holds(idx).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Fetch the experts that `token` used the last time it was seen: from the
+    /// SSD to host memory, or from RAM to VRAM.
     pub fn read_ahead(&mut self, prev: u32, token: u32) {
         let Some(ahead) = &self.ahead else {
             return;
@@ -1855,8 +1936,11 @@ impl ExpertWarehouse {
             if st.ram.is_none() && st.vram_slot.is_none() {
                 ahead.reader.submit(spec.up.file_offset, spec.up.bytes);
                 ahead.reader.submit(spec.down.file_offset, spec.down.bytes);
+            } else if let (None, Some(guess)) = (st.vram_slot, self.guess.as_mut()) {
+                guess.plan.want(spec.layer, idx as usize);
             }
         }
+        self.copy_guesses(None);
     }
 
     /// The next verification computes `tokens` after `before`.
@@ -1869,8 +1953,9 @@ impl ExpertWarehouse {
     /// One log line about the reads made early.
     pub fn read_ahead_summary(&self) -> Option<String> {
         let s = self.ahead.as_ref()?.reader.stats();
+        let (copied, used) = self.guess.as_ref().map_or((0, 0), |g| (g.plan.copied, g.plan.used));
         Some(format!(
-            "[mtp] prefetch: {} expert parts read early, {} used",
+            "[mtp] prefetch: {} expert parts read early, {} used; {copied} experts copied to VRAM early, {used} used",
             s.read, s.used
         ))
     }
@@ -3248,6 +3333,7 @@ impl ExpertWarehouse {
             return;
         }
         // Queued copies may still use the ranges and slots released below.
+        self.guess = None;
         let drained = Self::drain(stream);
         if drained {
             self.staging_busy = false;
@@ -3449,6 +3535,9 @@ impl ExpertWarehouse {
                 self.stats.cpu_copy_evictions += 1;
             }
         } else if let Some(range) = self.states[idx].ram.take() {
+            if let Some(guess) = self.guess.as_mut() {
+                guess.release_source(idx);
+            }
             freed = range.len as u64;
             self.ram.free(range);
             self.stats.ram_evictions += 1;
@@ -4234,6 +4323,10 @@ impl ExpertWarehouse {
                 continue;
             }
 
+            let early = match (self.guess.as_mut(), stream) {
+                (Some(guess), Some(stream)) => guess.take(new_idx, stream)?,
+                _ => None,
+            };
             let promote_slot = self.verify_promotion(layer_pos, new_idx, promote_ok, &selected_set);
 
             if let Some((slot, victim_opt)) = promote_slot {
@@ -4264,17 +4357,23 @@ impl ExpertWarehouse {
                     self.layers[layer_pos].owner[slot] = None;
                 }
                 let total_bytes = self.specs[new_idx].total_bytes() as u64;
+                let slot_addr = self.layers[layer_pos].slot_addr(slot);
                 if self.cfg.dry_run {
                     self.stats.h2d_bytes += total_bytes;
+                } else if let (Some(from), Some(stream)) = (early, stream) {
+                    let bytes = down_offset + self.specs[new_idx].down.bytes;
+                    gpu::memcpy_d2d_addr(slot_addr, from, bytes, stream)?;
                 } else {
                     self.enqueue_h2d_from_ram(new_idx, layer_pos, slot, stream)?;
                 }
-                let slot_addr = self.layers[layer_pos].slot_addr(slot);
                 self.layers[layer_pos].owner[slot] = Some(new_idx);
                 self.states[new_idx].vram_slot = Some(slot as u32);
                 self.ram_victim_only.clear();
                 table_changes.push((miss_id, slot_addr));
                 out_ptrs[mi] = slot_addr;
+                self.stats.vram_loads += 1;
+            } else if let Some(from) = early {
+                out_ptrs[mi] = from;
                 self.stats.vram_loads += 1;
             } else {
                 if scratch_used >= scratch_cap {

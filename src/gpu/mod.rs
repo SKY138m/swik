@@ -270,6 +270,21 @@ pub fn memcpy_d2d<T: GpuScalar>(
     )
 }
 
+/// Copy `bytes` between device addresses on `stream`.
+pub fn memcpy_d2d_addr(dst: u64, src: u64, bytes: usize, stream: &GpuStream) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_memcpy_d2d(
+                dst as *mut c_void,
+                src as *const c_void,
+                bytes,
+                stream_ptr(Some(stream)),
+            )
+        },
+        "memcpy_d2d",
+    )
+}
+
 pub fn memcpy_d2h_async(
     dst_host: *mut c_void,
     src_dev: *const c_void,

@@ -2865,6 +2865,9 @@ impl NanoMoeModel {
         // Only copies that would be used once are worth avoiding.
         let mut order: Vec<usize> = (0..ids.len())
             .filter(|&g| {
+                if w.has_guess(layer as u32, ids[g]) {
+                    return false;
+                }
                 let first = miss.item_token[miss.group_offsets[g] as usize] as usize;
                 let promote_ok = first < VERIFY_PROMOTE_TOKENS;
                 w.verify_copy_is_transient(layer as u32, ids[g], promote_ok, all_ids)
@@ -2876,7 +2879,8 @@ impl NanoMoeModel {
             .first()
             .and_then(|&id| w.ram_expert_bytes(layer as u32, id))
             .map_or(0, |(up, down)| up.len() + down.len());
-        let take = cpu.share(&entries, ids.len(), bytes);
+        let copies = ids.iter().filter(|&&id| !w.has_guess(layer as u32, id)).count();
+        let take = cpu.share(&entries, copies, bytes);
         let chosen: Vec<u32> = order[..take].iter().map(|&g| ids[g]).collect();
         split_verify_subset_by_residency(&miss, |id| chosen.contains(&id))
     }
@@ -3496,6 +3500,9 @@ impl NanoMoeModel {
                     )?;
                 }
 
+                if pass == 0 {
+                    self.warehouse.copy_guesses(Some(layer as u32));
+                }
                 if pass == 0 && !cpu_miss.group_expert_ids.is_empty() {
                     self.compute_cpu_misses(layer, &cpu_miss, tokens, stream)?;
                 }
