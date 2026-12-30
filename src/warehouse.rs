@@ -875,7 +875,8 @@ pub struct ExpertWarehouse {
     /// `ram+vram` entries are cached here so we never evict a `ram_only`
     /// expert while any `ram+vram` copy exists.
     ram_victim_both: Vec<(usize, f64, u64)>,
-    /// Experts in VRAM and in RAM at the last look, the most used one last.
+    /// Experts in VRAM and in RAM at the last look, the most used one last;
+    /// looked up again when none of them is left or fits.
     hot_copies: Vec<usize>,
     ram_victim_only: Vec<(usize, f64, u64)>,
     /// Lazily-created parallel `O_DIRECT` SSD reader + dedicated pinned staging
@@ -2825,21 +2826,51 @@ impl ExpertWarehouse {
         if need > room + spare_bytes {
             return Ok(false);
         }
-        let keep = HashSet::new();
+        self.hot_copies.clear();
         let mut loads = Vec::with_capacity(missing.len());
+        let mut all = true;
         for idx in missing {
-            match self.allocate_ram_evict_both_only(self.specs[idx].ram_bytes(), &keep)? {
+            match self.ram_from_copy(self.specs[idx].ram_bytes())? {
                 Some(range) => loads.push((idx, range)),
-                None => {
-                    for (_, range) in loads {
-                        self.ram.free(range);
-                    }
-                    return Ok(false);
-                }
+                None => all = false,
             }
         }
         self.read_experts_into_ram(loads)?;
-        Ok(true)
+        Ok(all)
+    }
+
+    /// RAM for `need` bytes, if necessary that of an expert that is in VRAM as
+    /// well.  Experts of different layers differ in size, so the copy given up
+    /// is one that is large enough: smaller ones may leave only small gaps.
+    /// Copies of the most used experts go first; those stay in VRAM longest.
+    fn ram_from_copy(&mut self, need: usize) -> Result<Option<RamRange>, String> {
+        if let Some(range) = self.ram.try_allocate(need)? {
+            return Ok(Some(range));
+        }
+        for look in 0..2 {
+            if look == 1 || self.hot_copies.is_empty() {
+                let mut all: Vec<(f64, usize)> = (0..self.states.len())
+                    .filter(|&i| self.states[i].vram_slot.is_some() && self.states[i].ram.is_some())
+                    .map(|i| (self.policy_key(i), i))
+                    .collect();
+                all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+                self.hot_copies = all.into_iter().map(|(_, i)| i).collect();
+            }
+            let fits = |same: bool| {
+                self.hot_copies.iter().rposition(|&i| {
+                    let (st, bytes) = (&self.states[i], self.specs[i].ram_bytes());
+                    st.vram_slot.is_some()
+                        && st.ram.is_some()
+                        && if same { bytes == need } else { bytes > need }
+                })
+            };
+            if let Some(at) = fits(true).or_else(|| fits(false)) {
+                let copy = self.hot_copies.remove(at);
+                self.evict_ram_entry(copy, false);
+                return self.ram.try_allocate(need);
+            }
+        }
+        Ok(None)
     }
 
     /// Rewrite the table of [`Self::expert_homes`].  False when a kernel could
@@ -3963,8 +3994,9 @@ impl ExpertWarehouse {
     /// Record the picks of one layer of a pass that the GPU ran alone, and
     /// queue the exchange of missed experts that are worth a VRAM slot with the
     /// least used ones there.  `misses` says for each whether it may move.  An
-    /// expert that moves up leaves its RAM to the one that moves down, so all
-    /// experts stay in reach of the GPU.  Returns the number of exchanges.
+    /// expert that moves up keeps its RAM copy, and one that moves down gets
+    /// the RAM of some other VRAM expert's copy, so all experts stay in reach
+    /// of the GPU.  Returns the number of exchanges.
     pub fn settle_gpu_layer(
         &mut self,
         layer: u32,
@@ -4063,12 +4095,9 @@ impl ExpertWarehouse {
                 left.remove(at).2
             };
 
-            let mut exchanged = false;
             if let Some(victim) = self.layers[pos].owner[slot] {
                 if self.states[victim].ram.is_none() {
-                    let need = self.specs[victim].ram_bytes();
-                    let keep = HashSet::from([idx, victim]);
-                    let Some(range) = self.allocate_ram(need, &keep, stream)? else {
+                    let Some(range) = self.ram_from_copy(self.specs[victim].ram_bytes())? else {
                         continue;
                     };
                     if self.cfg.dry_run {
@@ -4077,7 +4106,6 @@ impl ExpertWarehouse {
                         self.enqueue_d2h_expert(victim, pos, slot, range, stream)?;
                     }
                     self.states[victim].ram = Some(range);
-                    exchanged = true;
                 }
                 self.states[victim].vram_slot = None;
                 changes.push((self.specs[victim].expert, 0));
@@ -4090,13 +4118,6 @@ impl ExpertWarehouse {
             self.layers[pos].owner[slot] = Some(idx);
             self.states[idx].vram_slot = Some(slot as u32);
             changes.push((id, self.layers[pos].slot_addr(slot)));
-            // Later copies into this range are queued behind the one out of it.
-            if exchanged {
-                let spare = self.hottest_copy(idx);
-                if let Some(range) = self.states[spare].ram.take() {
-                    self.ram.free(range);
-                }
-            }
             moved += 1;
         }
         if moved > 0 {
@@ -4105,28 +4126,6 @@ impl ExpertWarehouse {
             self.queue_table_changes(pos, &changes, stream)?;
         }
         Ok(moved)
-    }
-
-    /// The most used expert that is in VRAM and in RAM, `new` included.  It is
-    /// the last one to leave VRAM, so its RAM copy is the least useful.
-    fn hottest_copy(&mut self, new: usize) -> usize {
-        if self.hot_copies.is_empty() {
-            let mut all: Vec<(f64, usize)> = (0..self.states.len())
-                .filter(|&i| self.states[i].vram_slot.is_some() && self.states[i].ram.is_some())
-                .map(|i| (self.policy_key(i), i))
-                .collect();
-            all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-            // The list ages; only its hot half is used before the next look.
-            all.drain(..all.len() / 2);
-            self.hot_copies = all.into_iter().map(|(_, i)| i).collect();
-        }
-        while let Some(i) = self.hot_copies.pop() {
-            let st = &self.states[i];
-            if st.vram_slot.is_some() && st.ram.is_some() && self.policy_key(i) >= self.policy_key(new) {
-                return i;
-            }
-        }
-        new
     }
 
     /// Whether copying this RAM expert for a verify batch would leave nothing
@@ -6338,6 +6337,66 @@ mod tests {
         assert!(wh.restore_missing_experts().unwrap());
         assert_eq!((lost(&wh), wh.stats.ssd_reads), (0, reads + 4));
         assert_consistent(&wh, None);
+    }
+
+    /// Room for a large expert is not made from gaps that small ones leave.
+    #[test]
+    fn missing_experts_replace_copies_that_are_large_enough() {
+        let Ok(stream) = GpuStream::new() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let stream = Some(&stream);
+        let mut specs = Vec::new();
+        let mut at = 0;
+        for (layer, count, bytes) in [(0, 64, 1000), (1, 8, 10_000)] {
+            for expert in 0..count {
+                let mut spec = make_spec(layer, expert, bytes, bytes, 0);
+                (spec.up.file_offset, spec.down.file_offset) = (at, at + bytes as u64);
+                at += 2 * bytes as u64;
+                specs.push(spec);
+            }
+        }
+        let data: Vec<u8> = (0..at).map(|i| (i * 7 + i / 1000) as u8).collect();
+        let file = std::env::temp_dir().join(format!("swik-gaps-{}.bin", std::process::id()));
+        std::fs::write(&file, &data).unwrap();
+        // RAM for all but one of the large experts.
+        let cfg = WarehouseConfig {
+            ram_limit_bytes: 69 * 4096,
+            pinned_ram: true,
+            ..WarehouseConfig::vram_only()
+        };
+        let layers = vec![
+            LayerConfig { layer: 0, slot_capacity: 64 },
+            LayerConfig { layer: 1, slot_capacity: 4 },
+        ];
+        let mut wh = ExpertWarehouse::new(Some(&file), specs, layers, cfg, stream).unwrap();
+        let small: Vec<u32> = (0..64).collect();
+        wh.ensure_experts(0, &small, stream).unwrap();
+        wh.ensure_experts(1, &[0, 1, 2, 3], stream).unwrap();
+        let order: Vec<usize> = (0..71).collect();
+        wh.fill_ram_from_order(&order, stream).unwrap();
+        let missing = |wh: &ExpertWarehouse| {
+            let lost = |s: &ExpertState| s.vram_slot.is_none() && s.ram.is_none();
+            wh.states.iter().filter(|s| lost(s)).count()
+        };
+        assert_eq!(missing(&wh), 1);
+        assert_eq!(wh.states.iter().filter(|s| s.ram.is_some()).count(), 71);
+        // The least used experts are small and lie apart.
+        for (i, st) in wh.states.iter_mut().enumerate() {
+            // The policy ranks use per byte.
+            st.fast = if i >= 64 { 100.0 } else { (i % 8) as f64 };
+            st.slow = 0.0;
+        }
+        assert!(wh.restore_missing_experts().unwrap());
+        assert_eq!(missing(&wh), 0);
+        assert_eq!(wh.states.iter().filter(|s| s.ram.is_some()).count(), 71);
+        let (up, down) = wh.ram_expert_bytes(1, 7).unwrap();
+        let from = at as usize - 20_000;
+        assert!(*up == data[from..from + 10_000] && *down == data[from + 10_000..]);
+        assert_consistent(&wh, stream);
+        drop(wh);
+        let _ = std::fs::remove_file(&file);
     }
 
     /// Cut the model file short so that real reads fail, on every load path.
