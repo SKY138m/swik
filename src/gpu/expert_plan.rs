@@ -39,6 +39,9 @@ pub struct ScratchSlots {
 const BOARD_BYTES: usize = 1024;
 const BOARD_LAYERS: usize = 64;
 const FETCH_GROUPS: u32 = 16;
+/// Passes between two syncs of the copy stream.  ROCm 7.2 hung after 120
+/// launches with 2 KB of arguments on a stream that nobody synchronized.
+const FETCH_SYNC: u32 = 16;
 /// Most picks per layer that [`PassFetch`] handles.
 const FETCH_ITEMS: usize = 256;
 
@@ -157,6 +160,9 @@ impl PassFetch {
 
     /// After the pass has ended: did every expert arrive?
     pub fn check(&self) -> Result<(), String> {
+        if self.pass % FETCH_SYNC == 0 {
+            self.stream.sync()?;
+        }
         if self.take_late() {
             return Err("the copies of missed experts did not run beside the pass".into());
         }
