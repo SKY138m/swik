@@ -24,6 +24,7 @@ fn build_hip() {
         "hip/nano_ffn.hip",
         "hip/nano_expert.hip",
         "hip/nano_expert_batch.hip",
+        "hip/nano_expert_plan.hip",
         "hip/nano_router.hip",
         "hip/nano_gdp_core.hip",
         "hip/nano_gdp.hip",
@@ -46,6 +47,7 @@ fn build_hip() {
     println!("cargo:rerun-if-changed=hip/wmma_common.h");
     println!("cargo:rerun-if-changed=hip/nano_act.h");
     println!("cargo:rerun-if-changed=hip/nano_expert.h");
+    println!("cargo:rerun-if-changed=hip/nano_expert_plan.h");
     println!("cargo:rerun-if-changed=hip/quant_gemv.h");
     println!("cargo:rerun-if-changed=hip/launch.h");
     println!("cargo:rerun-if-env-changed=HIP_ARCHS");

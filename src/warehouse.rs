@@ -527,7 +527,8 @@ impl RamStore {
             return Ok(None);
         }
         let mem = if self.pinned_active {
-            match HostPinnedBuf::alloc(new_len, false) {
+            // Mapped, so that kernels can fetch missed experts themselves.
+            match HostPinnedBuf::alloc(new_len, true) {
                 Ok(b) => ChunkMem::Pinned(b),
                 Err(_) => {
                     // Pinning can fail when the budget is larger than the
@@ -612,6 +613,14 @@ impl RamStore {
         let chunk = self.chunks.get(range.chunk)?.as_ref()?;
         debug_assert!(range.offset + range.len <= chunk.len);
         Some(unsafe { chunk.mem.as_ptr().add(range.offset) })
+    }
+
+    /// GPU address of a range in mapped memory.
+    fn range_device(&self, range: RamRange) -> Option<u64> {
+        match &self.chunks.get(range.chunk)?.as_ref()?.mem {
+            ChunkMem::Pinned(b) => Some(b.device_ptr().ok()? as u64 + range.offset as u64),
+            ChunkMem::Pageable(_) => None,
+        }
     }
 
     fn range_ptr_mut(&mut self, range: RamRange) -> Option<*mut u8> {
@@ -811,6 +820,10 @@ pub struct ExpertWarehouse {
     layer_pos: HashMap<u32, usize>,
     states: Vec<ExpertState>,
     ram: RamStore,
+    /// Address of every expert in VRAM or mapped RAM, a row of `gpu_table_row`
+    /// entries per layer, read by the kernels from host memory.
+    gpu_table: Option<HostPinnedBuf>,
+    gpu_table_row: usize,
     cfg: WarehouseConfig,
     clock: u64,
     direct_file: Option<File>,
@@ -1491,6 +1504,8 @@ impl ExpertWarehouse {
             layer_pos,
             states,
             ram,
+            gpu_table: None,
+            gpu_table_row: 0,
             cfg,
             clock: 0,
             direct_file,
@@ -2780,6 +2795,67 @@ impl ExpertWarehouse {
     }
 
     /// GPU address of an expert that has a VRAM slot.
+    /// Rewrite the table of [`Self::expert_homes`].  False when a kernel could
+    /// not reach every expert.  No kernel may be reading the table.
+    pub fn refresh_gpu_table(&mut self) -> Result<bool, String> {
+        if self.cfg.dry_run {
+            return Ok(false);
+        }
+        if self.gpu_table.is_none() {
+            self.gpu_table_row = self.layers.iter().map(|l| l.table_host.len()).max().unwrap_or(0);
+            self.gpu_table =
+                Some(HostPinnedBuf::alloc(self.layers.len() * self.gpu_table_row * 8, true)?);
+        }
+        let table = self.gpu_table.as_mut().ok_or("no expert table")?;
+        if table.device_ptr().is_err() {
+            return Ok(false);
+        }
+        // SAFETY: pinned memory is page aligned and holds these entries.
+        let entries = unsafe {
+            std::slice::from_raw_parts_mut(
+                table.as_mut_ptr() as *mut u64,
+                self.layers.len() * self.gpu_table_row,
+            )
+        };
+        for (spec, st) in self.specs.iter().zip(&self.states) {
+            let pos = self.layer_pos[&spec.layer];
+            let addr = match (st.vram_slot, st.ram) {
+                (Some(slot), _) => self.layers[pos].slot_addr(slot as usize),
+                (None, Some(range)) => match self.ram.range_device(range) {
+                    Some(addr) => addr | 1,
+                    None => return Ok(false),
+                },
+                (None, None) => return Ok(false),
+            };
+            entries[pos * self.gpu_table_row + spec.expert as usize] = addr;
+        }
+        Ok(true)
+    }
+
+    /// Where kernels find the experts of `layer`, as of the last
+    /// [`Self::refresh_gpu_table`].
+    pub fn expert_homes(&self, layer: u32) -> Result<gpu::ExpertHomes, String> {
+        let pos = *self.layer_pos.get(&layer).ok_or_else(|| format!("layer {layer} is not in the warehouse"))?;
+        let table = self.gpu_table.as_ref().ok_or("no expert table")?.device_ptr()? as *const u64;
+        let g = self.layers[pos].geometry;
+        Ok(gpu::ExpertHomes {
+            table: unsafe { table.add(pos * self.gpu_table_row) },
+            up_bytes: g.up_bytes,
+            down_bytes: g.down_bytes,
+            down_offset: g.down_offset,
+            host_down_offset: align_up(g.up_bytes, ALIGN),
+        })
+    }
+
+    /// Count experts that a kernel copied from RAM.
+    pub fn note_gpu_fetches(&mut self, layer: u32, experts: usize) {
+        if let Some(&pos) = self.layer_pos.get(&layer) {
+            let g = self.layers[pos].geometry;
+            self.stats.vram_loads += experts as u64;
+            self.stats.h2d_bytes += (experts * (g.up_bytes + g.down_bytes)) as u64;
+        }
+    }
+
     pub fn vram_addr(&self, layer: u32, expert: u32) -> Option<u64> {
         let slot = self.states[*self.lookup.get(&(layer, expert))?].vram_slot?;
         Some(self.layers[*self.layer_pos.get(&layer)?].slot_addr(slot as usize))

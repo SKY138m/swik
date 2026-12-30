@@ -1721,6 +1721,28 @@ int32_t my_hip_nano_expert_batch(
     void*           stream
 );
 
+/// Group the router's picks by expert into `plan` (8 KB) and compute the
+/// combine weights.  `table` has the address of every expert of the layer, with
+/// bit 0 set for host memory.
+int32_t my_hip_nano_expert_plan(
+    const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
+    uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale, void* stream
+);
+
+/// Copy the plan's host-resident experts into its scratch slots.
+int32_t my_hip_nano_expert_fetch(
+    const void* plan, uint32_t up_bytes, uint32_t down_bytes, uint32_t down_offset,
+    uint32_t host_down_offset, void* stream
+);
+
+/// my_hip_nano_expert_batch for the experts of a plan.  `up_act` 1 writes the
+/// activations of item i to slot i, 0 reads them there.
+int32_t my_hip_nano_expert_planned(
+    const uint8_t* q8_blocks, void* out, const void* plan, int32_t max_groups, int32_t rows,
+    int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act, void* stream
+);
+
 /// Copy `n` floats into host-visible memory, then store `flag_value` there.
 int32_t my_hip_nano_publish_f32(
     const float* src,

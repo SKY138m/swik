@@ -52,6 +52,7 @@ use crate::warehouse::{
 };
 
 mod run;
+use run::GpuPass;
 use run::PickBufs;
 
 /// Leading tokens of a verify batch whose missed experts may stay in VRAM.
@@ -514,6 +515,8 @@ pub struct NanoMoeModel {
     router_prefetch: Option<RouterPrefetch>,
     /// Router buffers of the one-token path.
     decode_picks: PickBufs,
+    /// Picks of the layers of a forward pass that needs no host in between.
+    gpu_pass: GpuPass,
     /// Expert copies were queued that no host wait has covered yet.
     copies_open: bool,
     /// Stream of the expert copies, and of the router prefetch that still
@@ -961,6 +964,7 @@ impl NanoMoeModel {
                 pending_layer: None,
             }),
             decode_picks: PickBufs::new(1, used, n_expert, stream)?,
+            gpu_pass: GpuPass::default(),
             copies_open: false,
             router_stream: GpuStream::new()?,
             router_start_event: GpuEvent::new()?,
@@ -999,6 +1003,7 @@ impl NanoMoeModel {
     /// After reading a prompt, replan VRAM/RAM once from the counts
     /// observed so far and save them.  No-op when placement is frozen.
     pub fn prompt_boundary(&mut self, stream: &GpuStream) -> Result<usize, String> {
+        self.start_pass()?;
         let changed = self.warehouse.replan_after_prompt(Some(stream))?;
         self.warehouse.save_counts()?;
         Ok(changed)
@@ -1010,6 +1015,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillPlan, String> {
+        self.start_pass()?;
         self.warehouse.begin_prompt_refill(Some(stream))
     }
 
@@ -1021,6 +1027,7 @@ impl NanoMoeModel {
         max_ram: usize,
         budget: Duration,
     ) -> Result<PromptRefillProgress, String> {
+        self.start_pass()?;
         self.warehouse
             .prompt_refill_step(Some(stream), max_vram, max_ram, Some(budget))
     }
@@ -1030,6 +1037,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillProgress, String> {
+        self.start_pass()?;
         self.warehouse.finish_prompt_refill(Some(stream))
     }
 
@@ -2522,6 +2530,7 @@ impl NanoMoeModel {
     /// Drain the expert copies.  Called on verify error cleanup before discarding deferred observations.
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
         self.copies_open = false;
+        self.gpu_pass.on = false;
         self.router_stream.sync()
     }
 

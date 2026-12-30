@@ -12,6 +12,8 @@
 
 mod beside;
 pub use beside::*;
+mod expert_plan;
+pub use expert_plan::*;
 mod ffi;
 mod nano_fused;
 pub use nano_fused::*;

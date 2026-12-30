@@ -1624,6 +1624,46 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_expert_plan(
+        ids: *const u32,
+        probs: *const f32,
+        table: *const u64,
+        weights: *mut f32,
+        plan: *mut c_void,
+        scratch: u64,
+        scratch_stride: u64,
+        scratch_slots: i32,
+        down_offset: u32,
+        host_down_offset: u32,
+        tokens: i32,
+        used: i32,
+        norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_fetch(
+        plan: *const c_void,
+        up_bytes: u32,
+        down_bytes: u32,
+        down_offset: u32,
+        host_down_offset: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_planned(
+        q8_blocks: *const u8,
+        out: *mut c_void,
+        plan: *const c_void,
+        max_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        up_act: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_publish_f32(
         src: *const f32,
         host_dst: *mut f32,
