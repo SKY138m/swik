@@ -114,30 +114,29 @@ constexpr int kFetchBlock = 256;
 constexpr int kFetchSteps = 4;
 constexpr int kFetchUnits = kFetchBlock * kFetchSteps; // 16 KB per piece
 
+// One matrix of every missed expert.
 struct FetchArgs {
     const ExpertPlan* plan;
-    uint32_t up_units;    // 16-byte units
-    uint32_t down_units;
-    uint32_t down_offset; // in VRAM slots
-    uint32_t host_down_offset;
+    uint32_t units;       // 16-byte units
+    uint32_t offset;      // in VRAM slots
+    uint32_t host_offset;
 };
 
 __global__ void __launch_bounds__(kFetchBlock) nano_expert_fetch_kernel(const FetchArgs a) {
-    const uint32_t units = a.up_units + a.down_units;
-    const int pieces = (units + kFetchUnits - 1) / kFetchUnits;
+    const int pieces = (a.units + kFetchUnits - 1) / kFetchUnits;
     const int total = a.plan->n_copies * pieces;
     for (int piece = blockIdx.x; piece < total; piece += kFetchGroups) {
         const int job = piece / pieces;
-        const uint64_t src = a.plan->copy_src[job], dst = a.plan->copy_dst[job];
+        const uint64_t src = a.plan->copy_src[job] + a.host_offset;
+        const uint64_t dst = a.plan->copy_dst[job] + a.offset;
         const uint32_t unit0 = static_cast<uint32_t>(piece % pieces) * kFetchUnits + threadIdx.x;
 #pragma unroll
         for (int k = 0; k < kFetchSteps; ++k) {
             const uint32_t unit = unit0 + k * kFetchBlock;
-            if (unit >= units) break;
-            const bool up = unit < a.up_units;
-            const uint64_t at = static_cast<uint64_t>(up ? unit : unit - a.up_units) * 16;
-            const uint4 v = *reinterpret_cast<const uint4*>(src + (up ? 0 : a.host_down_offset) + at);
-            *reinterpret_cast<uint4*>(dst + (up ? 0 : a.down_offset) + at) = v;
+            if (unit >= a.units) break;
+            const uint64_t at = static_cast<uint64_t>(unit) * 16;
+            const uint4 v = *reinterpret_cast<const uint4*>(src + at);
+            *reinterpret_cast<uint4*>(dst + at) = v;
         }
     }
 }
@@ -165,15 +164,14 @@ int32_t my_hip_nano_expert_plan(
 }
 
 int32_t my_hip_nano_expert_fetch(
-    const void* plan, uint32_t up_bytes, uint32_t down_bytes, uint32_t down_offset,
-    uint32_t host_down_offset, void* stream
+    const void* plan, uint32_t bytes, uint32_t offset, uint32_t host_offset, void* stream
 ) {
-    if (plan == nullptr || up_bytes == 0 || down_bytes == 0) {
+    if (plan == nullptr || bytes == 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     // Both layouts pad the matrices to 16 bytes.
-    const FetchArgs a = {static_cast<const ExpertPlan*>(plan), (up_bytes + 15) / 16,
-                         (down_bytes + 15) / 16, down_offset, host_down_offset};
+    const FetchArgs a = {static_cast<const ExpertPlan*>(plan), (bytes + 15) / 16, offset,
+                         host_offset};
     hipLaunchKernelGGL(nano_expert_fetch_kernel, dim3(kFetchGroups), dim3(kFetchBlock), 0,
                        static_cast<hipStream_t>(stream), a);
     return static_cast<int32_t>(hipGetLastError());

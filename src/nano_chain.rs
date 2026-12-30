@@ -26,8 +26,8 @@
 //! |------------------------------|---------------------------------|
 //! | projections + latent down    | router                          |
 //! | GDP core                     | Q8_K, picks grouped by expert   |
-//! | output projection            | missed experts from RAM         |
-//! | stream update, FFN input     | experts up + activation         |
+//! | output projection            | missed up matrices from RAM     |
+//! | stream update, FFN input     | experts up, missed down matrices|
 //! | shared expert up + activation| experts down                    |
 //! | shared expert down           | combine, norm                   |
 //! | latent up                                                      |

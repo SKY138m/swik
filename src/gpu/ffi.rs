@@ -1644,10 +1644,9 @@ unsafe extern "C" {
 
     pub fn my_hip_nano_expert_fetch(
         plan: *const c_void,
-        up_bytes: u32,
-        down_bytes: u32,
-        down_offset: u32,
-        host_down_offset: u32,
+        bytes: u32,
+        offset: u32,
+        host_offset: u32,
         stream: *mut c_void,
     ) -> i32;
 

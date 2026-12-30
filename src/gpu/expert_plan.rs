@@ -90,17 +90,22 @@ impl ExpertPlan {
         Ok(Self { buf, weights, items, homes })
     }
 
-    /// Copy the missed experts from host memory into the scratch slots.
-    pub fn fetch(&self, stream: &GpuStream) -> Result<(), String> {
+    /// Copy one matrix of the missed experts from host memory into the scratch
+    /// slots: the down matrices or the up matrices.
+    pub fn fetch(&self, down: bool, stream: &GpuStream) -> Result<(), String> {
         let h = &self.homes;
+        let (bytes, offset, host_offset) = if down {
+            (h.down_bytes, h.down_offset, h.host_down_offset)
+        } else {
+            (h.up_bytes, 0, 0)
+        };
         check_hip(
             unsafe {
                 ffi::my_hip_nano_expert_fetch(
                     self.buf.device_ptr(),
-                    small(h.up_bytes, "expert bytes")? as u32,
-                    small(h.down_bytes, "expert bytes")? as u32,
-                    small(h.down_offset, "down offset")? as u32,
-                    small(h.host_down_offset, "down offset")? as u32,
+                    small(bytes, "expert bytes")? as u32,
+                    small(offset, "down offset")? as u32,
+                    small(host_offset, "down offset")? as u32,
                     stream.as_ptr(),
                 )
             },

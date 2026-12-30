@@ -1730,10 +1730,10 @@ int32_t my_hip_nano_expert_plan(
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale, void* stream
 );
 
-/// Copy the plan's host-resident experts into its scratch slots.
+/// Copy one matrix of the plan's host-resident experts into its scratch slots: the
+/// `bytes` at `host_offset` of an expert go to `offset` of its slot.
 int32_t my_hip_nano_expert_fetch(
-    const void* plan, uint32_t up_bytes, uint32_t down_bytes, uint32_t down_offset,
-    uint32_t host_down_offset, void* stream
+    const void* plan, uint32_t bytes, uint32_t offset, uint32_t host_offset, void* stream
 );
 
 /// my_hip_nano_expert_batch for the experts of a plan.  `up_act` 1 writes the

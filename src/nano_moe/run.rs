@@ -642,22 +642,28 @@ impl NanoMoeModel {
         Ok(())
     }
 
-    /// Fetch the missed experts of [`Self::plan_experts`].
+    /// Fetch the up matrices that [`Self::plan_experts`] misses.
     pub(crate) fn fetch_planned(&self, run: &MoeRun, stream: &GpuStream) -> Result<(), String> {
+        self.fetch_matrices(run, false, stream)
+    }
+
+    fn fetch_matrices(&self, run: &MoeRun, down: bool, stream: &GpuStream) -> Result<(), String> {
         nano_profile::span_begin("moe_expert_fetch", stream);
-        run.plan.as_ref().ok_or("the experts have no plan")?.fetch(stream)?;
+        run.plan.as_ref().ok_or("the experts have no plan")?.fetch(down, stream)?;
         nano_profile::span_end(stream);
         Ok(())
     }
 
-    /// First half of all experts, after [`Self::fetch_planned`].
+    /// First half of all experts, after [`Self::fetch_planned`].  The down
+    /// matrices are fetched beside it.
     pub(crate) fn planned_up(&self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
         let (_, up, _) = self.matrices(run.layer)?;
         let plan = run.plan.as_ref().ok_or("the experts have no plan")?;
         nano_profile::span_begin("moe_expert_up", stream);
         run.hit_act = Some(plan.up_act(&run.q8_latent, up, stream)?);
         nano_profile::span_end(stream);
-        Ok(())
+        gpu::beside_next(stream);
+        self.fetch_matrices(run, true, stream)
     }
 
     fn planned_down(&self, run: &mut MoeRun, stream: &GpuStream) -> Result<(), String> {
