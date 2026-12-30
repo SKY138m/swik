@@ -10,6 +10,7 @@ pub const SPEC_USAGE: &str = "\
        --mtp-extend <N>            Lengthen an MTP draft with earlier text once N tokens match (3..16)\n\
        --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost\n\
        --mtp-prefetch              Read predicted experts from the SSD while drafting\n\
+       --mtp-promote <N>           Keep missed experts of the first N verified tokens in VRAM (2..8)\n\
        --mtp-skip-miss <F>         Skip experts outside VRAM whose weight share is below F\n\
                                    (0.01..0.09; may change the output)\n\
        --mtp-accept-margin <X>     Keep a draft token whose logit is within X of the chosen one\n\
@@ -32,6 +33,9 @@ pub struct SpecOptions {
     pub prefetch: bool,
     /// Weight share below which a missed expert is skipped; 0 is off.
     pub skip_miss: f32,
+    /// Verified tokens whose missed experts may stay in VRAM; 0 means only
+    /// the first, which is always kept.
+    pub promote: usize,
     /// Largest logit distance at which a draft replaces the target's choice;
     /// 0 keeps only exact matches.
     pub accept_margin: f32,
@@ -68,6 +72,7 @@ impl SpecOptions {
             "--mtp-prefetch" => self.prefetch = true,
             "--mtp-skip-miss" => self.skip_miss = decimal(flag, &value()?, 0.01, 0.09)?,
             "--mtp-accept-margin" => self.accept_margin = decimal(flag, &value()?, 0.05, 3.0)?,
+            "--mtp-promote" => self.promote = number(flag, &value()?, 2, 8)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -331,6 +336,7 @@ mod tests {
     fn switches_combine() {
         let o = parse(&["--mtp-batch-kv", "--mtp-long-copy", "15"]).unwrap();
         assert!(o.batch_kv && o.long_copy == 15);
+        assert_eq!(parse(&["--mtp-promote", "4"]).unwrap().promote, 4);
         assert_eq!(parse(&["--mtp-skip-miss", "0.05"]).unwrap().skip_miss, 0.05);
         assert!(parse(&["--mtp-skip-miss", "0.5"]).is_err());
         assert!(parse(&["--mtp-skip-miss", "NaN"]).is_err());

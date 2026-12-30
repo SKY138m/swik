@@ -588,6 +588,8 @@ pub struct NanoMoeModel {
     verify_tokens: usize,
     /// Verification skips missed experts below this weight share (0 = off).
     pub verify_skip_share: f32,
+    /// Verified tokens whose missed experts may move into VRAM (at least 1).
+    pub verify_promote_tokens: usize,
     /// Maximum expert slot stride across MoE layers, for lazy verify scratch.
     verify_scratch_stride: usize,
 }
@@ -1026,6 +1028,7 @@ impl NanoMoeModel {
             verify_scratch_stride,
             verify_tokens: 8,
             verify_skip_share: 0.0,
+            verify_promote_tokens: 1,
         })
     }
 
@@ -3162,18 +3165,19 @@ impl NanoMoeModel {
                         v.scratch_cap,
                     )
                 };
+                let promote_tokens = self.verify_promote_tokens;
                 let ram_entries: Vec<(u32, bool)> = (0..ram_miss.group_expert_ids.len())
                     .map(|g| {
                         let eid = ram_miss.group_expert_ids[g];
                         let off = ram_miss.group_offsets[g] as usize;
-                        (eid, ram_miss.item_token[off] == 0)
+                        (eid, (ram_miss.item_token[off] as usize) < promote_tokens)
                     })
                     .collect();
                 let ssd_entries: Vec<(u32, bool)> = (0..ssd_miss.group_expert_ids.len())
                     .map(|g| {
                         let eid = ssd_miss.group_expert_ids[g];
                         let off = ssd_miss.group_offsets[g] as usize;
-                        (eid, ssd_miss.item_token[off] == 0)
+                        (eid, (ssd_miss.item_token[off] as usize) < promote_tokens)
                     })
                     .collect();
 
