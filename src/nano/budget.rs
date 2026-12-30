@@ -258,7 +258,6 @@ impl BudgetPlan {
         } else {
             "available-4GiB"
         };
-        let half_ram = req.ram_total_bytes / 2;
         let (ram_cap_bytes, cap_reason, cap_is_override, cap_exceeds_expert_total) =
             if let Some(requested) = req.ram_experts_override_bytes {
                 let capped = requested.min(model.expert_total_bytes);
@@ -280,26 +279,18 @@ impl BudgetPlan {
                     requested > model.expert_total_bytes,
                 )
             } else {
-                let cap = half_ram.min(safe_cap_bytes).min(model.expert_total_bytes);
-                let who = if cap == model.expert_total_bytes
-                    && model.expert_total_bytes <= half_ram
-                    && model.expert_total_bytes <= safe_cap_bytes
-                {
+                let cap = safe_cap_bytes.min(model.expert_total_bytes);
+                let who = if cap == model.expert_total_bytes {
                     "all experts"
-                } else if cap == safe_cap_bytes && safe_cap_bytes < half_ram {
-                    if model.host_weights_in_ram_cap {
-                        "available RAM - 4 GiB - host weights"
-                    } else {
-                        "available RAM - 4 GiB"
-                    }
+                } else if model.host_weights_in_ram_cap {
+                    "available RAM - 4 GiB - host weights"
                 } else {
-                    "half of total RAM"
+                    "available RAM - 4 GiB"
                 };
                 (
                     cap,
                     format!(
-                        "min(half RAM {:.2} GiB, {safe_cap_label} {:.2} GiB, experts {:.2} GiB) = {:.2} GiB ({who})",
-                        half_ram as f64 / GIB as f64,
+                        "min({safe_cap_label} {:.2} GiB, experts {:.2} GiB) = {:.2} GiB ({who})",
                         safe_cap_bytes as f64 / GIB as f64,
                         model.expert_total_bytes as f64 / GIB as f64,
                         cap as f64 / GIB as f64
@@ -712,7 +703,11 @@ mod tests {
         assert!(plan.checks.ram_within_available);
         assert_eq!(plan.placement.slots_total, 14_336);
         assert!(plan.placement.vram_slots > 5_800 && plan.placement.vram_slots < 6_100);
-        assert!(plan.placement.ssd_gib > 0.0);
+        assert_eq!(plan.placement.ssd_gib, 0.0);
+        assert_eq!(
+            plan.placement.vram_slots + plan.placement.ram_slots,
+            plan.placement.slots_total
+        );
     }
 
     #[test]
@@ -725,7 +720,9 @@ mod tests {
         assert_eq!(a.vram.expert_capacity_mib, 11_800);
         assert_eq!(b.vram.expert_capacity_mib, 9_560);
         assert!(a.placement.vram_slots > b.placement.vram_slots + 500);
-        assert!(b.placement.ssd_gib > a.placement.ssd_gib);
+        assert!(b.placement.ram_slots > a.placement.ram_slots);
+        assert_eq!(a.placement.ssd_slots, 0);
+        assert_eq!(b.placement.ssd_slots, 0);
         assert!(b.advice.iter().any(|s| s.contains("32K")));
         let c = BudgetPlan::new(release_model(), &request(16_304, 32, 262_144, KvFormat::Fp8)).unwrap();
         assert_eq!(c.vram.kv_mib, 1280);

@@ -135,8 +135,8 @@ unchanged. Qwen4 supplies:
 - 63 MiB for the Gated DeltaNet state reserve;
 - 0 MiB MTP and 0 resident draft experts;
 - 300 MiB workspace;
-- host-weight-aware RAM cap: `min(half RAM, available - 4 GiB - host weights,
-  expert total)`, where host weights are the token embedding plus the PLE
+- host-weight-aware RAM cap: `min(available - 4 GiB - host weights, expert
+  total)`, where host weights are the token embedding plus the PLE
   table.
 
 This item is **partially complete**. The budget-side defaults are now

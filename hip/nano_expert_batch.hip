@@ -169,20 +169,30 @@ struct PlannedBatch {
 // Address of a matrix of the plan, for all threads after the next barrier and
 // matrix_there().  The first thread waits for a missed one, or takes the
 // original in host memory if the copies are lost.
-__device__ __forceinline__ void find_matrix(const PlannedBatch& a, uint64_t home, uint64_t* s_at) {
+__device__ __forceinline__ void find_matrix(
+    const PlannedBatch& a, uint64_t home, uint64_t* s_at, uint32_t* s_waited
+) {
     if (threadIdx.x != 0) return;
     uint64_t at = home & ~static_cast<uint64_t>(1);
-    if ((home & 1) && a.copied != nullptr &&
-        !board_wait(a.copied, a.want, a.lost, a.want, kLayerPolls)) {
-        __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        int copy = a.plan->n_copies - 1; // the slots ascend
-        while (copy > 0 && a.plan->copy_dst[copy] > at) --copy;
-        at = a.plan->copy_src[copy] + a.host_offset;
+    uint32_t waited = 0;
+    if ((home & 1) && a.copied != nullptr) {
+        waited = 1;
+        if (!board_wait(a.copied, a.want, a.lost, a.want, kLayerPolls)) {
+            __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            int copy = a.plan->n_copies - 1; // the slots ascend
+            while (copy > 0 && a.plan->copy_dst[copy] > at) --copy;
+            at = a.plan->copy_src[copy] + a.host_offset;
+        }
     }
     *s_at = at;
+    *s_waited = waited;
 }
-__device__ __forceinline__ const uint8_t* matrix_there(const PlannedBatch& a, const uint64_t* s_at) {
-    if (a.copied != nullptr) board_acquire();
+__device__ __forceinline__ const uint8_t* matrix_there(
+    const PlannedBatch& a, const uint64_t* s_at, uint32_t waited
+) {
+    // Only a group that waited for a copied matrix needs the agent fence;
+    // resident groups otherwise pay it on every block.
+    if (waited) board_acquire();
     return reinterpret_cast<const uint8_t*>(*s_at);
 }
 
@@ -204,10 +214,11 @@ __global__ void __launch_bounds__(256) nano_expert_up_planned_kernel(const Plann
     const int group = blockIdx.y;
     if (group >= a.plan->n_groups) return;
     __shared__ uint64_t s_at;
-    find_matrix(a, a.plan->up[group], &s_at);
+    __shared__ uint32_t s_waited;
+    find_matrix(a, a.plan->up[group], &s_at, &s_waited);
     fill_lut(QT, s_lut);
     expert_barrier();
-    const uint8_t* matrix = matrix_there(a, &s_at);
+    const uint8_t* matrix = matrix_there(a, &s_at, s_waited);
     const UpItems items = {a.plan->row, {}};
     up_act_block<QT>(a, items, matrix,
                      a.plan->first[group], a.plan->first[group + 1], blockIdx.x, s_lut, s_val);
@@ -219,10 +230,11 @@ __global__ void __launch_bounds__(256) nano_expert_down_planned_kernel(const Pla
     const int group = blockIdx.y;
     if (group >= a.plan->n_groups) return;
     __shared__ uint64_t s_at;
-    find_matrix(a, a.plan->down[group], &s_at);
+    __shared__ uint32_t s_waited;
+    find_matrix(a, a.plan->down[group], &s_at, &s_waited);
     fill_lut(QT, s_lut);
     expert_barrier();
-    const uint8_t* matrix = matrix_there(a, &s_at);
+    const uint8_t* matrix = matrix_there(a, &s_at, s_waited);
 
     const int row0 = (static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * a.rows_per_wave;
     if (row0 >= a.n) return;

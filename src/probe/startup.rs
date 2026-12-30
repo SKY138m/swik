@@ -92,7 +92,6 @@ pub fn compute_startup(
     pcie: Option<&PcieMeasurement>,
     model: &ModelInfo,
     cpu_info: &CpuInfo,
-    ram_total_bytes: u64,
     ram_available_bytes: u64,
     overrides: &Overrides,
     all_in_vram: bool,
@@ -249,7 +248,6 @@ pub fn compute_startup(
         }
         None => {
             let c = choose_ram_experts(
-                ram_total_bytes,
                 ram_available_bytes,
                 model.expert_total_bytes,
             );
