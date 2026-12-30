@@ -953,4 +953,60 @@ impl SuffixDrafter {
         }
         None
     }
+
+    /// Look up the most recent earlier occurrence of the last `key_len`
+    /// history tokens and return up to `max_draft` continuation tokens.  At
+    /// least `min_draft` continuation tokens must be available before the
+    /// current token.  Unlike `peek`, this has no generated 3-gram fallback;
+    /// the Nano MTP path uses it to require a genuinely long suffix match.
+    pub fn peek_long(
+        &self,
+        max_draft: usize,
+        min_draft: usize,
+        key_len: usize,
+    ) -> Option<Vec<usize>> {
+        self.find_long(max_draft, min_draft, key_len)
+            .map(|r| self.hist[r].to_vec())
+    }
+
+    /// The history range that [`Self::peek_long`] would copy.
+    pub fn find_long(
+        &self,
+        max_draft: usize,
+        min_draft: usize,
+        key_len: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let n = self.hist.len();
+        if max_draft == 0 || min_draft == 0 || min_draft > max_draft || key_len < 2 {
+            return None;
+        }
+        let max_pos = n.checked_sub(2 + min_draft)?;
+        if n < key_len + 1 || max_pos < key_len - 1 {
+            return None;
+        }
+        let key = &self.hist[n - key_len..n];
+        (key_len - 1..=max_pos)
+            .rev()
+            .find(|&pos| &self.hist[pos + 1 - key_len..=pos] == key)
+            .map(|pos| pos + 1..(pos + 1 + max_draft).min(n - 1))
+    }
+
+    /// Prompt tokens followed by generated tokens.
+    pub fn history(&self) -> &[usize] {
+        &self.hist
+    }
+}
+
+
+#[cfg(test)]
+mod suffix_tests {
+    use super::SuffixDrafter;
+
+    #[test]
+    fn long_suffix_requires_the_full_key() {
+        let mut s = SuffixDrafter::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(s.peek_long(3, 3, 8), Some(vec![9, 10, 11]));
+        let mut short = SuffixDrafter::new(&[1, 2, 3, 4, 1, 2, 3, 4]);
+        assert_eq!(short.peek_long(3, 3, 8), None);
+    }
 }

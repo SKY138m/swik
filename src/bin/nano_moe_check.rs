@@ -5,7 +5,8 @@
 //!   experts   expert up/down bitwise against `quant::dot_row_q8k`
 //!   router    router top-k and raw weights against reference captures
 //!   layer     one MoE layer against CPU captures using the slot pool
-//!   all       quant, experts and router
+//!   fusion    fused relu-square+Q8_K bytes against the separate kernels
+//!   all       quant, fusion, experts and router
 //!
 //! The expert check compares GPU integer-rule dots against the CPU reference
 //! on the same Q8_K bytes, so it isolates the expert kernel from the
@@ -132,6 +133,72 @@ fn run_quant(stream: &GpuStream) -> Result<(), String> {
     } else {
         Err(format!("[quant] FAIL: {failures} mismatching cases"))
     }
+}
+
+fn run_fusion(stream: &GpuStream) -> Result<(), String> {
+    // relu-square outputs are non-negative, so a maximum-abs block with a
+    // negative signed maximum cannot occur.  The all-nonpositive blocks test
+    // the zero path; positive ties test the lower-index tie break.
+    let mut cases: Vec<(&str, Vec<f32>)> = Vec::new();
+    let n = 4 * 256;
+    let mut mixed = make_vec(n, 0x0f17_5eed_1234_9876u64, 12.0);
+    for i in 256..512 {
+        mixed[i] = 0.0;
+    }
+    for i in 512..768 {
+        mixed[i] = 0.0;
+    }
+    mixed[512 + 3] = 4.0;
+    mixed[512 + 200] = 4.0;
+    mixed[512 + 17] = 2.0;
+    for i in 768..1024 {
+        mixed[i] = -1.0 - (i - 768) as f32 * 0.01;
+    }
+    cases.push(("mixed_4blocks", mixed));
+    let mut sat = vec![64.0f32; 2 * 256];
+    sat[256 + 5] = 0.0;
+    sat[256 + 100] = 100.0;
+    sat[256 + 150] = 100.0;
+    cases.push(("saturation_ties", sat));
+
+    let mut total_bytes = 0usize;
+    let mut total_mismatches = 0usize;
+    for (name, host) in cases {
+        if host.len() % 256 != 0 {
+            return Err("fusion check input is not a multiple of 256".into());
+        }
+        let n_blocks = host.len() / 256;
+        let x = DeviceBuf::from_slice(&host, Some(stream))?;
+        let mut act = DeviceBuf::<f32>::alloc(host.len())?;
+        gpu::nano_relu_sqr_f32(&x, &mut act, host.len(), Some(stream))?;
+        let mut separate =
+            DeviceBuf::<u8>::alloc(n_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
+        gpu::nano_moe_quantize_q8k_f32(&act, &mut separate, n_blocks, Some(stream))?;
+        let mut fused = DeviceBuf::<u8>::alloc(n_blocks * gpu::NANO_MOE_Q8K_BLOCK_BYTES)?;
+        gpu::nano_moe_relu_sqr_q8k_f32(&x, &mut fused, n_blocks, Some(stream))?;
+        let a = separate.to_vec(Some(stream))?;
+        let b = fused.to_vec(Some(stream))?;
+        let mismatches = a
+            .iter()
+            .zip(&b)
+            .filter(|(x, y)| x != y)
+            .count();
+        total_bytes += a.len();
+        total_mismatches += mismatches;
+        println!(
+            "[fusion] {name}: blocks={n_blocks} bytes={} mismatches={mismatches}",
+            a.len()
+        );
+    }
+    println!(
+        "[fusion] total bytes={total_bytes}, mismatches={total_mismatches}"
+    );
+    if total_mismatches != 0 {
+        return Err(format!(
+            "fused relu-square+Q8_K differs from separate kernels in {total_mismatches} bytes"
+        ));
+    }
+    Ok(())
 }
 
 fn aligned_up(bytes: usize) -> usize {
@@ -424,7 +491,6 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
         let mut topk_probs = DeviceBuf::<f32>::alloc(used)?;
         let mut topk_ids = DeviceBuf::<u32>::alloc(used)?;
         let mut logits = DeviceBuf::<f32>::alloc(n_expert)?;
-        let mut probs = DeviceBuf::<f32>::alloc(n_expert)?;
         gpu::nano_moe_router_f32(
             &x,
             &gate,
@@ -432,7 +498,7 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
             &mut topk_probs,
             &mut topk_ids,
             Some(&mut logits),
-            Some(&mut probs),
+            None,
             n_embd,
             n_expert,
             used,
@@ -444,14 +510,35 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
         let bias_v = bias_host;
         let (want_ids, want_probs) = cpu_router_topk(&logits_v, &bias_v, used, cfg.router_bias_on_logits);
         let got_probs = topk_probs.to_vec(Some(stream))?;
+        let mut fused_topk_probs = DeviceBuf::<f32>::alloc(used)?;
+        let mut fused_topk_ids = DeviceBuf::<u32>::alloc(used)?;
+        let packed = gpu::RouterGate::upload(&vec![0.0f32; n_embd * n_expert], n_expert, n_embd, Some(stream))?;
+        let mut scratch = gpu::RouterScratch::new(1, n_expert, Some(stream))?;
+        gpu::nano_router_f32(
+            &x,
+            &packed,
+            &bias,
+            &mut scratch,
+            &mut fused_topk_probs,
+            &mut fused_topk_ids,
+            None,
+            1,
+            used,
+            cfg.router_bias_on_logits,
+            Some(stream),
+        )?;
+        let fused_ids_v = fused_topk_ids.to_vec(Some(stream))?;
+        let fused_probs_v = fused_topk_probs.to_vec(Some(stream))?;
+        let fused_ok = got_ids == fused_ids_v
+            && got_probs.iter().zip(&fused_probs_v).all(|(a, b)| (a - b).abs() <= 1e-6);
         let ids_ok = got_ids == want_ids;
         let probs_ok = got_probs
             .iter()
             .zip(&want_probs)
             .all(|(a, b)| a.to_bits() == b.to_bits());
-        if !ids_ok || !probs_ok {
+        if !ids_ok || !probs_ok || !fused_ok {
             tie_failures += 1;
-            println!("[router] tie {case}: FAIL ids_ok={ids_ok} probs_ok={probs_ok} got={got_ids:?} want={want_ids:?}");
+            println!("[router] tie {case}: FAIL ids_ok={ids_ok} probs_ok={probs_ok} fused_ok={fused_ok} got={got_ids:?} want={want_ids:?}");
         } else {
             println!("[router] tie {case}: OK topk={got_ids:?}");
         }
@@ -470,6 +557,7 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
     let mut cases = 0usize;
     let mut id_mismatch_cases = 0usize;
     let mut weight_bit_mismatch_cases = 0usize;
+    let mut fused_mismatch_cases = 0usize;
     let mut id_mismatch_rows = 0usize;
     let mut max_weight_diff = 0.0f64;
     let mut max_weight_rel = 0.0f64;
@@ -496,6 +584,7 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let gate = DeviceBuf::from_slice(&gate_host, Some(stream))?;
+        let packed = gpu::RouterGate::upload(&gate_host, n_expert, n_embd, Some(stream))?;
         let bias = DeviceBuf::from_slice(&bias_host, Some(stream))?;
         for dir in prompts {
             let base = Path::new(capture_root).join(dir);
@@ -506,16 +595,14 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
             let x_dev = DeviceBuf::from_slice(&x, Some(stream))?;
             let mut topk_probs = DeviceBuf::<f32>::alloc(used)?;
             let mut topk_ids = DeviceBuf::<u32>::alloc(used)?;
-            let mut logits = DeviceBuf::<f32>::alloc(n_expert)?;
-            let mut probs = DeviceBuf::<f32>::alloc(n_expert)?;
             gpu::nano_moe_router_f32(
                 &x_dev,
                 &gate,
                 &bias,
                 &mut topk_probs,
                 &mut topk_ids,
-                Some(&mut logits),
-                Some(&mut probs),
+                None,
+                None,
                 n_embd,
                 n_expert,
                 used,
@@ -524,6 +611,29 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
             )?;
             let got_ids = topk_ids.to_vec(Some(stream))?;
             let got_weights = topk_probs.to_vec(Some(stream))?;
+            let mut fused_topk_probs = DeviceBuf::<f32>::alloc(used)?;
+            let mut fused_topk_ids = DeviceBuf::<u32>::alloc(used)?;
+            let mut scratch = gpu::RouterScratch::new(1, n_expert, Some(stream))?;
+            gpu::nano_router_f32(
+                &x_dev,
+                &packed,
+                &bias,
+                &mut scratch,
+                &mut fused_topk_probs,
+                &mut fused_topk_ids,
+                None,
+                1,
+                used,
+                cfg.router_bias_on_logits,
+                Some(stream),
+            )?;
+            let fused_ids = fused_topk_ids.to_vec(Some(stream))?;
+            let fused_weights = fused_topk_probs.to_vec(Some(stream))?;
+            let fused_ok = got_ids == fused_ids
+                && got_weights.iter().zip(&fused_weights).all(|(a, b)| (a - b).abs() <= 1e-6);
+            if !fused_ok {
+                fused_mismatch_cases += 1;
+            }
             cases += 1;
             if got_ids != want_topk {
                 id_mismatch_cases += 1;
@@ -558,12 +668,12 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
         }
     }
     println!(
-        "[router] {cases} (prompt,layer) cases: topk mismatches {id_mismatch_cases} cases / {id_mismatch_rows} rows; weight bitwise mismatches {weight_bit_mismatch_cases} cases; max |dw|={max_weight_diff:.3e} rel={max_weight_rel:.3e} ({:.2}s)",
+        "[router] {cases} (prompt,layer) cases: topk mismatches {id_mismatch_cases} cases / {id_mismatch_rows} rows; weight bitwise mismatches {weight_bit_mismatch_cases} cases; fused-router bit mismatches {fused_mismatch_cases} cases; max |dw|={max_weight_diff:.3e} rel={max_weight_rel:.3e} ({:.2}s)",
         t0.elapsed().as_secs_f64()
     );
-    if tie_failures > 0 || id_mismatch_cases > 0 {
+    if tie_failures > 0 || id_mismatch_cases > 0 || fused_mismatch_cases > 0 {
         return Err(format!(
-            "[router] FAIL: tie_failures={tie_failures}, topk_mismatch_cases={id_mismatch_cases}"
+            "[router] FAIL: tie_failures={tie_failures}, topk_mismatch_cases={id_mismatch_cases}, fused_mismatch_cases={fused_mismatch_cases}"
         ));
     }
     println!("[router] PASS (top-k ids and order match all captures)");
@@ -687,17 +797,21 @@ fn main() -> Result<(), String> {
         "experts" => run_experts(&stream, need_model()?, &captures),
         "router" => run_router(&stream, need_model()?, &captures),
         "layer" => run_layer(&stream, need_model()?, &captures),
+        "fusion" => run_fusion(&stream),
         "all" => {
             run_quant(&stream)?;
+            run_fusion(&stream)?;
             run_experts(&stream, need_model()?, &captures)?;
             run_router(&stream, need_model()?, &captures)
         }
         "help" | "-h" | "--help" | "" => {
             println!(
-                "usage: nano_moe_check [quant|experts|router|layer|all] --model PATH [--captures DIR]"
+                "usage: nano_moe_check [quant|fusion|experts|router|layer|all] --model PATH [--captures DIR]"
             );
             Ok(())
         }
-        other => Err(format!("unknown mode `{other}` (use quant|experts|router|layer|all)")),
+        other => Err(format!(
+            "unknown mode `{other}` (use quant|fusion|experts|router|layer|all)"
+        )),
     }
 }

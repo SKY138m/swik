@@ -23,6 +23,8 @@ pub enum GgmlType {
     Q2K,
     Q3K,
     Q4K,
+    Q5K,
+    Q6K,
     IQ2XXS,
     IQ2XS,
     IQ3XXS,
@@ -31,6 +33,7 @@ pub enum GgmlType {
     IQ2S,
     IQ4XS,
     IQ1M,
+    MXFP4,
     Q2_0,
     Other(u32),
 }
@@ -44,6 +47,8 @@ impl GgmlType {
             10 => GgmlType::Q2K,
             11 => GgmlType::Q3K,
             12 => GgmlType::Q4K,
+            13 => GgmlType::Q5K,
+            14 => GgmlType::Q6K,
             16 => GgmlType::IQ2XXS,
             17 => GgmlType::IQ2XS,
             18 => GgmlType::IQ3XXS,
@@ -53,6 +58,7 @@ impl GgmlType {
             23 => GgmlType::IQ4XS,
             29 => GgmlType::IQ1M,
             30 => GgmlType::BF16,
+            39 => GgmlType::MXFP4,
             42 => GgmlType::Q2_0,
             other => GgmlType::Other(other),
         }
@@ -66,6 +72,8 @@ impl GgmlType {
             GgmlType::Q2K => 10,
             GgmlType::Q3K => 11,
             GgmlType::Q4K => 12,
+            GgmlType::Q5K => 13,
+            GgmlType::Q6K => 14,
             GgmlType::IQ2XXS => 16,
             GgmlType::IQ2XS => 17,
             GgmlType::IQ3XXS => 18,
@@ -75,6 +83,7 @@ impl GgmlType {
             GgmlType::IQ4XS => 23,
             GgmlType::IQ1M => 29,
             GgmlType::BF16 => 30,
+            GgmlType::MXFP4 => 39,
             GgmlType::Q2_0 => 42,
             GgmlType::Other(v) => v,
         }
@@ -85,9 +94,12 @@ impl GgmlType {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => 1,
             GgmlType::Q8_0 => 32,
             GgmlType::Q2_0 => 64,
+            GgmlType::MXFP4 => 32,
             GgmlType::Q2K
             | GgmlType::Q3K
             | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
             | GgmlType::IQ2XXS
             | GgmlType::IQ2XS
             | GgmlType::IQ3XXS
@@ -109,6 +121,8 @@ impl GgmlType {
             GgmlType::Q2K => 84,
             GgmlType::Q3K => 110,
             GgmlType::Q4K => 144,
+            GgmlType::Q5K => 176,
+            GgmlType::Q6K => 210,
             GgmlType::IQ2XXS => 66,
             GgmlType::IQ2XS => 74,
             GgmlType::IQ2S => 82,
@@ -117,6 +131,7 @@ impl GgmlType {
             GgmlType::IQ4XS => 136,
             GgmlType::IQ1S => 50,
             GgmlType::IQ1M => 56,
+            GgmlType::MXFP4 => 17,
             GgmlType::Other(_) => 0,
         }
     }

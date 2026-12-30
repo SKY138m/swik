@@ -54,13 +54,33 @@ path = "src/bin/nano_gdp_drift.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_gdp_prep_check"
+path = "src/bin/nano_gdp_prep_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_sparse_check"
 path = "src/bin/nano_sparse_check.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_prompt_check"
+path = "src/bin/nano_prompt_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_kernel_check"
+path = "src/bin/nano_kernel_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_moe_check"
 path = "src/bin/nano_moe_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_mtp_check"
+path = "src/bin/nano_mtp_check.rs"
 required-features = ["hip"]
 
 [[bin]]
@@ -85,6 +105,11 @@ required-features = ["hip"]
 [[bin]]
 name = "nano_run"
 path = "src/bin/nano_run.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_mem_hog"
+path = "src/bin/nano_mem_hog.rs"
 required-features = ["hip"]
 
 [[bin]]

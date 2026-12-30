@@ -46,7 +46,7 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -832,8 +832,9 @@ pub fn write_swiklog1(
             rows.len()
         ));
     }
-    let mut f =
-        File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    let mut f = BufWriter::new(
+        File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?,
+    );
     f.write_all(b"SWIKLOG1").map_err(|e| e.to_string())?;
     f.write_all(&1u32.to_le_bytes()).map_err(|e| e.to_string())?;
     f.write_all(&(token_ids.len() as u32).to_le_bytes())

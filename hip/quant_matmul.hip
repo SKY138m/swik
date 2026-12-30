@@ -26,8 +26,16 @@
 // Workgroup barrier for data exchanged through LDS (__shared__) only.
 // __syncthreads() also orders global memory: on RDNA4 in WGP mode that waits for
 // in-flight global loads and runs `global_inv`, which empties the CU's L0 cache.
+// The LDS wait is spelled out: some LLVM versions leave it out of a "local"
+// release fence on gfx12 (fixed in llvm-project #159282).
+#if defined(__AMDGCN__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define LDS_WAIT() __asm__ volatile("s_wait_dscnt 0x0" ::: "memory")
+#else
+#define LDS_WAIT() ((void)0)
+#endif
 #define LDS_BARRIER()                                               \
     do {                                                            \
+        LDS_WAIT();                                                 \
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
         __builtin_amdgcn_s_barrier();                               \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
@@ -4163,6 +4171,9 @@ int32_t my_hip_matmul_quant_q8_1_batch_f32(
     }
     const Q81Block* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (m <= 4) {
+        return dispatch_matmul_quant_q8_1_batch<4>(xq, w, y, ggml_type, m, n, k, s);
+    }
     if (m <= 8) {
         return dispatch_matmul_quant_q8_1_batch<8>(xq, w, y, ggml_type, m, n, k, s);
     }
@@ -4186,6 +4197,19 @@ int32_t my_hip_matmul_quant_q8_1_batch_consistent_f32(
     }
     const Q81Block* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (m == 1) {
+        // A dedicated MT=1 instantiation keeps the exact same
+        // per-row arithmetic and accumulation order as the MT=8 kernel but
+        // removes its seven predicated-off token iterations.  Decode calls
+        // this path hundreds of times per token.
+        return dispatch_matmul_quant_q8_1_batch<1>(xq, w, y, ggml_type, m, n, k, s);
+    }
+    if (m <= 4) {
+        // Dedicated MT=4 instantiation for 2..4 token speculative verify
+        // removes the 4 predicated-off token iterations of MT=8 while keeping
+        // bitwise identical per-token reduction.
+        return dispatch_matmul_quant_q8_1_batch<4>(xq, w, y, ggml_type, m, n, k, s);
+    }
     if (m <= 8) {
         return dispatch_matmul_quant_q8_1_batch<8>(xq, w, y, ggml_type, m, n, k, s);
     }

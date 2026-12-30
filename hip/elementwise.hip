@@ -11,6 +11,10 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 
+#include "nano_wave.h"
+
+#include "launch.h"
+
 namespace {
 
 __global__ void embed_lookup_f16_kernel(
@@ -124,45 +128,89 @@ __global__ void add_inplace_f32_kernel(
     }
 }
 
-constexpr int kArgmaxThreads = 256;
+// Scans of one row of logits by one workgroup.  A thread that loads one value,
+// compares it and only then loads the next needs a memory round trip per value:
+// 1024 of them for 262144 logits and 256 threads.  These loops ask for sixteen
+// 128-bit words at once with 1024 threads, which leaves four round trips.
+constexpr int kScanThreads = 1024;
+constexpr int kScanWords = 16;
 
-__global__ void argmax_f32_kernel(
+// Calls visit(index, value) for the values of this thread, by rising index.
+template <class Visit>
+__device__ __forceinline__ void scan_row(const float* r, int n, const Visit& visit) {
+    const int n4 = n / 4;
+    for (int i0 = threadIdx.x; i0 < n4; i0 += kScanThreads * kScanWords) {
+        float4 v[kScanWords];
+#pragma unroll
+        for (int u = 0; u < kScanWords; ++u) {
+            const int at = i0 + u * kScanThreads;
+            __builtin_memcpy(&v[u], r + 4 * static_cast<size_t>(at < n4 ? at : i0), 16);
+        }
+#pragma unroll
+        for (int u = 0; u < kScanWords; ++u) {
+            const int at = i0 + u * kScanThreads;
+            if (at < n4) {
+                visit(4 * at, v[u].x);
+                visit(4 * at + 1, v[u].y);
+                visit(4 * at + 2, v[u].z);
+                visit(4 * at + 3, v[u].w);
+            }
+        }
+    }
+    const int tail = n4 * 4 + threadIdx.x;
+    if (tail < n) visit(tail, r[tail]);
+}
+
+// Largest value, then smallest index.
+__device__ __forceinline__ void keep_best(float& v, int32_t& i, float ov, int32_t oi) {
+    if (ov > v || (ov == v && oi < i)) {
+        v = ov;
+        i = oi;
+    }
+}
+
+__device__ __forceinline__ void best_of_wave(float& v, int32_t& i) {
+    using namespace nano_wave;
+    const auto swap = [&](float ov, uint32_t oi) { keep_best(v, i, ov, static_cast<int32_t>(oi)); };
+    swap(swap16f(v), swap16(i));
+    swap(swap_by8f(v), swap_by8(i));
+    swap(swap8f<4>(v), swap8<4>(i));
+    swap(swap8f<2>(v), swap8<2>(i));
+    swap(swap8f<1>(v), swap8<1>(i));
+}
+
+__device__ __forceinline__ void argmax_row(const float* r, int n, int32_t* out) {
+    __shared__ float   s_val[kScanThreads / 32];
+    __shared__ int32_t s_idx[kScanThreads / 32];
+    float   best_val = -FLT_MAX;
+    int32_t best_idx = 0;
+    scan_row(r, n, [&](int i, float v) {
+        if (v > best_val) {
+            best_val = v;
+            best_idx = i;
+        }
+    });
+    best_of_wave(best_val, best_idx);
+    const int tid = threadIdx.x;
+    if ((tid & 31) == 0) {
+        s_val[tid >> 5] = best_val;
+        s_idx[tid >> 5] = best_idx;
+    }
+    nano_wave::lds_barrier();
+    if (tid < 32) {
+        best_val = s_val[tid];
+        best_idx = s_idx[tid];
+        best_of_wave(best_val, best_idx);
+        if (tid == 0) *out = best_idx;
+    }
+}
+
+__global__ void __launch_bounds__(kScanThreads) argmax_f32_kernel(
     const float* __restrict__ data,
     int32_t* __restrict__     out_idx,
     int32_t                   n
 ) {
-    float   best_val = -FLT_MAX;
-    int32_t best_idx = 0;
-
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = data[i];
-        if (v > best_val || (v == best_val && i < best_idx)) {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-
-    __shared__ float   s_val[kArgmaxThreads];
-    __shared__ int32_t s_idx[kArgmaxThreads];
-    s_val[threadIdx.x] = best_val;
-    s_idx[threadIdx.x] = best_idx;
-    __syncthreads();
-
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            float   v2 = s_val[threadIdx.x + stride];
-            int32_t i2 = s_idx[threadIdx.x + stride];
-            if (v2 > s_val[threadIdx.x] || (v2 == s_val[threadIdx.x] && i2 < s_idx[threadIdx.x])) {
-                s_val[threadIdx.x] = v2;
-                s_idx[threadIdx.x] = i2;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
-        out_idx[0] = s_idx[0];
-    }
+    argmax_row(data, n, out_idx);
 }
 
 } // namespace
@@ -297,7 +345,7 @@ int32_t my_hip_argmax_f32(
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     const dim3 grid(1);
-    const dim3 block(kArgmaxThreads);
+    const dim3 block(kScanThreads);
     hipLaunchKernelGGL(
         argmax_f32_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
@@ -593,40 +641,45 @@ int32_t my_hip_sigmoid_elem_gate_to_i8_blk256(
 // Speculative Verify & DFlash-2 Utility Kernels
 // ============================================================================
 
-__global__ __launch_bounds__(256) void argmax_batch_f32_kernel(
+__global__ __launch_bounds__(kScanThreads) void argmax_batch_f32_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__     out_ids,
     int32_t                   n_vocab
 ) {
     const int row = blockIdx.x;
+    argmax_row(logits + static_cast<size_t>(row) * n_vocab, n_vocab, out_ids + row);
+}
+
+// Per row, the tokens at most `window` below the row's best token.  A row of
+// `out` holds 2 * (cap + 1) words: the number found (may exceed cap), up to cap
+// ids, an unused word, and the logits of those ids.
+__global__ __launch_bounds__(kScanThreads) void shortlist_f32_kernel(
+    const float* __restrict__   logits,
+    const int32_t* __restrict__ best,
+    uint32_t* __restrict__      out,
+    int32_t                     n_vocab,
+    int32_t                     cap,
+    float                       window
+) {
+    const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const float* r = logits + static_cast<size_t>(row) * n_vocab;
-
-    float best_val = -FLT_MAX;
-    int32_t best_idx = 0;
-    for (int i = tid; i < n_vocab; i += 256) {
-        const float v = r[i];
-        if (v > best_val || (v == best_val && i < best_idx)) {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    __shared__ float s_val[256];
-    __shared__ int32_t s_idx[256];
-    s_val[tid] = best_val;
-    s_idx[tid] = best_idx;
+    uint32_t* o = out + static_cast<size_t>(row) * 2 * (cap + 1);
+    __shared__ unsigned int s_found;
+    if (tid == 0) s_found = 0u;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            if (s_val[tid + s] > s_val[tid] ||
-                (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
-                s_val[tid] = s_val[tid + s];
-                s_idx[tid] = s_idx[tid + s];
+    const float floor = r[best[row]] - window;
+    scan_row(r, n_vocab, [&](int i, float v) {
+        if (v >= floor) {
+            const unsigned int at = atomicAdd(&s_found, 1u);
+            if (at < static_cast<unsigned int>(cap)) {
+                o[1 + at] = static_cast<uint32_t>(i);
+                reinterpret_cast<float*>(o)[cap + 1 + at] = v;
             }
         }
-        __syncthreads();
-    }
-    if (tid == 0) out_ids[row] = s_idx[0];
+    });
+    __syncthreads();
+    if (tid == 0) o[0] = s_found;
 }
 
 // Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to the top-16 winners.
@@ -792,8 +845,27 @@ int32_t my_hip_argmax_batch_f32(
     if (m <= 0 || n_vocab <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
     hipLaunchKernelGGL(
         argmax_batch_f32_kernel,
-        dim3(m), dim3(256), 0, static_cast<hipStream_t>(stream),
+        dim3(m), dim3(kScanThreads), 0, static_cast<hipStream_t>(stream),
         logits, out_ids, n_vocab
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_shortlist_f32(
+    const float*   logits,
+    const int32_t* best,
+    uint32_t*      out,
+    int32_t        m,
+    int32_t        n_vocab,
+    int32_t        cap,
+    float          window,
+    void*          stream
+) {
+    if (m <= 0 || n_vocab <= 0 || cap <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        shortlist_f32_kernel,
+        dim3(m), dim3(kScanThreads), 0, static_cast<hipStream_t>(stream),
+        logits, best, out, n_vocab, cap, window
     );
     return static_cast<int32_t>(hipGetLastError());
 }

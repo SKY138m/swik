@@ -277,10 +277,12 @@ fn print_usage() {
            --cpu-kernel <name>       Override the CPU kernel (avx2, avx512, scalar)\n\
          \n\
          Commands:\n\
+           swik serve [options]      Start an OpenAI-compatible HTTP/SSE server\n\
+                                     for Mistral 5 Nano (swik serve --help)\n\
            swik probe [options]      Measure this PC and print the startup values\n\
                                      (swik probe --help shows its options)\n\
-           swik budget [options]     Read a NemoChonk GGUF and print the\n\
-                                     VRAM/RAM/SSD expert placement budget\n\
+           swik budget [options]     Read a NemoChonk or Qwen4 GGUF and print\n\
+                                     the VRAM/RAM/SSD expert placement budget\n\
                                      (swik budget --help shows its options)"
     );
 }
@@ -295,6 +297,9 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|a| a == "serve") {
+        std::process::exit(swik::server::cli::run(&raw_args[1..]));
+    }
     if raw_args.first().is_some_and(|a| a == "budget") {
         std::process::exit(swik::nano::cli::run(&raw_args[1..]));
     }

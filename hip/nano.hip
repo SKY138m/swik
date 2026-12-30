@@ -181,6 +181,40 @@ __global__ void nano_write_streams_kernel(
     }
 }
 
+// In-place hyper-connection write.  Every thread reads all of its input
+// stream values before writing any output, so aliasing `streams` and `out`
+// preserves the same arithmetic as nano_write_streams_kernel.
+__global__ void nano_write_streams_inplace_kernel(
+    float*       streams,
+    const float* __restrict__ mix,
+    const float* __restrict__ write_w,
+    const float* __restrict__ update,
+    int32_t      m,
+    int32_t      n_streams,
+    int32_t      dim
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= dim || t >= m) {
+        return;
+    }
+
+    float* srow = streams + static_cast<size_t>(t) * n_streams * dim;
+    const float u = update[static_cast<size_t>(t) * dim + i];
+    float x[8];
+    for (int s = 0; s < n_streams; ++s) {
+        x[s] = srow[static_cast<size_t>(s) * dim + i];
+    }
+    for (int o = 0; o < n_streams; ++o) {
+        float v = 0.0f;
+        for (int s = 0; s < n_streams; ++s) {
+            v = __fadd_rn(v, __fmul_rn(mix[o * n_streams + s], x[s]));
+        }
+        v = __fadd_rn(v, __fmul_rn(write_w[o], u));
+        srow[static_cast<size_t>(o) * dim + i] = v;
+    }
+}
+
 __global__ void nano_relu_sqr_kernel(
     const float* __restrict__ x,
     float* __restrict__       out,
@@ -298,6 +332,29 @@ int32_t my_hip_nano_write_streams_f32(
         nano_write_streams_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         streams, mix, write_w, update, out, m, n_streams, dim
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_write_streams_inplace_f32(
+    float*       streams,
+    const float* mix,
+    const float* write_w,
+    const float* update,
+    int32_t      m,
+    int32_t      n_streams,
+    int32_t      dim,
+    void*        stream
+) {
+    if (m <= 0 || n_streams <= 0 || n_streams > 8 || dim <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid((dim + 255) / 256, m);
+    hipLaunchKernelGGL(
+        nano_write_streams_inplace_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        streams, mix, write_w, update, m, n_streams, dim
     );
     return static_cast<int32_t>(hipGetLastError());
 }

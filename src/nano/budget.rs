@@ -46,6 +46,15 @@ pub struct BudgetModel {
     pub kv_bytes_per_token_fp8: u64,
     pub max_context_tokens: usize,
     pub gdp_state_bytes: u64,
+    /// VRAM reserve for the recurrent state and its scratch space.
+    pub gdp_budget_mib: u64,
+    /// VRAM reserve for MTP draft weights (0 for models without MTP).
+    pub mtp_budget_mib: u64,
+    pub mtp_experts_resident: usize,
+    pub workspace_budget_mib: u64,
+    /// When true, the model's host weights are subtracted from the RAM cap
+    /// before the 4 GiB guard is applied.
+    pub host_weights_in_ram_cap: bool,
 }
 
 impl BudgetModel {
@@ -61,6 +70,11 @@ impl BudgetModel {
             kv_bytes_per_token_fp8: cfg.kv_bytes_per_token(KvFormat::Fp8),
             max_context_tokens: cfg.context_length,
             gdp_state_bytes: cfg.gdp_state_bytes(),
+            gdp_budget_mib: GDP_BUDGET_MIB,
+            mtp_budget_mib: MTP_BUDGET_MIB,
+            mtp_experts_resident: MTP_EXPERTS_RESIDENT,
+            workspace_budget_mib: WORKSPACE_BUDGET_MIB,
+            host_weights_in_ram_cap: false,
         }
     }
 
@@ -207,9 +221,9 @@ impl BudgetPlan {
             .ok_or_else(|| "KV byte size overflow".to_string())?;
         let kv_mib = bytes_to_mib_ceil(kv_total_bytes);
         let other_weights_mib = bytes_to_mib_round(model.other_weights_file_bytes);
-        let gdp_mib = GDP_BUDGET_MIB;
-        let mtp_mib = MTP_BUDGET_MIB;
-        let workspace_mib = WORKSPACE_BUDGET_MIB;
+        let gdp_mib = model.gdp_budget_mib;
+        let mtp_mib = model.mtp_budget_mib;
+        let workspace_mib = model.workspace_budget_mib;
         let fixed_mib = reserve_mib
             .checked_add(other_weights_mib)
             .and_then(|v| v.checked_add(gdp_mib))
@@ -232,7 +246,18 @@ impl BudgetPlan {
         };
         let unused_mib = card_mib.saturating_sub(need_mib.saturating_add(expert_used_mib));
 
-        let safe_cap_bytes = req.ram_available_bytes.saturating_sub(RAM_GUARD_BYTES);
+        let safe_cap_bytes = if model.host_weights_in_ram_cap {
+            req.ram_available_bytes
+                .saturating_sub(RAM_GUARD_BYTES)
+                .saturating_sub(model.embedding_bytes)
+        } else {
+            req.ram_available_bytes.saturating_sub(RAM_GUARD_BYTES)
+        };
+        let safe_cap_label = if model.host_weights_in_ram_cap {
+            "available-4GiB-host weights"
+        } else {
+            "available-4GiB"
+        };
         let half_ram = req.ram_total_bytes / 2;
         let (ram_cap_bytes, cap_reason, cap_is_override, cap_exceeds_expert_total) =
             if let Some(requested) = req.ram_experts_override_bytes {
@@ -262,14 +287,18 @@ impl BudgetPlan {
                 {
                     "all experts"
                 } else if cap == safe_cap_bytes && safe_cap_bytes < half_ram {
-                    "available RAM - 4 GiB"
+                    if model.host_weights_in_ram_cap {
+                        "available RAM - 4 GiB - host weights"
+                    } else {
+                        "available RAM - 4 GiB"
+                    }
                 } else {
                     "half of total RAM"
                 };
                 (
                     cap,
                     format!(
-                        "min(half RAM {:.2} GiB, available-4GiB {:.2} GiB, experts {:.2} GiB) = {:.2} GiB ({who})",
+                        "min(half RAM {:.2} GiB, {safe_cap_label} {:.2} GiB, experts {:.2} GiB) = {:.2} GiB ({who})",
                         half_ram as f64 / GIB as f64,
                         safe_cap_bytes as f64 / GIB as f64,
                         model.expert_total_bytes as f64 / GIB as f64,
@@ -323,7 +352,7 @@ impl BudgetPlan {
             gdp_state_bytes: model.gdp_state_bytes,
             gdp_budget_mib: gdp_mib,
             mtp_budget_mib: mtp_mib,
-            mtp_experts_resident: MTP_EXPERTS_RESIDENT,
+            mtp_experts_resident: model.mtp_experts_resident,
             workspace_budget_mib: workspace_mib,
         };
         let inputs = BudgetInputs {
@@ -637,6 +666,11 @@ mod tests {
             kv_bytes_per_token_fp8: 5_120,
             max_context_tokens: 1_048_576,
             gdp_state_bytes: 28_409_856,
+            gdp_budget_mib: GDP_BUDGET_MIB,
+            mtp_budget_mib: MTP_BUDGET_MIB,
+            mtp_experts_resident: MTP_EXPERTS_RESIDENT,
+            workspace_budget_mib: WORKSPACE_BUDGET_MIB,
+            host_weights_in_ram_cap: false,
         }
     }
 

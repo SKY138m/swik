@@ -39,9 +39,22 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_wmma_gfx12_supported() -> i32;
+
+    pub fn my_hip_memcpy_d2d(
+        dst_dev: *mut c_void,
+        src_dev: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
     pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
+    pub fn my_hip_stream_query(stream: *mut c_void) -> i32;
+    pub fn my_hip_beside_next(stream: *mut c_void);
+    pub fn my_hip_beside_cancel();
+    pub fn my_hip_ordered_launches(stream: *mut c_void) -> u64;
 
     pub fn my_hip_event_create(event_out: *mut *mut c_void) -> i32;
     pub fn my_hip_event_destroy(event: *mut c_void) -> i32;
@@ -53,13 +66,15 @@ unsafe extern "C" {
         end_event: *mut c_void,
     ) -> i32;
     pub fn my_hip_event_synchronize(event: *mut c_void) -> i32;
+    pub fn my_hip_event_query(event: *mut c_void) -> i32;
 
-    pub fn my_hip_host_malloc(ptr_out: *mut *mut c_void, bytes: usize, mapped: i32) -> i32;
-    pub fn my_hip_host_free(ptr: *mut c_void) -> i32;
-    pub fn my_hip_host_get_device_pointer(
+    pub fn my_hip_host_malloc(
+        ptr_out: *mut *mut c_void,
         dev_ptr_out: *mut *mut c_void,
-        host_ptr: *mut c_void,
+        bytes: usize,
+        mapped: i32,
     ) -> i32;
+    pub fn my_hip_host_free(ptr: *mut c_void) -> i32;
     pub fn my_hip_probe_roundtrip_launch(
         flags_dev: *mut c_void,
         iters: i32,
@@ -607,6 +622,17 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_write_streams_inplace_f32(
+        streams: *mut f32,
+        mix: *const f32,
+        write_w: *const f32,
+        update: *const f32,
+        m: i32,
+        n_streams: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_relu_sqr_f32(
         x: *const f32,
         out: *mut f32,
@@ -641,6 +667,7 @@ unsafe extern "C" {
         h: i32,
         l2_eps: f32,
         decay_min: f32,
+        parallel: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -677,6 +704,35 @@ unsafe extern "C" {
         out: *mut f32,
         rows: i32,
         n: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_sparse_layernorm_q8_f32(
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        out_q8: *mut u8,
+        rows: i32,
+        n: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_sparse_norm_store_kv_f16(
+        k: *const f32,
+        v: *const f32,
+        idx_k_raw: *const f32,
+        norm_w: *const f32,
+        norm_b: *const f32,
+        k_table: *const u64,
+        v_table: *const u64,
+        idx_table: *const u64,
+        idx_out: *mut f32,
+        token_start: i32,
+        t: i32,
+        chunk_size: i32,
         eps: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -759,7 +815,42 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_prompt_attention_f32(
+        q: *const f32,
+        indices: *const u32,
+        n_selected: *const i32,
+        k_table: *const u64,
+        v_table: *const u64,
+        out: *mut f32,
+        queries: i32,
+        n_head: i32,
+        index_stride: i32,
+        chunk_size: i32,
+        scale_log2: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
+        iq: *const f32,
+        iw: *const f32,
+        idx_table: *const u64,
+        scores: *mut f32,
+        queries: i32,
+        score_stride: i32,
+        n_total: i32,
+        chunk_size: i32,
+        indexer_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_quantize_q8k_f32(
+        x: *const f32,
+        out: *mut u8,
+        n_blocks: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_relu_sqr_q8k_f32(
         x: *const f32,
         out: *mut u8,
         n_blocks: i32,
@@ -796,6 +887,61 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_moe_gather_rows_f32(
+        src: *const f32,
+        indices: *const u32,
+        dst: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_scatter_add_scaled_rows_f32(
+        src: *const f32,
+        indices: *const u32,
+        weights: *const f32,
+        dst: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_zero_f32(
+        out: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_mtp_mxfp4_expert_dot_f32(
+        x: *const f32,
+        table: *const u64,
+        ids: *const u32,
+        out: *mut f32,
+        used: i32,
+        rows: i32,
+        n_blocks: i32,
+        relu_sqr: i32,
+        x_expert_stride: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_mtp_combine_weights_f32(
+        probs: *const f32,
+        weights: *mut f32,
+        used: i32,
+        do_norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_mtp_argmax_top2_f32(
+        logits: *const f32,
+        n: i32,
+        out_id: *mut i32,
+        out_margin: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_moe_combine_f32(
         down: *const f32,
         weights: *const f32,
@@ -805,11 +951,56 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_moe_expert_dot_grouped_f32(
+        q8_blocks: *const u8,
+        table: *const u64,
+        group_expert_ids: *const u32,
+        group_offsets: *const u32,
+        group_counts: *const u32,
+        item_q8_row: *const u32,
+        item_out_slot: *const u32,
+        out: *mut f32,
+        n_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        down_offset: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_combine_batch_f32(
+        down: *const f32,
+        weights: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        used: i32,
+        d: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_moe_flag_release(
+        flag: *mut i32,
+        value: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_argmax_batch_f32(
         logits: *const f32,
         out_ids: *mut i32,
         m: i32,
         n_vocab: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_shortlist_f32(
+        logits: *const f32,
+        best: *const i32,
+        out: *mut u32,
+        m: i32,
+        n_vocab: i32,
+        cap: i32,
+        window: f32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1277,6 +1468,198 @@ unsafe extern "C" {
         host_src_idx: *const i32,
         n_keep: i32,
         row_len: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quant_gemv_f32(
+        x_q8_1: *const u8,
+        w: *const u8,
+        y: *mut f32,
+        ggml_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quant_gemv_multi_f32(
+        x_q8_1: *const *const u8,
+        w: *const *const u8,
+        y: *const *mut f32,
+        ggml_type: *const i32,
+        n: *const i32,
+        k: *const i32,
+        count: i32,
+        m: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_step_f32(
+        streams: *const f32,
+        out: *mut f32,
+        mix: *const f32,
+        write_w: *const f32,
+        update_a: *const f32,
+        update_b: *const f32,
+        read0_w: *const f32,
+        read0_norm: *const f32,
+        read0_q8: *mut u8,
+        read0_f32: *mut f32,
+        read1_w: *const f32,
+        read1_norm: *const f32,
+        read1_q8: *mut u8,
+        read1_f32: *mut f32,
+        m: i32,
+        n_streams: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_gdp_core_f32(
+        q_raw: *const f32,
+        k_raw: *const f32,
+        v_raw: *const f32,
+        gate: *const f32,
+        beta_lin: *const f32,
+        alpha_lin: *const f32,
+        conv_w: *const f32,
+        conv_in: *const f32,
+        conv_out: *mut f32,
+        a: *const f32,
+        dt_b: *const f32,
+        ssm_norm: *const f32,
+        state_in: *const f32,
+        state_out: *mut f32,
+        out_q8: *mut u8,
+        t: i32,
+        h: i32,
+        l2_eps: f32,
+        decay_min: f32,
+        scale: f32,
+        rms_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_router_f32(
+        x: *const f32,
+        gate: *const c_void,
+        gate_bf16: i32,
+        bias: *const f32,
+        scratch_sel: *mut f32,
+        scratch_prob: *mut f32,
+        scratch_done: *mut u32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
+        host_probs: *mut f32,
+        host_ids: *mut u32,
+        host_flag: *mut u32,
+        flag_value: u32,
+        tokens: i32,
+        n_embd: i32,
+        n_expert: i32,
+        used: i32,
+        bias_on_logits: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_f32(
+        q8_blocks: *const u8,
+        table: *const u64,
+        ids: *const u32,
+        out: *mut f32,
+        used: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        down_offset: i32,
+        q8_stride_blocks: i32,
+        choice_mask: u64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_grouped_f32(
+        q8_blocks: *const u8,
+        table: *const u64,
+        group_expert_ids: *const u32,
+        group_offsets: *const u32,
+        group_counts: *const u32,
+        item_q8_row: *const u32,
+        item_out_slot: *const u32,
+        out: *mut f32,
+        n_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        down_offset: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_quant_gemv_act_q8_1(
+        x_q8_1: *const u8,
+        w: *const u8,
+        out_q8_1: *mut u8,
+        ggml_type: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_batch(
+        q8_blocks: *const u8,
+        out: *mut c_void,
+        group_base: *const u64,
+        group_counts: *const u32,
+        item_row: *const u32,
+        item_slot: *const u32,
+        n_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        down_offset: i32,
+        up_act: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_publish_f32(
+        src: *const f32,
+        host_dst: *mut f32,
+        n: i32,
+        host_flag: *mut u32,
+        flag_value: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_act_f32(
+        x_shared: *const f32,
+        out_q81: *mut u8,
+        n_shared: i32,
+        x_routed: *const f32,
+        out_q8k: *mut u8,
+        q8k_blocks: i32,
+        relu_routed: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_combine_norm_f32(
+        down: *const f32,
+        cpu_down: *const f32,
+        weights: *const f32,
+        host_weights: *const f32,
+        norm: *const f32,
+        out_q8: *mut u8,
+        tokens: i32,
+        used: i32,
+        d: i32,
+        eps: f32,
+        gpu_mask: u64,
+        cpu_flag: *const i32,
+        expected_flag: i32,
+        max_spins: i32,
+        status: *mut i32,
         stream: *mut c_void,
     ) -> i32;
 }

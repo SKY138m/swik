@@ -145,6 +145,7 @@ fn is_supported(dtype: GgmlType) -> bool {
             | GgmlType::IQ3XXS
             | GgmlType::IQ3S
             | GgmlType::IQ4XS
+            | GgmlType::MXFP4
     )
 }
 
@@ -605,9 +606,33 @@ fn dequantize_block(dtype: GgmlType, b: &[u8], out: &mut [f32]) -> Result<(), St
         GgmlType::IQ3XXS => dequantize_iq3xxs(b, out),
         GgmlType::IQ3S => dequantize_iq3s(b, out),
         GgmlType::IQ4XS => dequantize_iq4xs(b, out),
+        GgmlType::MXFP4 => dequantize_mxfp4(b, out),
         _ => return Err(format!("unsupported quantization type {dtype:?}")),
     }
     Ok(())
+}
+
+/// MXFP4: `[u8 e8m0 scale][16 bytes of 4-bit E2M1 values]`.
+///
+/// The low nibble holds elements `j` and the high nibble holds `j + 16`;
+/// the table is doubled E2M1 and the E8M0 conversion is the half scale used
+/// by llama.cpp, so `value = table[nibble] * scale`.
+fn dequantize_mxfp4(b: &[u8], out: &mut [f32]) {
+    const TABLE: [f32; 16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0,
+        -12.0,
+    ];
+    let e = b[0];
+    let bits: u32 = if e < 2 {
+        0x0020_0000u32 << e
+    } else {
+        ((e - 1) as u32) << 23
+    };
+    let d = f32::from_bits(bits);
+    for j in 0..16 {
+        out[j] = TABLE[(b[1 + j] & 0x0f) as usize] * d;
+        out[16 + j] = TABLE[(b[1 + j] >> 4) as usize] * d;
+    }
 }
 
 /// Q8_0: `[f16 d][i8 qs; 32]`, value = `d * qs[j]`.
@@ -1220,9 +1245,29 @@ fn dot_row_q4k_q8k(row_bytes: &[u8], xq: &[Q8KBlock]) -> f32 {
     sumf
 }
 
+/// `x` as bf16 (the upper half of each f32), or None if any value would change.
+pub fn pack_bf16_exact(x: &[f32]) -> Option<Vec<u16>> {
+    x.iter()
+        .map(|v| {
+            let bits = v.to_bits();
+            (bits & 0xFFFF == 0).then_some((bits >> 16) as u16)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_packing_is_exact_or_refused() {
+        let exact = [0.0f32, -1.0, 0.007_812_5, f32::from_bits(0x3F81_0000)];
+        let packed = pack_bf16_exact(&exact).unwrap();
+        for (v, p) in exact.iter().zip(packed) {
+            assert_eq!(v.to_bits(), (p as u32) << 16);
+        }
+        assert!(pack_bf16_exact(&[1.0, 0.1]).is_none());
+    }
     use std::fs;
     use std::path::PathBuf;
 

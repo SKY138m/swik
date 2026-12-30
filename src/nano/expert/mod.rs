@@ -10,7 +10,11 @@ pub mod avx512;
 pub mod copy;
 pub mod forward;
 pub mod kernels;
+#[cfg(feature = "hip")]
+pub mod overlap;
+pub mod pcie;
 pub mod pool;
+pub mod verify;
 
 pub use activation::relu_sqr;
 pub use forward::expert_forward;

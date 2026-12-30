@@ -77,6 +77,57 @@ impl Tokenizer {
         })
     }
 
+    /// Construct a tokenizer directly from in-memory tables (used by CPU-only
+    /// fake-model tests and server unit tests without loading a GGUF file).
+    pub fn from_parts(
+        vocab: Vec<String>,
+        merges_raw: Vec<String>,
+        special_ids: &[usize],
+        bos_id: Option<usize>,
+        eos_id: Option<usize>,
+        eot_id: Option<usize>,
+        add_bos: bool,
+        pre_type: &str,
+    ) -> Self {
+        let mut token_to_id = HashMap::with_capacity(vocab.len());
+        let mut is_special = vec![false; vocab.len()];
+        for &id in special_ids {
+            if id < is_special.len() {
+                is_special[id] = true;
+            }
+        }
+        let mut special_tokens = Vec::new();
+        for (id, tok) in vocab.iter().enumerate() {
+            token_to_id.insert(tok.clone(), id);
+            if is_special[id] && !tok.is_empty() {
+                special_tokens.push((tok.clone(), id));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut merges = HashMap::with_capacity(merges_raw.len());
+        for (rank, line) in merges_raw.iter().enumerate() {
+            if let Some((a, b)) = line.split_once(' ') {
+                merges.insert((a.to_string(), b.to_string()), rank);
+            }
+        }
+
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        Self {
+            vocab,
+            token_to_id,
+            merges,
+            special_tokens,
+            bos_id,
+            eos_id,
+            eot_id,
+            add_bos,
+            pre_type: pre_type.to_string(),
+            byte_to_char,
+            char_to_byte,
+        }
+    }
+
     pub fn is_stop_token(&self, id: usize) -> bool {
         self.eos_id == Some(id) || self.eot_id == Some(id)
     }
@@ -106,7 +157,8 @@ Use the appropriate recipient for each message:\n\n\
         out
     }
 
-    /// Encode UTF-8 text into token IDs.
+    /// Encode UTF-8 text into token IDs. Text that spells a special token
+    /// becomes that token, so use [`Self::encode_text`] for untrusted text.
     pub fn encode(&self, text: &str, add_bos_override: Option<bool>) -> Vec<usize> {
         let mut out = Vec::new();
         let should_add_bos = add_bos_override.unwrap_or(self.add_bos);
@@ -150,6 +202,13 @@ Use the appropriate recipient for each message:\n\n\
             }
         }
 
+        out
+    }
+
+    /// Encode text without special tokens: a spelled-out `</s>` stays text.
+    pub fn encode_text(&self, text: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.encode_ordinary(text, &mut out);
         out
     }
 

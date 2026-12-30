@@ -1,0 +1,515 @@
+//! Command-line entrypoint for `swik serve`.
+//!
+//! Launches the OpenAI-compatible HTTP/SSE server backed either by a real
+//! Mistral 5 Nano GGUF (`--model <path.gguf>`, requires the `hip` feature) or
+//! by the CPU-only fake backend (`--fake`) for GPU-free smoke testing.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use crate::sampling::SamplingParams;
+use crate::server::engine::ServerEngine;
+use crate::server::fake::FakeChatBackend;
+use crate::server::http::HttpServer;
+use crate::server::template::ReasoningEffort;
+
+#[derive(Clone, Debug)]
+pub struct ServeArgs {
+    pub model: Option<PathBuf>,
+    pub fake: bool,
+    pub host: String,
+    pub port: u16,
+    pub served_model_name: Option<String>,
+    pub ctx_size: usize,
+    pub reasoning_effort: ReasoningEffort,
+    pub sampling: SamplingParams,
+    pub device: i32,
+    pub expert_slots: usize,
+    pub prefill_chunk: usize,
+    pub no_prefill_batch: bool,
+    pub cpu_experts: bool,
+    pub cpu_threads: Option<usize>,
+    pub cpu_kernel: Option<String>,
+    pub pcie_share: Option<f64>,
+    pub pcie_initial: Option<f64>,
+    pub ram_experts_gib: Option<f64>,
+    pub pinned_ram: Option<bool>,
+    pub direct_io: bool,
+    pub cpu_copies: bool,
+    pub preload_ram: bool,
+    pub replace: String,
+    pub freeze_placement: bool,
+    pub counts_file: Option<PathBuf>,
+    pub default_counts: Option<PathBuf>,
+    pub warm_start: bool,
+    pub mtp_model: Option<PathBuf>,
+    /// Draft width 1..=3, 0 for no drafting, or `None` to choose per round.
+    pub mtp_draft: Option<usize>,
+    pub mtp_experts: usize,
+    pub mtp_counts: Option<PathBuf>,
+    pub mtp_expert_ids: Option<Vec<u32>>,
+    pub mtp_kv: usize,
+    pub mtp_prefill: usize,
+    pub mtp_own_head: bool,
+    pub mtp_cpu_share: bool,
+    pub mtp_suffix: bool,
+}
+
+impl Default for ServeArgs {
+    fn default() -> Self {
+        Self {
+            model: None,
+            fake: false,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            served_model_name: None,
+            ctx_size: 32768,
+            reasoning_effort: ReasoningEffort::High,
+            sampling: SamplingParams::nano_default(),
+            device: 0,
+            expert_slots: 14_336,
+            prefill_chunk: 8192,
+            no_prefill_batch: false,
+            cpu_experts: false,
+            cpu_threads: None,
+            cpu_kernel: None,
+            pcie_share: None,
+            pcie_initial: None,
+            ram_experts_gib: None,
+            pinned_ram: None,
+            direct_io: true,
+            cpu_copies: true,
+            preload_ram: false,
+            replace: "score".into(),
+            freeze_placement: false,
+            counts_file: None,
+            default_counts: None,
+            warm_start: true,
+            mtp_model: None,
+            mtp_draft: None,
+            mtp_experts: 512,
+            mtp_counts: None,
+            mtp_expert_ids: None,
+            mtp_kv: 4096,
+            mtp_prefill: 2048,
+            mtp_own_head: false,
+            mtp_cpu_share: false,
+            mtp_suffix: true,
+        }
+    }
+}
+
+pub fn usage() -> String {
+    "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
+     \n\
+     Usage:\n\
+       swik serve --model <path.gguf> [options]\n\
+       swik serve --fake [options]             (CPU-only fake backend for testing)\n\
+     \n\
+     Server options:\n\
+       --host <addr>               Bind address (default: 127.0.0.1)\n\
+       --port <port>               TCP port (default: 8080)\n\
+       --served-model-name <name>  Model ID advertised by /v1/models\n\
+       -c, --ctx <N>               Maximum context tokens (default: 32768)\n\
+       --reasoning-effort <lvl>    Default reasoning effort: low, high, max (default: high)\n\
+       --temperature <f>           Default sampling temperature (default: 1.0)\n\
+       --top-p <f>                 Default top-p (default: 1.0)\n\
+       --top-k <N>                 Default top-k (default: 0)\n\
+       --min-p <f>                 Default min-p (default: 0.005)\n\
+     \n\
+     Nano engine options:\n\
+       --device <id>               HIP GPU device index (default: 0)\n\
+       --expert-slots <N>          Requested VRAM expert slots (default: auto-capped to free VRAM)\n\
+       --prefill-chunk <N>         Batched prefill chunk size (default: 8192)\n\
+       --no-prefill-batch          Force token-by-token prefill\n\
+       --cpu-experts               Enable CPU/GPU expert overlap\n\
+       --cpu-threads <N>           CPU worker thread count\n\
+       --cpu-kernel <name>         CPU expert kernel (avx2, avx512, scalar)\n\
+       --pcie-share <pct>          Fixed PCIe miss share (0..100)\n\
+       --pcie-initial <pct>        Initial adaptive PCIe share (0..100)\n\
+       --ram-experts-gib <GiB>     RAM expert budget\n\
+       --pinned-ram / --no-pinned-ram\n\
+       --direct-io / --no-direct-io\n\
+       --no-cpu-copies / --preload-ram\n\
+       --replace <score|lru>       VRAM replacement policy (default: score)\n\
+       --freeze-placement          Freeze VRAM placement (requires --cpu-experts)\n\
+       --counts-file <path>        Persist expert usage counts\n\
+       --default-counts <path>     Warm-start counts fallback\n\
+       --no-warm-start             Ignore persisted counts on startup\n\
+       --mtp-model <path.gguf>     MTP draft GGUF; enables speculative decoding\n\
+       --mtp-auto                  Choose the draft width per round and turn MTP off when it is\n\
+                                   slower than ordinary decoding (default)\n\
+       --mtp-draft <0..3|auto>     Fixed draft width; 0 disables drafting (default: auto)\n\
+       --mtp-experts <N>           Resident MTP experts; steps down to 256/128 when VRAM is short\n\
+                                   (default: 512, all of them)\n\
+       --mtp-counts <path>         MTP calibration counts JSON for a reduced expert set\n\
+       --mtp-expert-ids <a,b,...>  Explicit resident MTP expert IDs\n\
+       --mtp-kv <N>                Rolling MTP KV window (default: 4096)\n\
+       --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
+       --mtp-own-head              Use MTP file's own embedding/output head\n\
+       --mtp-cpu-share             Compute some missed experts on the CPU; answers can change\n\
+       --no-mtp-suffix             Disable CPU suffix drafter shortcut"
+        .into()
+}
+
+pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
+    let mut cfg = ServeArgs::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            "-m" | "--model" => cfg.model = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--fake" => cfg.fake = true,
+            "--host" => cfg.host = next(&mut i, arg)?,
+            "--port" => {
+                let raw = next(&mut i, arg)?;
+                cfg.port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --port: {raw}"))?;
+            }
+            "--served-model-name" => cfg.served_model_name = Some(next(&mut i, arg)?),
+            "-c" | "--ctx" | "--ctx-size" => {
+                let raw = next(&mut i, arg)?;
+                cfg.ctx_size = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid {arg}: {raw}"))?;
+            }
+            "--reasoning-effort" => {
+                let raw = next(&mut i, arg)?;
+                cfg.reasoning_effort = ReasoningEffort::parse(&raw)?;
+            }
+            "--temperature" => {
+                let raw = next(&mut i, arg)?;
+                cfg.sampling.temperature = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --temperature: {raw}"))?;
+            }
+            "--top-p" => {
+                let raw = next(&mut i, arg)?;
+                cfg.sampling.top_p = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --top-p: {raw}"))?;
+            }
+            "--top-k" => {
+                let raw = next(&mut i, arg)?;
+                cfg.sampling.top_k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --top-k: {raw}"))?;
+            }
+            "--min-p" => {
+                let raw = next(&mut i, arg)?;
+                cfg.sampling.min_p = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --min-p: {raw}"))?;
+            }
+            "--device" => {
+                let raw = next(&mut i, arg)?;
+                cfg.device = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --device: {raw}"))?;
+            }
+            "--expert-slots" => {
+                let raw = next(&mut i, arg)?;
+                cfg.expert_slots = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --expert-slots: {raw}"))?;
+            }
+            "--prefill-chunk" => {
+                let raw = next(&mut i, arg)?;
+                cfg.prefill_chunk = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prefill-chunk: {raw}"))?;
+            }
+            "--no-prefill-batch" => cfg.no_prefill_batch = true,
+            "--cpu-experts" => cfg.cpu_experts = true,
+            "--cpu-threads" => {
+                let raw = next(&mut i, arg)?;
+                cfg.cpu_threads = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("invalid --cpu-threads: {raw}"))?,
+                );
+            }
+            "--cpu-kernel" => cfg.cpu_kernel = Some(next(&mut i, arg)?),
+            "--pcie-share" => {
+                let raw = next(&mut i, arg)?;
+                cfg.pcie_share = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("invalid --pcie-share: {raw}"))?,
+                );
+            }
+            "--pcie-initial" => {
+                let raw = next(&mut i, arg)?;
+                cfg.pcie_initial = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("invalid --pcie-initial: {raw}"))?,
+                );
+            }
+            "--ram-experts-gib" | "--ram-experts" => {
+                let raw = next(&mut i, arg)?;
+                cfg.ram_experts_gib = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("invalid {arg}: {raw}"))?,
+                );
+            }
+            "--pinned-ram" => cfg.pinned_ram = Some(true),
+            "--no-pinned-ram" => cfg.pinned_ram = Some(false),
+            "--direct-io" => cfg.direct_io = true,
+            "--no-direct-io" => cfg.direct_io = false,
+            "--no-cpu-copies" => cfg.cpu_copies = false,
+            "--preload-ram" => cfg.preload_ram = true,
+            "--replace" => cfg.replace = next(&mut i, arg)?,
+            "--freeze-placement" => cfg.freeze_placement = true,
+            "--counts-file" => cfg.counts_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--default-counts" => cfg.default_counts = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--no-warm-start" => cfg.warm_start = false,
+            "--mtp-model" => cfg.mtp_model = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--mtp-auto" => cfg.mtp_draft = None,
+            "--mtp-draft" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_draft = match raw.as_str() {
+                    "auto" => None,
+                    _ => Some(
+                        raw.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n <= 3)
+                            .ok_or_else(|| {
+                                format!("invalid --mtp-draft: {raw} (use 0..3 or auto)")
+                            })?,
+                    ),
+                };
+            }
+            "--mtp-experts" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_experts = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --mtp-experts: {raw}"))?;
+            }
+            "--mtp-counts" => cfg.mtp_counts = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--mtp-expert-ids" => {
+                let raw = next(&mut i, arg)?;
+                let ids: Vec<u32> = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        s.trim()
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid MTP expert id `{s}`"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                cfg.mtp_expert_ids = Some(ids);
+            }
+            "--mtp-kv" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_kv = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --mtp-kv: {raw}"))?;
+            }
+            "--mtp-prefill" => {
+                let raw = next(&mut i, arg)?;
+                cfg.mtp_prefill = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --mtp-prefill: {raw}"))?;
+            }
+            "--mtp-own-head" => cfg.mtp_own_head = true,
+            "--mtp-cpu-share" => cfg.mtp_cpu_share = true,
+            "--no-mtp-suffix" => cfg.mtp_suffix = false,
+            other => return Err(format!("unknown argument for `swik serve`: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.sampling.validate()?;
+    if !cfg.fake && cfg.model.is_none() {
+        return Err("provide `--model <path.gguf>` or `--fake`".into());
+    }
+    if cfg.fake && cfg.model.is_some() {
+        return Err("give either `--model` or `--fake`, not both".into());
+    }
+    Ok(cfg)
+}
+
+/// Entry point invoked by `swik serve ...`.
+pub fn run(args: &[String]) -> i32 {
+    match run_inner(args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn run_inner(args: &[String]) -> Result<(), String> {
+    let cfg = parse_serve_args(args)?;
+
+    let engine = if cfg.fake {
+        let model_id = cfg
+            .served_model_name
+            .clone()
+            .unwrap_or_else(|| "NemoChonk-Nano-95B-Fake".into());
+        let backend = FakeChatBackend::demo(model_id, cfg.ctx_size)
+            .with_reasoning_effort(cfg.reasoning_effort);
+        ServerEngine::spawn(Box::new(backend))
+    } else {
+        #[cfg(feature = "hip")]
+        {
+            use crate::nano_spec::{SpecConfig, MAX_SPEC_WIDTH};
+            use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
+            use crate::warehouse::ReplacePolicy;
+
+            let replace = ReplacePolicy::parse(&cfg.replace)
+                .ok_or_else(|| format!("unknown --replace {:?} (use score or lru)", cfg.replace))?;
+            let nano_cfg = NanoBackendConfig {
+                model_path: cfg.model.clone().expect("validated above"),
+                served_model_name: cfg.served_model_name.clone(),
+                device: cfg.device,
+                ctx_size: cfg.ctx_size,
+                expert_slots: cfg.expert_slots,
+                prefill_chunk: cfg.prefill_chunk,
+                no_prefill_batch: cfg.no_prefill_batch,
+                cpu_experts: cfg.cpu_experts,
+                cpu_threads: cfg.cpu_threads,
+                cpu_kernel: cfg.cpu_kernel.clone(),
+                pcie_share: cfg.pcie_share,
+                pcie_initial: cfg.pcie_initial,
+                ram_experts_gib: cfg.ram_experts_gib,
+                pinned_ram: cfg.pinned_ram,
+                direct_io: cfg.direct_io,
+                cpu_copies: cfg.cpu_copies,
+                preload_ram: cfg.preload_ram,
+                replace,
+                freeze_placement: cfg.freeze_placement,
+                counts_file: cfg.counts_file.clone(),
+                default_counts: cfg.default_counts.clone(),
+                warm_start: cfg.warm_start,
+                mtp_model: cfg.mtp_model.clone(),
+                mtp_enabled: cfg.mtp_draft != Some(0),
+                spec: SpecConfig {
+                    auto: cfg.mtp_draft.is_none(),
+                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    ..Default::default()
+                },
+                mtp_experts: cfg.mtp_experts,
+                mtp_counts: cfg.mtp_counts.clone(),
+                mtp_expert_ids: cfg.mtp_expert_ids.clone(),
+                mtp_kv: cfg.mtp_kv,
+                mtp_prefill: cfg.mtp_prefill,
+                mtp_own_head: cfg.mtp_own_head,
+                mtp_cpu_share: cfg.mtp_cpu_share,
+                default_sampling: cfg.sampling,
+                default_reasoning_effort: cfg.reasoning_effort,
+            };
+            ServerEngine::spawn_with(move || {
+                let backend = NanoChatBackend::load(&nano_cfg)?;
+                Ok(Box::new(backend))
+            })?
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            return Err(
+                "`swik serve --model` requires GPU support (build with default `hip` feature), or pass `--fake` for CPU-only testing".into(),
+            );
+        }
+    };
+
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let server = HttpServer::bind(&bind_addr, engine.handle())?;
+    let info = engine.handle().model_info();
+    eprintln!(
+        "[swik serve] listening on http://{} (model={}, ctx={}, default temp={} min_p={} top_p={} top_k={})",
+        server.local_addr(),
+        info.id,
+        info.context_length,
+        info.default_sampling.temperature,
+        info.default_sampling.min_p,
+        info.default_sampling.top_p,
+        info.default_sampling.top_k
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    server.run_until(&stop);
+    engine.shutdown();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fake_and_sampling_cli_args() {
+        let args: Vec<String> = [
+            "--fake",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--ctx",
+            "16384",
+            "--reasoning-effort",
+            "low",
+            "--temperature",
+            "0.6",
+            "--min-p",
+            "0.01",
+            "--top-p",
+            "0.95",
+            "--top-k",
+            "40",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_serve_args(&args).unwrap();
+        assert!(parsed.fake);
+        assert_eq!(parsed.host, "0.0.0.0");
+        assert_eq!(parsed.port, 9090);
+        assert_eq!(parsed.ctx_size, 16384);
+        assert_eq!(parsed.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(parsed.sampling.temperature, 0.6);
+        assert!((parsed.sampling.min_p - 0.01).abs() < 1e-6);
+        assert_eq!(parsed.sampling.top_p, 0.95);
+        assert_eq!(parsed.sampling.top_k, 40);
+    }
+
+    fn parse(args: &[&str]) -> Result<ServeArgs, String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_serve_args(&args)
+    }
+
+    #[test]
+    fn mtp_defaults_match_nano_run_auto() {
+        let cfg = parse(&["--fake"]).unwrap();
+        assert_eq!(cfg.mtp_draft, None);
+        assert_eq!((cfg.mtp_experts, cfg.mtp_kv, cfg.mtp_prefill), (512, 4096, 2048));
+        assert!(cfg.mtp_suffix);
+        assert!(!cfg.mtp_cpu_share);
+        assert!(parse(&["--fake", "--mtp-cpu-share"]).unwrap().mtp_cpu_share);
+    }
+
+    #[test]
+    fn parses_mtp_draft_widths() {
+        let draft = |v: &str| parse(&["--fake", "--mtp-draft", v]).map(|c| c.mtp_draft);
+        assert_eq!(draft("auto"), Ok(None));
+        assert_eq!(draft("0"), Ok(Some(0)));
+        assert_eq!(draft("3"), Ok(Some(3)));
+        assert!(draft("4").is_err());
+        assert!(draft("x").is_err());
+    }
+
+    #[test]
+    fn rejects_missing_model_and_fake() {
+        assert!(parse_serve_args(&[]).is_err());
+    }
+}

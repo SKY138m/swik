@@ -28,6 +28,23 @@ int32_t my_hip_mem_free(size_t* free_bytes_out) {
     return static_cast<int32_t>(hipMemGetInfo(free_bytes_out, &total));
 }
 
+int32_t my_hip_wmma_gfx12_supported() {
+    static int32_t cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        hipDeviceProp_t prop;
+        memset(&prop, 0, sizeof(prop));
+        int32_t ok = 0;
+        if (hipGetDevice(&dev) == hipSuccess &&
+            hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            ok = (strncmp(prop.gcnArchName, "gfx1200", 7) == 0 ||
+                  strncmp(prop.gcnArchName, "gfx1201", 7) == 0) ? 1 : 0;
+        }
+        cached = ok;
+    }
+    return cached;
+}
+
 int32_t my_hip_pci_bus_id(int32_t device_id, char* buf, int32_t len) {
     return static_cast<int32_t>(hipDeviceGetPCIBusId(buf, len, device_id));
 }
@@ -95,6 +112,22 @@ int32_t my_hip_event_synchronize(void* event) {
     return static_cast<int32_t>(hipEventSynchronize(static_cast<hipEvent_t>(event)));
 }
 
+// Returns 0 when the event is complete, 1 when it is not ready yet, and a
+// negative HIP error code otherwise.
+int32_t my_hip_event_query(void* event) {
+    if (!event) {
+        return 0;
+    }
+    const hipError_t err = hipEventQuery(static_cast<hipEvent_t>(event));
+    if (err == hipSuccess) {
+        return 0;
+    }
+    if (err == hipErrorNotReady) {
+        return 1;
+    }
+    return -static_cast<int32_t>(err);
+}
+
 int32_t my_hip_malloc(void** ptr_out, size_t bytes) {
     return static_cast<int32_t>(hipMalloc(ptr_out, bytes));
 }
@@ -130,6 +163,18 @@ int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, voi
     return static_cast<int32_t>(hipMemcpy(dst_host, src_dev, bytes, hipMemcpyDeviceToHost));
 }
 
+int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void* stream) {
+    if (bytes == 0) {
+        return static_cast<int32_t>(hipSuccess);
+    }
+    if (stream) {
+        return static_cast<int32_t>(
+            hipMemcpyAsync(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice, static_cast<hipStream_t>(stream))
+        );
+    }
+    return static_cast<int32_t>(hipMemcpy(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice));
+}
+
 int32_t my_hip_stream_create(void** stream_out) {
     hipStream_t s = nullptr;
     hipError_t err = hipStreamCreate(&s);
@@ -144,6 +189,51 @@ int32_t my_hip_stream_destroy(void* stream) {
         return static_cast<int32_t>(hipSuccess);
     }
     return static_cast<int32_t>(hipStreamDestroy(static_cast<hipStream_t>(stream)));
+}
+
+// Launches that may run beside earlier ones (see launch.h).  The host asks for
+// it right before the launch; the state belongs to the calling thread.
+namespace {
+thread_local void*    t_beside_stream = nullptr;
+thread_local bool     t_beside_next = false;
+thread_local uint64_t t_ordered = 0;
+} // namespace
+
+// Track `stream` and let its next launch start without waiting for the
+// launches queued since the last ordinary one.
+void my_hip_beside_next(void* stream) {
+    t_beside_stream = stream;
+    t_beside_next = true;
+}
+
+void my_hip_beside_cancel() {
+    t_beside_next = false;
+}
+
+int32_t my_hip_take_beside(void* stream) {
+    if (stream != t_beside_stream) return 0;
+    if (t_beside_next) {
+        t_beside_next = false;
+        return 1;
+    }
+    ++t_ordered;
+    return 0;
+}
+
+// Ordinary launches of `stream` so far; everything launched before the newest
+// one has ended when a later launch starts.
+uint64_t my_hip_ordered_launches(void* stream) {
+    t_beside_stream = stream;
+    return t_ordered;
+}
+
+// 0 when everything queued on `stream` has ended, 1 when not yet, otherwise a
+// negative HIP error code.  Also makes sure that the queue has been submitted.
+int32_t my_hip_stream_query(void* stream) {
+    const hipError_t err = hipStreamQuery(static_cast<hipStream_t>(stream));
+    if (err == hipSuccess) return 0;
+    if (err == hipErrorNotReady) return 1;
+    return -static_cast<int32_t>(err);
 }
 
 int32_t my_hip_stream_sync(void* stream) {

@@ -220,7 +220,7 @@ impl GpuQuantMatrix {
         } else {
             (raw, info.dtype)
         };
-        let src_data = DeviceBuf::from_slice(raw, Some(stream))?;
+        let src_data = gpu::upload_bytes_pinned(raw, Some(stream))?;
         let (mut data, exec_type) =
             if let Some((dst_type, dst_blk_bytes)) =
                 repack_target_type(dtype, cols, use_tile16, extra_budget_bytes, rows)
@@ -388,10 +388,49 @@ impl GpuQuantMatrix {
             } else {
                 gpu::dequantize_row_f16(&self.data, w_f16_scratch, self.exec_type, n_elems, stream)?;
             }
-            gpu::matmul_wmma(x, w_f16_scratch, y, m, self.rows, self.cols, stream)
+            match stream {
+                Some(s) => gpu::matmul_prompt_f32(x, w_f16_scratch, y, m, self.rows, self.cols, s),
+                None => gpu::matmul_wmma(x, w_f16_scratch, y, m, self.rows, self.cols, stream),
+            }
         } else {
             self.matmul(x, y, m, stream)
         }
+    }
+
+    /// Prompt-path WMMA projection: dequantize the weight matrix to FP16 in
+    /// `w_f16_scratch` and multiply an F32 activation batch.  The caller sizes
+    /// the scratch for the largest matrix in the layer so allocation is shared.
+    pub(crate) fn matmul_prompt_wmma(
+        &self,
+        x: &DeviceBuf<f32>,
+        y: &mut DeviceBuf<f32>,
+        m: usize,
+        w_f16_scratch: &mut DeviceBuf<u16>,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        let Some(stream) = stream else {
+            return Err("matmul_prompt_wmma requires a GPU stream".into());
+        };
+        if !crate::gpu::wmma_gfx12_supported() {
+            return Err("matmul_prompt_wmma requires gfx1200/gfx1201".into());
+        }
+        let n_elems = self
+            .rows
+            .checked_mul(self.cols)
+            .ok_or("matmul_prompt_wmma matrix size overflow")?;
+        if m == 0
+            || x.len() < m * self.cols
+            || y.len() < m * self.rows
+            || w_f16_scratch.len() < n_elems
+        {
+            return Err(format!(
+                "matmul_prompt_wmma size mismatch (m={m}, n={}, k={}, scratch={})",
+                self.rows,
+                self.cols,
+                w_f16_scratch.len()
+            ));
+        }
+        self.matmul_prefill(x, y, m, w_f16_scratch, Some(stream))
     }
 
     fn matmul_q8_1(
@@ -469,7 +508,7 @@ fn upload_f32_vec(gguf: &GgufFile, name: &str, stream: &GpuStream) -> Result<Dev
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    DeviceBuf::from_slice(&vals, Some(stream))
+    gpu::upload_slice_pinned(&vals, Some(stream))
 }
 
 pub struct GlimmerLayerGpu {
