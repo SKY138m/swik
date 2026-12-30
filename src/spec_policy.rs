@@ -142,8 +142,10 @@ impl CopyLength {
 /// expert cost.  Misses are those expected from the last use of a token.
 #[derive(Clone, Debug)]
 pub struct WidthPolicy {
-    /// (accepted, seen) per margin range, starting from a cautious guess.
-    accept: [(f64, f64); Self::EDGES.len() + 1],
+    /// (accepted, seen) per margin range, starting from a cautious guess: for
+    /// the first draft, made from a target hidden state, and for later ones,
+    /// made from the draft's own.
+    accept: [[(f64, f64); Self::EDGES.len() + 1]; 2],
     /// Seconds per draft step.
     draft_s: f64,
     /// Decayed sums of 1, x, y, xx, xy, m, mm, xm, my for verify seconds y of
@@ -158,7 +160,7 @@ impl Default for WidthPolicy {
             [0.30, 0.42, 0.52, 0.60, 0.70, 0.80, 0.88, 0.94, 0.98];
         const WEIGHT: f64 = 8.0;
         Self {
-            accept: GUESS.map(|p| (p * WEIGHT, WEIGHT)),
+            accept: [GUESS.map(|p| (p * WEIGHT, WEIGHT)); 2],
             draft_s: 0.0,
             fit: [0.0; 9],
             rounds: 0,
@@ -177,8 +179,9 @@ impl WidthPolicy {
         Self::EDGES.partition_point(|&edge| margin >= edge)
     }
 
-    fn chance(&self, margin: f32) -> f64 {
-        let (accepted, seen) = self.accept[Self::range(margin)];
+    /// Chance that draft number `step` is accepted after all before it.
+    fn chance(&self, step: usize, margin: f32) -> f64 {
+        let (accepted, seen) = self.accept[step.min(1)][Self::range(margin)];
         accepted / seen
     }
 
@@ -190,7 +193,7 @@ impl WidthPolicy {
         }
         // Tokens after the first rejection were never judged.
         for (i, &m) in margins.iter().enumerate().take(accepted + 1) {
-            let cell = &mut self.accept[Self::range(m)];
+            let cell = &mut self.accept[i.min(1)][Self::range(m)];
             cell.0 = cell.0 * Self::DECAY + f64::from(u8::from(i < accepted));
             cell.1 = cell.1 * Self::DECAY + 1.0;
         }
@@ -241,8 +244,8 @@ impl WidthPolicy {
     /// Expected tokens of a round that verifies the drafts with `margins`, and
     /// the chance that all of them are accepted.
     fn expect(&self, margins: &[f32]) -> (f64, f64) {
-        margins.iter().fold((1.0, 1.0), |(tokens, reach), &m| {
-            let reach = reach * self.chance(m);
+        margins.iter().enumerate().fold((1.0, 1.0), |(tokens, reach), (i, &m)| {
+            let reach = reach * self.chance(i, m);
             (tokens + reach, reach)
         })
     }
@@ -264,7 +267,7 @@ impl WidthPolicy {
         // The next token is taken to be about as certain as the last one and
         // to miss as many experts as the average token.
         let next_s = per_token + per_miss * self.mean_misses() + self.draft_s;
-        reach * self.chance(last) * time > tokens * next_s
+        reach * self.chance(margins.len(), last) * time > tokens * next_s
     }
 
     /// How many of the drafts with `margins` are worth verifying, at least one.
@@ -440,6 +443,17 @@ mod tests {
         // Tokens that cost as much as a whole round are not worth a guess.
         let dear = trained(1.0, 30.0, 0.0);
         assert!(!dear.go_on(&[5.0, 5.0], &[0.0; 3]));
+    }
+
+    #[test]
+    fn first_and_later_drafts_are_judged_apart() {
+        let mut p = WidthPolicy::default();
+        for _ in 0..200 {
+            p.record(&[2.5, 2.5], 1, 0.002, 0.02, 0.0);
+        }
+        assert!(p.chance(0, 2.5) > 0.95 && p.chance(1, 2.5) < 0.05);
+        assert_eq!(p.chance(1, 2.5), p.chance(4, 2.5));
+        assert_eq!(p.keep(&[2.5, 2.5], &[0.0; 3]), 1);
     }
 
     #[test]
