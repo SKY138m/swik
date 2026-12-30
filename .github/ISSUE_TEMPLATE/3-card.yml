@@ -1,0 +1,33 @@
+name: Graphics card result
+description: Tell us how swik runs on your card, working or not
+title: "Card result: "
+body:
+  - type: input
+    id: card
+    attributes:
+      label: Graphics card
+      placeholder: RX 9070 XT 16 GB
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: OS and ROCm or HIP SDK version
+      placeholder: Ubuntu 24.04, ROCm 7.2
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse HEAD`
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Command and full output
+      description: Include the lines with the speed (tok/s).
+      render: shell
+    validations:
+      required: true
