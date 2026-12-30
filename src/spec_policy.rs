@@ -51,9 +51,86 @@ pub fn find_in_files(
     })
 }
 
-/// Earlier text that followed the latest place where the last `key_len`
-/// tokens of `hist` + `drafts` stand, in the history or else in a file.  At
-/// least two tokens are returned.
+/// One copied continuation and the occurrence it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyDraft {
+    pub tokens: Vec<u32>,
+    pub source: CopySource,
+}
+
+/// Which matching occurrences of a key have produced accepted copies.  The
+/// extension picks the occurrence with the best accepted-token rate, using
+/// the number of uses and the accepted count as tie-breaks.
+#[derive(Clone, Debug, Default)]
+pub struct CopyAcceptance {
+    entries: Vec<CopyRecord>,
+}
+
+#[derive(Clone, Debug)]
+struct CopyRecord {
+    file: Option<usize>,
+    next: usize,
+    drafted: u64,
+    accepted: u64,
+    used: u64,
+}
+
+impl CopyAcceptance {
+    const MAX_ENTRIES: usize = 1024;
+
+    /// Note that `drafted` tokens were copied from `source`; `accepted` of
+    /// them were confirmed by the target.
+    pub fn record(&mut self, source: &CopySource, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let accepted = accepted.min(drafted) as u64;
+        let drafted = drafted as u64;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.file == source.file && e.next == source.range.start)
+        {
+            entry.drafted += drafted;
+            entry.accepted += accepted;
+            entry.used += 1;
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CopyRecord {
+            file: source.file,
+            next: source.range.start,
+            drafted,
+            accepted,
+            used: 1,
+        });
+    }
+
+    /// Prior accept rate, accepted count, and use count of an occurrence.
+    fn score(&self, file: Option<usize>, next: usize) -> (f64, u64, u64) {
+        match self
+            .entries
+            .iter()
+            .find(|e| e.file == file && e.next == next)
+        {
+            Some(e) => (
+                (e.accepted as f64 + 1.0) / (e.drafted as f64 + 2.0),
+                e.accepted,
+                e.used,
+            ),
+            None => (0.5, 0, 0),
+        }
+    }
+}
+
+/// Earlier text that followed the best matching occurrence of the last
+/// `key_len` tokens of `hist` + `drafts`.  The caller supplies the accepted
+/// copy length as `max`; among occurrences, the one with the best previous
+/// acceptance rate wins, then more accepted tokens, then more uses, then the
+/// history over files, then the latest position.  At least two tokens are
+/// returned.
 pub fn copy_after_drafts(
     hist: &[usize],
     files: &[Vec<usize>],
@@ -61,6 +138,30 @@ pub fn copy_after_drafts(
     key_len: usize,
     max: usize,
 ) -> Option<Vec<u32>> {
+    choose_copy_after_drafts(hist, files, drafts, key_len, max, None).map(|d| d.tokens)
+}
+
+/// Like [`copy_after_drafts`], using the measured acceptance of each
+/// occurrence and returning its source.
+pub fn copy_after_drafts_scored(
+    hist: &[usize],
+    files: &[Vec<usize>],
+    drafts: &[u32],
+    key_len: usize,
+    max: usize,
+    acceptance: &CopyAcceptance,
+) -> Option<CopyDraft> {
+    choose_copy_after_drafts(hist, files, drafts, key_len, max, Some(acceptance))
+}
+
+fn choose_copy_after_drafts(
+    hist: &[usize],
+    files: &[Vec<usize>],
+    drafts: &[u32],
+    key_len: usize,
+    max: usize,
+    acceptance: Option<&CopyAcceptance>,
+) -> Option<CopyDraft> {
     const MIN: usize = 2;
     if max < MIN || hist.len() + drafts.len() < key_len {
         return None;
@@ -72,33 +173,78 @@ pub fn copy_after_drafts(
             .iter()
             .map(|&t| t as usize),
     );
-    std::iter::once(hist)
-        .chain(files.iter().map(Vec::as_slice))
-        .find_map(|text| {
-            let next = (key_len..=text.len().checked_sub(MIN)?)
-                .rev()
-                .find(|&next| text[next - key_len..next] == key[..])?;
-            Some(&text[next..(next + max).min(text.len())])
-        })?
-        .iter()
-        .map(|&t| u32::try_from(t).ok())
-        .collect()
+    let mut best: Option<(f64, u64, u64, usize, usize, CopyDraft)> = None;
+    let texts = std::iter::once((None, hist))
+        .chain(files.iter().enumerate().map(|(i, f)| (Some(i), f.as_slice())));
+    for (file, text) in texts {
+        let Some(last) = text.len().checked_sub(MIN) else {
+            continue;
+        };
+        if last < key_len {
+            continue;
+        }
+        // The history, then lower-numbered files, win an exact score tie.
+        let source_rank =
+            file.map_or(usize::MAX, |i| usize::MAX.saturating_sub(1 + i));
+        for next in (key_len..=last).rev() {
+            if text[next - key_len..next] != key[..] {
+                continue;
+            }
+            let end = (next + max).min(text.len());
+            let tokens: Option<Vec<u32>> = text[next..end]
+                .iter()
+                .map(|&t| u32::try_from(t).ok())
+                .collect();
+            let Some(tokens) = tokens else {
+                continue;
+            };
+            let (rate, accepted, used) = acceptance
+                .map(|a| a.score(file, next))
+                .unwrap_or((0.5, 0, 0));
+            let source = CopySource {
+                file,
+                range: next..end,
+            };
+            let candidate = CopyDraft { tokens, source };
+            let better = match &best {
+                Some((b_rate, b_accepted, b_used, b_rank, b_next, _)) => {
+                    (rate, accepted, used, source_rank, next)
+                        > (*b_rate, *b_accepted, *b_used, *b_rank, *b_next)
+                }
+                None => true,
+            };
+            if better {
+                best = Some((rate, accepted, used, source_rank, next, candidate));
+            }
+        }
+    }
+    best.map(|(_, _, _, _, _, draft)| draft)
 }
 
 /// Rows of the output head that a draft step scores.  Token ids follow how
-/// common a token is, so the first half holds nearly all tokens of code; text
-/// that uses the other half gets the whole head.  A draft missing from the
-/// scored part only costs acceptance.
+/// common a token is, so the first rows hold nearly all tokens of code and
+/// prose.  Start with the smallest tier and escalate while more than 2% of the
+/// recent tokens lie outside the next tier.  A small amount of rare text keeps
+/// the cheap head; an empty history uses the whole head.  A draft missing from
+/// the scored part only costs acceptance.
 pub fn draft_head_rows(hist: &[usize], n_vocab: usize) -> usize {
-    const SHORT: usize = 131_072;
+    const TIERS: [usize; 3] = [32_768, 65_536, 131_072];
     const RECENT: usize = 256;
     let recent = &hist[hist.len().saturating_sub(RECENT)..];
-    let rare = recent.iter().filter(|&&t| t >= SHORT).count();
-    if recent.is_empty() || 50 * rare > recent.len() {
-        n_vocab
-    } else {
-        SHORT.min(n_vocab)
+    if recent.is_empty() {
+        return n_vocab;
     }
+    let outside = |tier| recent.iter().filter(|&&t| t >= tier).count();
+    if 50 * outside(TIERS[2]) > recent.len() {
+        return n_vocab;
+    }
+    if 50 * outside(TIERS[1]) > recent.len() {
+        return TIERS[2].min(n_vocab);
+    }
+    if 50 * outside(TIERS[0]) > recent.len() {
+        return TIERS[1].min(n_vocab);
+    }
+    TIERS[0].min(n_vocab)
 }
 
 /// Draft length of long copies: doubles while whole drafts are accepted and
@@ -142,10 +288,13 @@ impl CopyLength {
 /// expert cost.  Misses are those expected from the last use of a token.
 #[derive(Clone, Debug)]
 pub struct WidthPolicy {
-    /// (accepted, seen) per margin range, starting from a cautious guess: for
-    /// the first draft, made from a target hidden state, and for later ones,
-    /// made from the draft's own.
-    accept: [[(f64, f64); Self::EDGES.len() + 1]; 2],
+    /// (accepted, seen) per draft position and margin range, separated for
+    /// greedy and sampled verification.  A later draft is chained from the
+    /// draft's own hidden state, so its acceptance differs from position 0.
+    accept: [[[(f64, f64); Self::EDGES.len() + 1]; Self::POSITIONS]; 2],
+    /// pooled (accepted, seen) of positions 1 and later, used as the prior for
+    /// a position until it has enough observations of its own.
+    pooled: [[(f64, f64); Self::EDGES.len() + 1]; 2],
     /// Seconds per draft step.
     draft_s: f64,
     /// Decayed sums of 1, x, y, xx, xy, m, mm, xm, my for verify seconds y of
@@ -159,8 +308,15 @@ impl Default for WidthPolicy {
         const GUESS: [f64; WidthPolicy::EDGES.len() + 1] =
             [0.30, 0.42, 0.52, 0.60, 0.70, 0.80, 0.88, 0.94, 0.98];
         const WEIGHT: f64 = 8.0;
+        let guessed = GUESS.map(|p| (p * WEIGHT, WEIGHT));
+        let mut accept =
+            [[[(0.0, 0.0); Self::EDGES.len() + 1]; Self::POSITIONS]; 2];
+        for mode in &mut accept {
+            mode[0] = guessed;
+        }
         Self {
-            accept: [GUESS.map(|p| (p * WEIGHT, WEIGHT)); 2],
+            accept,
+            pooled: [guessed; 2],
             draft_s: 0.0,
             fit: [0.0; 9],
             rounds: 0,
@@ -171,6 +327,8 @@ impl Default for WidthPolicy {
 impl WidthPolicy {
     /// Upper bounds of the top-1/top-2 margin ranges.
     const EDGES: [f32; 8] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.5, 6.5, 9.0];
+    /// Draft positions with their own acceptance tables.
+    const POSITIONS: usize = 7;
     const DECAY: f64 = 0.98;
     /// Rounds measured before the cost estimate is used.
     const WARMUP: usize = 16;
@@ -180,22 +338,49 @@ impl WidthPolicy {
     }
 
     /// Chance that draft number `step` is accepted after all before it.
-    fn chance(&self, step: usize, margin: f32) -> f64 {
-        let (accepted, seen) = self.accept[step.min(1)][Self::range(margin)];
-        accepted / seen
+    fn chance(&self, step: usize, margin: f32, sampled: bool) -> f64 {
+        let mode = usize::from(sampled);
+        let range = Self::range(margin);
+        if step == 0 {
+            let (accepted, seen) = self.accept[mode][0][range];
+            return accepted / seen;
+        }
+        // Shrink a position's estimate toward the old pooled later-position
+        // table until that position has its own observations.
+        const POOL_WEIGHT: f64 = 8.0;
+        let (accepted, seen) =
+            self.accept[mode][step.min(Self::POSITIONS - 1)][range];
+        let (pool_accepted, pool_seen) = self.pooled[mode][range];
+        (accepted + POOL_WEIGHT * pool_accepted / pool_seen) / (seen + POOL_WEIGHT)
     }
 
     /// Record a round that verified the drafts with `margins`.  `step_s` is the
     /// time of one draft step.
-    pub fn record(&mut self, margins: &[f32], accepted: usize, step_s: f64, verify_s: f64, misses: f64) {
+    pub fn record(
+        &mut self,
+        margins: &[f32],
+        accepted: usize,
+        step_s: f64,
+        verify_s: f64,
+        misses: f64,
+        sampled: bool,
+    ) {
         if margins.is_empty() {
             return;
         }
         // Tokens after the first rejection were never judged.
         for (i, &m) in margins.iter().enumerate().take(accepted + 1) {
-            let cell = &mut self.accept[i.min(1)][Self::range(m)];
-            cell.0 = cell.0 * Self::DECAY + f64::from(u8::from(i < accepted));
+            let mode = usize::from(sampled);
+            let range = Self::range(m);
+            let accepted_now = f64::from(u8::from(i < accepted));
+            let cell = &mut self.accept[mode][i.min(Self::POSITIONS - 1)][range];
+            cell.0 = cell.0 * Self::DECAY + accepted_now;
             cell.1 = cell.1 * Self::DECAY + 1.0;
+            if i >= 1 {
+                let pooled = &mut self.pooled[mode][range];
+                pooled.0 = pooled.0 * Self::DECAY + accepted_now;
+                pooled.1 = pooled.1 * Self::DECAY + 1.0;
+            }
         }
         self.draft_s = if self.rounds == 0 {
             step_s
@@ -243,16 +428,16 @@ impl WidthPolicy {
 
     /// Expected tokens of a round that verifies the drafts with `margins`, and
     /// the chance that all of them are accepted.
-    fn expect(&self, margins: &[f32]) -> (f64, f64) {
+    fn expect(&self, margins: &[f32], sampled: bool) -> (f64, f64) {
         margins.iter().enumerate().fold((1.0, 1.0), |(tokens, reach), (i, &m)| {
-            let reach = reach * self.chance(i, m);
+            let reach = reach * self.chance(i, m, sampled);
             (tokens + reach, reach)
         })
     }
 
     /// Whether to draft another token after those with `margins`.  `misses`
     /// are the expected misses of the current token and of every draft.
-    pub fn go_on(&self, margins: &[f32], misses: &[f64]) -> bool {
+    pub fn go_on(&self, margins: &[f32], misses: &[f64], sampled: bool) -> bool {
         let Some(&last) = margins.last() else {
             return true;
         };
@@ -260,18 +445,18 @@ impl WidthPolicy {
             // Look a little past the fixed rule to measure longer rounds.
             return last >= if margins.len() == 1 { 1.5 } else { 2.0 };
         }
-        let (tokens, reach) = self.expect(margins);
+        let (tokens, reach) = self.expect(margins, sampled);
         let (fixed, per_token, per_miss) = self.verify_cost();
         let k = margins.len() as f64;
         let time = fixed + per_token * (1.0 + k) + per_miss * misses.iter().sum::<f64>() + self.draft_s * k;
         // The next token is taken to be about as certain as the last one and
         // to miss as many experts as the average token.
         let next_s = per_token + per_miss * self.mean_misses() + self.draft_s;
-        reach * self.chance(margins.len(), last) * time > tokens * next_s
+        reach * self.chance(margins.len(), last, sampled) * time > tokens * next_s
     }
 
     /// How many of the drafts with `margins` are worth verifying, at least one.
-    pub fn keep(&self, margins: &[f32], misses: &[f64]) -> usize {
+    pub fn keep(&self, margins: &[f32], misses: &[f64], sampled: bool) -> usize {
         let mut k = margins.len();
         if self.rounds < Self::WARMUP {
             return k;
@@ -279,7 +464,7 @@ impl WidthPolicy {
         let (fixed, per_token, per_miss) = self.verify_cost();
         let drafting = self.draft_s * k as f64;
         while k > 1 {
-            let (tokens, reach) = self.expect(&margins[..k]);
+            let (tokens, reach) = self.expect(&margins[..k], sampled);
             let time = fixed + drafting + per_token * k as f64 + per_miss * misses[..k].iter().sum::<f64>();
             let own = per_token + per_miss * misses.get(k).copied().unwrap_or(0.0);
             if reach * time >= (tokens - reach) * own {
@@ -403,15 +588,47 @@ mod tests {
     }
 
     #[test]
-    fn rare_tokens_bring_back_the_whole_head() {
-        let mut hist = vec![200_000; 10];
-        assert_eq!(draft_head_rows(&hist, 262_144), 262_144);
-        hist.extend([5; 256]);
+    fn head_rows_escalate_with_rare_tokens() {
+        let mut hist = vec![5usize; 256];
+        assert_eq!(draft_head_rows(&hist, 262_144), 32_768);
+        hist[..6].fill(40_000);
+        assert_eq!(draft_head_rows(&hist, 262_144), 65_536);
+        hist[..6].fill(70_000);
         assert_eq!(draft_head_rows(&hist, 262_144), 131_072);
-        assert_eq!(draft_head_rows(&hist, 1000), 1000);
-        hist.extend([140_000; 6]);
+        hist[..6].fill(140_000);
         assert_eq!(draft_head_rows(&hist, 262_144), 262_144);
+        // Less than 2% of the recent tokens outside a tier keep the cheaper
+        // head, and a small vocabulary clamps the chosen tier.
+        let mut few = vec![5usize; 256];
+        few[0] = 140_000;
+        assert_eq!(draft_head_rows(&few, 262_144), 32_768);
+        assert_eq!(draft_head_rows(&[5; 256], 1000), 1000);
         assert_eq!(draft_head_rows(&[], 262_144), 262_144);
+    }
+
+    #[test]
+    fn copies_choose_the_best_accepting_occurrence() {
+        let hist = [1usize, 2, 3, 4, 5, 10, 11, 1, 2, 3, 4, 5, 20, 21];
+        let drafts = [3u32, 4, 5];
+        let latest = CopySource {
+            file: None,
+            range: 12..14,
+        };
+        let earlier = CopySource {
+            file: None,
+            range: 5..7,
+        };
+        let mut acceptance = CopyAcceptance::default();
+        let first = copy_after_drafts_scored(&hist, &[], &drafts, 3, 2, &acceptance).unwrap();
+        assert_eq!(first.tokens, [20, 21]);
+        assert_eq!(first.source, latest);
+        acceptance.record(&earlier, 2, 2);
+        acceptance.record(&latest, 2, 1);
+        let chosen = copy_after_drafts_scored(&hist, &[], &drafts, 3, 2, &acceptance).unwrap();
+        assert_eq!(chosen.tokens, [10, 11]);
+        assert_eq!(chosen.source, earlier);
+        // The pure helper keeps the latest-occurrence default.
+        assert_eq!(copy_after_drafts(&hist, &[], &drafts, 3, 2), Some(vec![20, 21]));
     }
 
     /// Policy trained with rounds that cost `fixed` + `per` ms per token and
@@ -424,8 +641,8 @@ mod tests {
             let verify = |k: usize| (fixed + per * (1 + k) as f64 + miss * m) / 1e3;
             // Margin 5 is accepted 9 times in 10, margin 0.2 one time in 5.
             let ok = if i % 10 == 0 { 0 } else { k };
-            p.record(&vec![5.0; k], ok, 0.002, verify(k), m);
-            p.record(&[0.2], usize::from(i % 5 == 0), 0.002, verify(1), m);
+            p.record(&vec![5.0; k], ok, 0.002, verify(k), m, false);
+            p.record(&[0.2], usize::from(i % 5 == 0), 0.002, verify(1), m, false);
         }
         p
     }
@@ -435,25 +652,36 @@ mod tests {
         let cheap = trained(40.0, 3.0, 0.0);
         let (fixed, per, miss) = cheap.verify_cost();
         assert!((fixed - 0.040).abs() < 0.001 && (per - 0.003).abs() < 0.0005 && miss < 1e-5);
-        assert!(cheap.go_on(&[], &[]));
-        assert!(cheap.go_on(&[5.0; 5], &[0.0; 6]));
-        assert!(!cheap.go_on(&[0.2], &[0.0; 2]));
-        assert!(!cheap.go_on(&[5.0, 5.0, 0.2], &[0.0; 4]));
-        assert_eq!(cheap.keep(&[5.0; 3], &[0.0; 4]), 3);
+        assert!(cheap.go_on(&[], &[], false));
+        assert!(cheap.go_on(&[5.0; 5], &[0.0; 6], false));
+        assert!(!cheap.go_on(&[0.2], &[0.0; 2], false));
+        assert!(!cheap.go_on(&[5.0, 5.0, 0.2], &[0.0; 4], false));
+        assert_eq!(cheap.keep(&[5.0; 3], &[0.0; 4], false), 3);
         // Tokens that cost as much as a whole round are not worth a guess.
         let dear = trained(1.0, 30.0, 0.0);
-        assert!(!dear.go_on(&[5.0, 5.0], &[0.0; 3]));
+        assert!(!dear.go_on(&[5.0, 5.0], &[0.0; 3], false));
     }
 
     #[test]
-    fn first_and_later_drafts_are_judged_apart() {
+    fn draft_positions_and_sampling_modes_are_judged_apart() {
         let mut p = WidthPolicy::default();
         for _ in 0..200 {
-            p.record(&[2.5, 2.5], 1, 0.002, 0.02, 0.0);
+            p.record(&[2.5, 2.5], 1, 0.002, 0.02, 0.0, false);
         }
-        assert!(p.chance(0, 2.5) > 0.95 && p.chance(1, 2.5) < 0.05);
-        assert_eq!(p.chance(1, 2.5), p.chance(4, 2.5));
-        assert_eq!(p.keep(&[2.5, 2.5], &[0.0; 3]), 1);
+        assert!(p.chance(0, 2.5, false) > 0.95 && p.chance(1, 2.5, false) < 0.05);
+        // Positions 2..6 have no observations yet and shrink toward the
+        // pooled later-position estimate.
+        assert!(p.chance(2, 2.5, false) < 0.2);
+        assert_eq!(p.chance(2, 2.5, false), p.chance(6, 2.5, false));
+        assert!(p.chance(1, 2.5, true) > 0.6);
+        assert_eq!(p.keep(&[2.5, 2.5], &[0.0; 3], false), 1);
+        // Position 2 learns from its own accepted rounds while position 3,
+        // which was rejected in those rounds, stays low.
+        for _ in 0..200 {
+            p.record(&[2.5; 4], 3, 0.002, 0.02, 0.0, false);
+        }
+        assert!(p.chance(2, 2.5, false) > 0.8);
+        assert!(p.chance(3, 2.5, false) < 0.2);
     }
 
     #[test]
@@ -463,11 +691,11 @@ mod tests {
         assert!((fixed - 0.015).abs() < 0.001 && (per - 0.001).abs() < 0.0003);
         assert!((miss - 0.00015).abs() < 0.00002);
         // An uncertain last token is kept while its experts are there.
-        assert_eq!(p.keep(&[5.0, 0.2], &[0.0; 3]), 2);
-        assert_eq!(p.keep(&[5.0, 0.2], &[0.0, 0.0, 60.0]), 1);
-        assert_eq!(p.keep(&[5.0, 5.0], &[0.0, 0.0, 40.0]), 2);
-        assert_eq!(p.keep(&[0.2], &[0.0, 200.0]), 1);
-        assert_eq!(WidthPolicy::default().keep(&[0.2, 0.2], &[0.0; 3]), 2);
+        assert_eq!(p.keep(&[5.0, 0.2], &[0.0; 3], false), 2);
+        assert_eq!(p.keep(&[5.0, 0.2], &[0.0, 0.0, 60.0], false), 1);
+        assert_eq!(p.keep(&[5.0, 5.0], &[0.0, 0.0, 40.0], false), 2);
+        assert_eq!(p.keep(&[0.2], &[0.0, 200.0], false), 1);
+        assert_eq!(WidthPolicy::default().keep(&[0.2, 0.2], &[0.0; 3], false), 2);
     }
 
     #[test]

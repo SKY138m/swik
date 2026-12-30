@@ -26,7 +26,7 @@ use crate::nano_gpu::{
     NanoGpuModel, NanoNormed, NanoReadKind, NanoUpdate, NanoWrite, nano_embedding_row,
 };
 use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
-use crate::sampling::TokenSampler;
+use crate::sampling::{SampledDist, TokenSampler};
 use crate::shortlist::Shortlist;
 use crate::nano_chain::Chain;
 use crate::nano_mtp::NanoMtpModel;
@@ -1203,6 +1203,27 @@ impl NanoFullModel {
         match short.and_then(|s| s.row(row)) {
             Some(candidates) => sampler.sample_candidates(candidates),
             None => sampler.sample_logits(self.verify_logits(plan, row)?),
+        }
+    }
+
+    /// The filtered target distribution that [`Self::sample_verified`] would
+    /// draw from for `row`.
+    pub fn verify_distribution(
+        &self,
+        plan: &FullVerifyPlan,
+        row: usize,
+        sampler: &TokenSampler,
+    ) -> Result<SampledDist, String> {
+        let short = self
+            .verify_rt
+            .as_ref()
+            .filter(|rt| rt.short)
+            .and_then(|rt| rt.shortlist.as_ref());
+        match short.and_then(|s| s.row(row)) {
+            Some(candidates) => Ok(sampler
+                .distribution_candidates(candidates)
+                .unwrap_or_else(|| SampledDist::delta(0))),
+            None => sampler.distribution_logits(self.verify_logits(plan, row)?),
         }
     }
 

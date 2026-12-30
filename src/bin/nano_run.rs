@@ -27,7 +27,8 @@ use swik::nano::layout::NanoLayout;
 use swik::nano_full::{FullTimings, NanoFullModel};
 use swik::nano_mtp::{DEFAULT_MTP_EXPERTS, MtpLoadOptions, NanoMtpModel};
 use swik::nano_spec::{
-    mtp_top_ids, MtpSource, PromptHidden, SpecConfig, SpecSession,
+    mtp_top_ids, MtpSource, PromptHidden, SpecConfig, SpecModeStats, SpecSession,
+    AUTO_SPEC_WIDTH,
 };
 use swik::tokenizer::Tokenizer;
 use swik::warehouse::{
@@ -1282,6 +1283,26 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut mtp_report = serde_json::Value::Null;
     if let (Some(mtp), Some(session)) = (model.mtp.as_ref(), spec.as_ref()) {
         let s = &session.stats;
+        let mode_report = |m: &SpecModeStats| {
+            serde_json::json!({
+                "rounds": m.rounds,
+                "drafted": m.drafted,
+                "accepted": m.accepted,
+                "acceptance_rate": m.acceptance(),
+                "emitted": m.emitted,
+                "time_s": m.time_s,
+                "positions": (0..AUTO_SPEC_WIDTH)
+                    .filter(|&i| m.position_seen[i] > 0)
+                    .map(|i| serde_json::json!({
+                        "position": i,
+                        "seen": m.position_seen[i],
+                        "accepted": m.position_accepted[i],
+                        "acceptance_rate": m.position_accepted[i] as f64
+                            / m.position_seen[i].max(1) as f64,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        };
         let acceptance = if s.drafted > 0 {
             s.accepted as f64 / s.drafted as f64
         } else {
@@ -1369,6 +1390,22 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             mtp_time_s,
             mtp_round_tok_s
         );
+        for (name, mode) in [("greedy", &s.mtp_by_mode[0]), ("sampled", &s.mtp_by_mode[1])]
+        {
+            if mode.rounds > 0 {
+                println!(
+                    "[mtp] {name} rounds={} drafted={} accepted={} acceptance={:.4} confirmed_per_round={:.3} emitted={} round_time={:.3}s positions={}",
+                    mode.rounds,
+                    mode.drafted,
+                    mode.accepted,
+                    mode.acceptance(),
+                    mode.emitted as f64 / mode.rounds as f64,
+                    mode.emitted,
+                    mode.time_s,
+                    mode.position_summary()
+                );
+            }
+        }
         println!(
             "[mtp] resident_experts={} calls={} vram_bytes={} own_head_bytes={}",
             mtp.expert_ids.len(),
@@ -1443,6 +1480,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "auto_suffix_disable_rate_tok_s": s.auto_suffix_disable_rate_tok_s,
             "auto_suffix_disable_baseline_tok_s": s.auto_suffix_disable_baseline_tok_s,
             "suffix_baseline_tok_s": s.suffix_baseline_tok_s,
+            "greedy": mode_report(&s.mtp_by_mode[0]),
+            "sampled": mode_report(&s.mtp_by_mode[1]),
             "widths": (1..s.by_width.len()).map(|w| {
                 let ws = &s.by_width[w];
                 serde_json::json!({
