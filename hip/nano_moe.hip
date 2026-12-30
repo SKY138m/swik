@@ -1085,7 +1085,7 @@ __global__ void __launch_bounds__(256) nano_moe_zero_f32_kernel(
 
 constexpr int32_t kMaxVerifyTokens = 8;
 
-// Coalesced multi-token MoE router for 1..=8 verify tokens.
+// Coalesced multi-token MoE router for verify tokens, 1..=8 per launch.
 // Stage 1: tile `gate` [n_expert, n_embd] in 32x32 shared-memory tiles so
 // every token reuses the same weight load while keeping the exact scalar
 // j=0..n_embd-1 accumulation order of `nano_moe_router_logits_kernel`.
@@ -1431,16 +1431,13 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
         return;
     }
 
-    const uint32_t count_u = group_counts[group];
-    const int32_t count = (count_u > static_cast<uint32_t>(kMaxVerifyTokens))
-        ? kMaxVerifyTokens
-        : static_cast<int32_t>(count_u);
-    const uint32_t off = group_offsets[group];
+    const int32_t total = static_cast<int32_t>(group_counts[group]);
+    const uint32_t off0 = group_offsets[group];
     const uint64_t base = table[group_expert_ids[group]];
     if (base == 0) {
         if (lane == 0) {
-            for (int32_t c = 0; c < count; ++c) {
-                out[static_cast<size_t>(item_out_slot[off + c]) * rows + row] = 0.0f;
+            for (int32_t c = 0; c < total; ++c) {
+                out[static_cast<size_t>(item_out_slot[off0 + c]) * rows + row] = 0.0f;
             }
         }
         return;
@@ -1457,35 +1454,80 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
     const int32_t l = lane & 3;     // 0..3
     const int32_t q8_lane_off = 4 + lane * 8;
 
-    if (count == 1) {
-        const uint8_t* q8_row0 = q8_blocks +
-            static_cast<size_t>(item_q8_row[off]) * q8_row_stride;
-        const uint32_t out_slot0 = item_out_slot[off];
-        float acc0 = 0.0f;
-        for (int32_t ib = 0; ib < n_blocks; ++ib) {
-            const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
-            float d_w = 0.0f;
-            int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
-            nano_moe_decode_iq_block<QT, BLK_BYTES>(
-                b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
-            const uint8_t* q8_blk = q8_row0 +
-                static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
-            nano_moe_accum_q8k_block<QT>(
-                q8_blk, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc0);
+    // Batches wider than kMaxVerifyTokens take the weight row in several
+    // passes; each token's arithmetic does not depend on the pass.
+    for (int32_t first = 0; first < total; first += kMaxVerifyTokens) {
+        const int32_t count = (total - first < kMaxVerifyTokens)
+            ? (total - first)
+            : kMaxVerifyTokens;
+        const uint32_t off = off0 + static_cast<uint32_t>(first);
+        if (count == 1) {
+            const uint8_t* q8_row0 = q8_blocks +
+                static_cast<size_t>(item_q8_row[off]) * q8_row_stride;
+            const uint32_t out_slot0 = item_out_slot[off];
+            float acc0 = 0.0f;
+            for (int32_t ib = 0; ib < n_blocks; ++ib) {
+                const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
+                float d_w = 0.0f;
+                int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
+                nano_moe_decode_iq_block<QT, BLK_BYTES>(
+                    b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
+                const uint8_t* q8_blk = q8_row0 +
+                    static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
+                nano_moe_accum_q8k_block<QT>(
+                    q8_blk, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc0);
+            }
+            if (lane == 0) {
+                out[static_cast<size_t>(out_slot0) * rows + row] =
+                    nano_moe_finalize_iq_scale<QT>(acc0);
+            }
+            continue;
         }
-        if (lane == 0) {
-            out[static_cast<size_t>(out_slot0) * rows + row] =
-                nano_moe_finalize_iq_scale<QT>(acc0);
-        }
-        return;
-    }
 
-    if (count <= 4) {
-        const uint8_t* q8_p[4];
-        uint32_t out_slots[4];
-        float acc[4];
+        if (count <= 4) {
+            const uint8_t* q8_p[4];
+            uint32_t out_slots[4];
+            float acc[4];
+            #pragma unroll
+            for (int32_t c = 0; c < 4; ++c) {
+                const int32_t idx = (c < count) ? c : 0;
+                q8_p[c] = q8_blocks +
+                    static_cast<size_t>(item_q8_row[off + idx]) * q8_row_stride;
+                out_slots[c] = item_out_slot[off + idx];
+                acc[c] = 0.0f;
+            }
+            for (int32_t ib = 0; ib < n_blocks; ++ib) {
+                const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
+                float d_w = 0.0f;
+                int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
+                nano_moe_decode_iq_block<QT, BLK_BYTES>(
+                    b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
+                const size_t blk_off = static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
+                #pragma unroll
+                for (int32_t c = 0; c < 4; ++c) {
+                    if (c < count) {
+                        nano_moe_accum_q8k_block<QT>(
+                            q8_p[c] + blk_off, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc[c]);
+                    }
+                }
+            }
+            if (lane == 0) {
+                #pragma unroll
+                for (int32_t c = 0; c < 4; ++c) {
+                    if (c < count) {
+                        out[static_cast<size_t>(out_slots[c]) * rows + row] =
+                            nano_moe_finalize_iq_scale<QT>(acc[c]);
+                    }
+                }
+            }
+            continue;
+        }
+
+        const uint8_t* q8_p[kMaxVerifyTokens];
+        uint32_t out_slots[kMaxVerifyTokens];
+        float acc[kMaxVerifyTokens];
         #pragma unroll
-        for (int32_t c = 0; c < 4; ++c) {
+        for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
             const int32_t idx = (c < count) ? c : 0;
             q8_p[c] = q8_blocks +
                 static_cast<size_t>(item_q8_row[off + idx]) * q8_row_stride;
@@ -1500,7 +1542,7 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
                 b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
             const size_t blk_off = static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
             #pragma unroll
-            for (int32_t c = 0; c < 4; ++c) {
+            for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
                 if (c < count) {
                     nano_moe_accum_q8k_block<QT>(
                         q8_p[c] + blk_off, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc[c]);
@@ -1509,48 +1551,11 @@ __global__ void __launch_bounds__(256) nano_moe_expert_dot_grouped_kernel(
         }
         if (lane == 0) {
             #pragma unroll
-            for (int32_t c = 0; c < 4; ++c) {
+            for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
                 if (c < count) {
                     out[static_cast<size_t>(out_slots[c]) * rows + row] =
                         nano_moe_finalize_iq_scale<QT>(acc[c]);
                 }
-            }
-        }
-        return;
-    }
-
-    const uint8_t* q8_p[kMaxVerifyTokens];
-    uint32_t out_slots[kMaxVerifyTokens];
-    float acc[kMaxVerifyTokens];
-    #pragma unroll
-    for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
-        const int32_t idx = (c < count) ? c : 0;
-        q8_p[c] = q8_blocks +
-            static_cast<size_t>(item_q8_row[off + idx]) * q8_row_stride;
-        out_slots[c] = item_out_slot[off + idx];
-        acc[c] = 0.0f;
-    }
-    for (int32_t ib = 0; ib < n_blocks; ++ib) {
-        const uint8_t* b = row_ptr + static_cast<size_t>(ib) * static_cast<size_t>(BLK_BYTES);
-        float d_w = 0.0f;
-        int32_t w0 = 0, w1 = 0, ls = 1, delta_iq1m = 0;
-        nano_moe_decode_iq_block<QT, BLK_BYTES>(
-            b, ib32, l, s_u64_lut, s_u32_lut, d_w, w0, w1, ls, delta_iq1m);
-        const size_t blk_off = static_cast<size_t>(ib) * static_cast<size_t>(kQ8KBlockBytes);
-        #pragma unroll
-        for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
-            if (c < count) {
-                nano_moe_accum_q8k_block<QT>(
-                    q8_p[c] + blk_off, q8_lane_off, lane, d_w, w0, w1, ls, delta_iq1m, acc[c]);
-            }
-        }
-    }
-    if (lane == 0) {
-        #pragma unroll
-        for (int32_t c = 0; c < kMaxVerifyTokens; ++c) {
-            if (c < count) {
-                out[static_cast<size_t>(out_slots[c]) * rows + row] =
-                    nano_moe_finalize_iq_scale<QT>(acc[c]);
             }
         }
     }
@@ -2086,24 +2091,31 @@ int32_t my_hip_nano_moe_router_batch_fast_f32(
     if (x == nullptr || gate == nullptr || bias == nullptr ||
         scratch_sel == nullptr || scratch_prob == nullptr ||
         topk_probs == nullptr || topk_ids == nullptr ||
-        tokens <= 0 || tokens > kMaxVerifyTokens ||
+        tokens <= 0 ||
         n_embd <= 0 || n_expert <= 0 || n_expert > kMaxExperts ||
         used <= 0 || used > n_expert) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(
-        nano_moe_router_scores_tile_kernel,
-        dim3(static_cast<unsigned int>((n_expert + 31) / 32)),
-        dim3(256),
-        0,
-        s,
-        x, gate, bias, scratch_sel, scratch_prob,
-        tokens, n_embd, n_expert, bias_on_logits
-    );
-    const hipError_t e1 = hipGetLastError();
-    if (e1 != hipSuccess) {
-        return static_cast<int32_t>(e1);
+    for (int32_t first = 0; first < tokens; first += kMaxVerifyTokens) {
+        const int32_t part = (tokens - first < kMaxVerifyTokens)
+            ? (tokens - first)
+            : kMaxVerifyTokens;
+        const size_t score_off = static_cast<size_t>(first) * n_expert;
+        hipLaunchKernelGGL(
+            nano_moe_router_scores_tile_kernel,
+            dim3(static_cast<unsigned int>((n_expert + 31) / 32)),
+            dim3(256),
+            0,
+            s,
+            x + static_cast<size_t>(first) * n_embd, gate, bias,
+            scratch_sel + score_off, scratch_prob + score_off,
+            part, n_embd, n_expert, bias_on_logits
+        );
+        const hipError_t e1 = hipGetLastError();
+        if (e1 != hipSuccess) {
+            return static_cast<int32_t>(e1);
+        }
     }
     hipLaunchKernelGGL(
         nano_moe_router_topk_from_scores_kernel,

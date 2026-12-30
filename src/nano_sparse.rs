@@ -28,7 +28,9 @@ pub const SPARSE_VALUE_DIM: usize = 256;
 pub const SPARSE_INDEXER_DIM: usize = 128;
 
 struct SparseVerifyIdx {
+    /// Two halves used in turn.
     pinned: HostPinnedBuf,
+    second_half: bool,
     allowed_dev: DeviceBuf<i32>,
     nsel_dev: DeviceBuf<i32>,
 }
@@ -1073,15 +1075,19 @@ impl NanoSparseModel {
         if t > 1 {
             if cache.verify_idx.is_none() {
                 cache.verify_idx = Some(SparseVerifyIdx {
-                    pinned: HostPinnedBuf::alloc(32 * std::mem::size_of::<i32>(), false)?,
+                    pinned: HostPinnedBuf::alloc(64 * std::mem::size_of::<i32>(), false)?,
+                    second_half: false,
                     allowed_dev: DeviceBuf::<i32>::alloc(16)?,
                     nsel_dev: DeviceBuf::<i32>::alloc(16)?,
                 });
             }
             let vi = cache.verify_idx.as_mut().unwrap();
-            let buf = unsafe {
-                std::slice::from_raw_parts_mut(vi.pinned.as_mut_ptr() as *mut i32, 32)
+            // Two calls may be queued before the host waits for the stream.
+            vi.second_half = !vi.second_half;
+            let host = unsafe {
+                (vi.pinned.as_mut_ptr() as *mut i32).add(if vi.second_half { 32 } else { 0 })
             };
+            let buf = unsafe { std::slice::from_raw_parts_mut(host, 32) };
             let mut nsel = Vec::with_capacity(t);
             for i in 0..t {
                 let allowed = (first_pos + i + 1) as i32;
@@ -1094,13 +1100,13 @@ impl NanoSparseModel {
             let bytes = t * std::mem::size_of::<i32>();
             gpu::memcpy_h2d_async(
                 vi.allowed_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                vi.pinned.as_ptr() as *const std::ffi::c_void,
+                host as *const std::ffi::c_void,
                 bytes,
                 Some(stream),
             )?;
             gpu::memcpy_h2d_async(
                 vi.nsel_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                unsafe { (vi.pinned.as_ptr() as *const i32).add(16) } as *const std::ffi::c_void,
+                unsafe { host.add(16) } as *const std::ffi::c_void,
                 bytes,
                 Some(stream),
             )?;
@@ -1538,6 +1544,32 @@ impl NanoSparseModel {
     ) -> Result<DeviceBuf<f32>, String> {
         let all = self.forward_all(layer, x, t, cache, false, stream)?;
         Ok(all.update)
+    }
+
+    /// [`Self::forward`] for any number of tokens, in runs of at most 16.
+    /// Attention is causal, so the result equals one call.
+    pub fn forward_verify(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        const RUN: usize = 16;
+        if t <= RUN {
+            return self.forward(layer, x, t, cache, stream);
+        }
+        let e = self.cfg.n_embd;
+        let mut out = DeviceBuf::<f32>::alloc(t * e)?;
+        for first in (0..t).step_by(RUN) {
+            let n = RUN.min(t - first);
+            let mut part = DeviceBuf::<f32>::alloc(n * e)?;
+            gpu::memcpy_d2d(&mut part, 0, x, first * e, n * e, Some(stream))?;
+            let update = self.forward(layer, &part, n, cache, stream)?;
+            gpu::memcpy_d2d(&mut out, first * e, &update, 0, n * e, Some(stream))?;
+        }
+        Ok(out)
     }
 
     /// Run one sparse layer and retain its intermediate tensors for checks.

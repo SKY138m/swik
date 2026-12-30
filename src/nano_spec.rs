@@ -28,6 +28,7 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
+use crate::spec_opts::{CopyLength, SpecOptions};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -297,6 +298,8 @@ pub struct SpecConfig {
     pub suffix_min: usize,
     /// History tokens that must match before a suffix draft is used.
     pub suffix_key: usize,
+    /// Optional ideas, all off by default.
+    pub opts: SpecOptions,
     /// Print one line per round.
     pub debug: bool,
     /// Collect per-phase timings (adds device synchronization).
@@ -312,6 +315,7 @@ impl Default for SpecConfig {
             suffix_only: false,
             suffix_min: 0,
             suffix_key: 8,
+            opts: SpecOptions::default(),
             debug: false,
             timing: false,
         }
@@ -475,6 +479,8 @@ pub struct SpecSession {
     cfg: SpecConfig,
     pub stats: SpecStats,
     suffix: Option<SuffixDrafter>,
+    /// Present with `--mtp-long-copy`.
+    copy_len: Option<CopyLength>,
     /// Target hidden state that produced `current`.
     h_pending: Vec<f32>,
     slow_streak: u32,
@@ -527,6 +533,7 @@ impl SpecSession {
                 disabled: cfg.suffix_only,
                 ..Default::default()
             },
+            copy_len: (cfg.opts.long_copy > 0).then(|| CopyLength::new(cfg.opts.long_copy)),
             cfg,
             h_pending: last_hidden,
             slow_streak: 0,
@@ -545,7 +552,13 @@ impl SpecSession {
         }
     }
 
-    fn suffix_draft(&self, width: usize) -> Option<Vec<u32>> {
+    /// `width` is the round's MTP draft width and the shortest useful draft;
+    /// long copies may go on to `limit` tokens.
+    fn suffix_draft(&self, width: usize, limit: usize) -> Option<Vec<u32>> {
+        let max_len = match &self.copy_len {
+            Some(c) => c.get().clamp(width, limit.max(width)),
+            None => width,
+        };
         let min_len = match self.cfg.suffix_min {
             0 => width,
             n => n.min(width),
@@ -553,7 +566,7 @@ impl SpecSession {
         let draft = self
             .suffix
             .as_ref()?
-            .peek_long(width, min_len, self.cfg.suffix_key)?;
+            .peek_long(max_len, min_len, self.cfg.suffix_key)?;
         draft.into_iter().map(|t| u32::try_from(t).ok()).collect()
     }
 
@@ -592,7 +605,11 @@ impl SpecSession {
         let suffix_draft = if self.stats.disabled && !suffix_allowed {
             None
         } else {
-            self.suffix_draft(width)
+            let limit = match self.copy_len {
+                Some(_) => model.prepare_wide_verify(self.cfg.opts.long_copy + 1, stream)? - 1,
+                None => width,
+            };
+            self.suffix_draft(width, limit.min(remaining - 1))
         };
         if self.stats.disabled && suffix_draft.is_none() {
             let t0 = Instant::now();
@@ -735,7 +752,8 @@ impl SpecSession {
         let round_start = Instant::now();
         let start_cache = if use_mtp {
             let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-            mtp.trim_cache_for(width + 1, stream)?;
+            let entries = 1 + suffix_draft.as_ref().map_or(width, Vec::len);
+            mtp.trim_cache_for(entries, stream)?;
             mtp.cache_tokens()
         } else {
             0
@@ -805,6 +823,9 @@ impl SpecSession {
             suffix,
         };
         self.stats.record(&record);
+        if let (true, Some(c)) = (suffix, self.copy_len.as_mut()) {
+            c.update(record.width, accepted);
+        }
         if self.cfg.auto && self.stats.disabled {
             self.judge_suffix(&record);
         }

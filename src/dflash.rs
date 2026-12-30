@@ -978,7 +978,7 @@ impl SuffixDrafter {
         }
         let key = &self.hist[n - key_len..n];
         for pos in (key_len - 1..=max_pos).rev() {
-            if &self.hist[pos - key_len + 1..=pos] == key {
+            if &self.hist[pos + 1 - key_len..=pos] == key {
                 let end = (pos + 1 + max_draft).min(n - 1);
                 let len = end - (pos + 1);
                 if len >= min_draft {

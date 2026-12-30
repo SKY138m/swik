@@ -7,7 +7,7 @@
 //!
 //! Three drivers use the same kernels so their outputs are bitwise equal:
 //!   * decode: one token, state and conv updated in place;
-//!   * verify: 2..8 tokens applied to scratch state/conv, followed by a
+//!   * verify: 2..32 tokens applied to scratch state/conv, followed by a
 //!     `commit_prefix(k)` call that replays only the accepted prefix on the
 //!     real state;
 //!   * long batch: many tokens in one call, with state rows resident in
@@ -812,7 +812,7 @@ impl NanoGdpModel {
         self.long_batch_impl(layer, x, t, state, stream, true)
     }
 
-    /// Tentative 2..8-token verification.  Real state and conv stay untouched;
+    /// Tentative multi-token verification.  Real state and conv stay untouched;
     /// the tentative state/conv are owned by the returned plan.
     pub fn prepare_verify(
         &self,
@@ -823,8 +823,11 @@ impl NanoGdpModel {
         stream: &GpuStream,
     ) -> Result<GdpVerifyPlan, String> {
         let e = self.cfg.n_embd;
-        if t == 0 || t > 8 || x.len() < t * e {
-            return Err("GDP prepare_verify expects 1..8 tokens".into());
+        if t == 0 || t > crate::nano_full::VERIFY_LIMIT || x.len() < t * e {
+            return Err(format!(
+                "GDP prepare_verify expects 1..={} tokens, got {t}",
+                crate::nano_full::VERIFY_LIMIT
+            ));
         }
         let state_version = state.version;
         let proj = self.project_x(layer, x, t, false, stream)?;

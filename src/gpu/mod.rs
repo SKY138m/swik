@@ -3352,7 +3352,6 @@ pub fn nano_moe_router_batch_fast_f32(
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     if tokens == 0
-        || tokens > 8
         || n_embd == 0
         || n_expert == 0
         || n_expert > 512

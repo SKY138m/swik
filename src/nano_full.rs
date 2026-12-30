@@ -141,8 +141,10 @@ pub struct FullStep {
     pub timings: FullTimings,
 }
 
-/// Most tokens one speculative verification can take.
+/// Most tokens per verify batch unless a wider one was prepared.
 pub const VERIFY_MAX_TOKENS: usize = 8;
+/// Most tokens per verify batch after [`NanoFullModel::prepare_wide_verify`].
+pub const VERIFY_LIMIT: usize = 32;
 
 /// Tentative result of a verification batch.  The real GDP state and
 /// model position have not advanced yet; call [`NanoFullModel::commit_verify`]
@@ -238,6 +240,9 @@ pub struct NanoFullModel {
     next_idx_dev: DeviceBuf<i32>,
     /// Lazily-allocated verify-only scratch (`None` when MTP is off).
     verify_rt: Option<FullVerifyRuntime>,
+    /// Most tokens per verify batch, and whether raising it was tried.
+    verify_max: usize,
+    wide_verify_tried: bool,
     /// True when KV chunks are borrowed from the shared expert arena.
     kv_shared: bool,
     /// Last KV-chunk switch time and context end, for interval tok/s logging.
@@ -333,6 +338,8 @@ impl NanoFullModel {
             max_tokens,
             next_idx_dev,
             verify_rt: None,
+            verify_max: VERIFY_MAX_TOKENS,
+            wide_verify_tried: false,
             kv_shared: share_kv,
             kv_share_mark: None,
         })
@@ -1108,7 +1115,7 @@ impl NanoFullModel {
             return Err(format!("verify row {row} is outside {} rows", plan.tokens));
         }
         let n = self.cfg.n_vocab;
-        // SAFETY: the buffer holds VERIFY_MAX_TOKENS rows of `n` floats, and
+        // SAFETY: the buffer holds `verify_max` rows of `n` floats, and
         // the verification synchronized its copy before returning.
         Ok(unsafe {
             std::slice::from_raw_parts((host.as_ptr() as *const f32).add(row * n), n)
@@ -1127,6 +1134,28 @@ impl NanoFullModel {
         self.forward_verify_impl(tokens, false, timing, stream)
     }
 
+    /// Allow verify batches of up to `tokens` tokens (at most
+    /// [`VERIFY_LIMIT`]).  Returns the size now allowed: it stays at
+    /// [`VERIFY_MAX_TOKENS`] when VRAM has no room for the miss scratch.
+    pub fn prepare_wide_verify(
+        &mut self,
+        tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<usize, String> {
+        let want = tokens.clamp(VERIFY_MAX_TOKENS, VERIFY_LIMIT);
+        if want > self.verify_max && !self.wide_verify_tried {
+            self.wide_verify_tried = true;
+            stream.sync()?;
+            if self.moe.prepare_wide_verify(want, stream)? {
+                self.verify_rt = None;
+                self.verify_max = want;
+            } else {
+                eprintln!("[mtp] no VRAM for long verify batches; staying at {VERIFY_MAX_TOKENS} tokens");
+            }
+        }
+        Ok(self.verify_max)
+    }
+
     fn forward_verify_impl(
         &mut self,
         tokens: &[u32],
@@ -1135,9 +1164,10 @@ impl NanoFullModel {
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let n_tokens = tokens.len();
-        if n_tokens == 0 || n_tokens > VERIFY_MAX_TOKENS {
+        if n_tokens == 0 || n_tokens > self.verify_max {
             return Err(format!(
-                "forward_verify expects 1..={VERIFY_MAX_TOKENS} tokens, got {n_tokens}"
+                "forward_verify expects 1..={} tokens, got {n_tokens}",
+                self.verify_max
             ));
         }
         let cfg = self.cfg.clone();
@@ -1165,17 +1195,17 @@ impl NanoFullModel {
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
-                argmax_dev: DeviceBuf::<i32>::alloc(VERIFY_MAX_TOKENS)?,
+                argmax_dev: DeviceBuf::<i32>::alloc(self.verify_max)?,
                 streams_pinned: HostPinnedBuf::alloc(
-                    VERIFY_MAX_TOKENS * n_stream * n_embd * std::mem::size_of::<f32>(),
+                    self.verify_max * n_stream * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
                 hidden_pinned: HostPinnedBuf::alloc(
-                    VERIFY_MAX_TOKENS * n_embd * std::mem::size_of::<f32>(),
+                    self.verify_max * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
                 argmax_pinned: HostPinnedBuf::alloc(
-                    VERIFY_MAX_TOKENS * std::mem::size_of::<i32>(),
+                    self.verify_max * std::mem::size_of::<i32>(),
                     false,
                 )?,
                 logits_pinned: None,
@@ -1186,7 +1216,7 @@ impl NanoFullModel {
             let rt = self.verify_rt.as_mut().unwrap();
             if rt.logits_pinned.is_none() {
                 rt.logits_pinned = Some(HostPinnedBuf::alloc(
-                    VERIFY_MAX_TOKENS * cfg.n_vocab * std::mem::size_of::<f32>(),
+                    self.verify_max * cfg.n_vocab * std::mem::size_of::<f32>(),
                     false,
                 )?);
             }
@@ -1274,7 +1304,7 @@ impl NanoFullModel {
                         .kv
                         .layer_mut(il)
                         .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
-                    let update = sparse.forward(il, &attn_x, n_tokens, cache, stream)?;
+                    let update = sparse.forward_verify(il, &attn_x, n_tokens, cache, stream)?;
                     streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
                 }
                 if timing {

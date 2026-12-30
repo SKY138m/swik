@@ -13,6 +13,7 @@ use crate::server::engine::ServerEngine;
 use crate::server::fake::FakeChatBackend;
 use crate::server::http::HttpServer;
 use crate::server::template::ReasoningEffort;
+use crate::spec_opts::{SpecOptions, SPEC_USAGE};
 
 #[derive(Clone, Debug)]
 pub struct ServeArgs {
@@ -57,6 +58,7 @@ pub struct ServeArgs {
     pub mtp_suffix_min: usize,
     pub mtp_suffix_key: usize,
     pub mtp_debug: bool,
+    pub spec_opts: SpecOptions,
 }
 
 impl Default for ServeArgs {
@@ -102,12 +104,13 @@ impl Default for ServeArgs {
             mtp_suffix_min: 0,
             mtp_suffix_key: 8,
             mtp_debug: false,
+            spec_opts: SpecOptions::default(),
         }
     }
 }
 
-pub fn usage() -> &'static str {
-    "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
+pub fn usage() -> String {
+    let main = "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
      \n\
      Usage:\n\
        swik serve --model <path.gguf> [options]\n\
@@ -158,7 +161,8 @@ pub fn usage() -> &'static str {
        --mtp-suffix-only           Draft only with the CPU suffix drafter\n\
        --mtp-suffix-min <N>        Shortest suffix draft (default: 0 = the draft width)\n\
        --mtp-suffix-key <N>        Tokens that must match for a suffix draft (default: 8)\n\
-       --mtp-debug                 Print one line per draft round"
+       --mtp-debug                 Print one line per draft round";
+    format!("{main}\n\nDrafting ideas (all off by default):\n{SPEC_USAGE}")
 }
 
 pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
@@ -347,7 +351,11 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .ok_or_else(|| format!("invalid --mtp-suffix-key: {raw} (use 2..64)"))?;
             }
             "--mtp-debug" => cfg.mtp_debug = true,
-            other => return Err(format!("unknown argument for `swik serve`: {other}")),
+            other => {
+                if !cfg.spec_opts.take(other, &mut || next(&mut i, other))? {
+                    return Err(format!("unknown argument for `swik serve`: {other}"));
+                }
+            }
         }
         i += 1;
     }
@@ -428,6 +436,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                     suffix_only: cfg.mtp_suffix_only,
                     suffix_min: cfg.mtp_suffix_min,
                     suffix_key: cfg.mtp_suffix_key,
+                    opts: cfg.spec_opts.clone(),
                     debug: cfg.mtp_debug,
                     timing: false,
                 },
