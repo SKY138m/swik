@@ -3,8 +3,8 @@
 //!
 //! Usage: nano_kernel_check [timing runs per kernel]
 //!
-//! Everything must match bit for bit except `quant_gemv`, which adds the same
-//! block products in a different order.
+//! Everything must match bit for bit except `quant_gemv` and the router, which
+//! add the same products in a different order.
 
 use std::time::Instant;
 use swik::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf, nano_reference as old};
@@ -438,7 +438,7 @@ fn check_gdp(c: &mut Check, rng: &mut Rng) -> R<()> {
 }
 
 fn check_router(c: &mut Check, rng: &mut Rng) -> R<()> {
-    let (n_expert, used, tokens) = (512usize, 10usize, 4usize);
+    let (n_expert, used, tokens) = (512usize, 10usize, 8usize);
     let x_host = rng.f32s(tokens * EMBD, -2.0, 2.0);
     let x = c.dev(&x_host)?;
     let bias = c.dev(&rng.f32s(n_expert, -0.1, 0.1))?;
@@ -453,7 +453,8 @@ fn check_router(c: &mut Check, rng: &mut Rng) -> R<()> {
         if packed.is_bf16() != (name == "bf16") {
             return Err(format!("router gate {name}: wrong storage"));
         }
-        for m in [1, tokens] {
+        let mut one: Vec<f32> = Vec::new();
+        for m in [1, 2, 4, tokens] {
             let s = Some(&c.stream);
             let (mut ids, mut probs) = (Vec::new(), Vec::new());
             let mut t_old = 0.0;
@@ -480,10 +481,25 @@ fn check_router(c: &mut Check, rng: &mut Rng) -> R<()> {
             })?;
             let same_ids = i.to_vec(s)? == ids;
             let p = p.to_vec(s)?;
-            c.bits(&format!("router {name} m={m} probabilities"), &bytes(&probs), &bytes(&p));
+            c.close(&format!("router {name} m={m} probabilities"), &probs, &p, 1e-5);
             c.failed += !same_ids as usize;
             println!("{:4} router {name} m={m} experts", mark(same_ids));
             c.times(t_old, t_new);
+
+            // Decode and verify must agree on every bit.
+            one.clear();
+            for t in 0..m {
+                let s = Some(&c.stream);
+                let row = c.dev(&x_host[t * EMBD..(t + 1) * EMBD])?;
+                let mut scratch = gpu::RouterScratch::new(1, n_expert, s)?;
+                let mut p = DeviceBuf::<f32>::alloc(used)?;
+                let mut i = DeviceBuf::<u32>::alloc(used)?;
+                gpu::nano_router_f32(
+                    &row, &packed, &bias, &mut scratch, &mut p, &mut i, None, 1, used, false, s,
+                )?;
+                one.extend(p.to_vec(s)?);
+            }
+            c.bits(&format!("router {name} m={m} decode == verify"), &bytes(&one), &bytes(&p));
         }
     }
 

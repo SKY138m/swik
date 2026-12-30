@@ -530,7 +530,7 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
         let fused_ids_v = fused_topk_ids.to_vec(Some(stream))?;
         let fused_probs_v = fused_topk_probs.to_vec(Some(stream))?;
         let fused_ok = got_ids == fused_ids_v
-            && got_probs.iter().zip(&fused_probs_v).all(|(a, b)| a.to_bits() == b.to_bits());
+            && got_probs.iter().zip(&fused_probs_v).all(|(a, b)| (a - b).abs() <= 1e-6);
         let ids_ok = got_ids == want_ids;
         let probs_ok = got_probs
             .iter()
@@ -557,7 +557,7 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
     let mut cases = 0usize;
     let mut id_mismatch_cases = 0usize;
     let mut weight_bit_mismatch_cases = 0usize;
-    let mut fused_bit_mismatch_cases = 0usize;
+    let mut fused_mismatch_cases = 0usize;
     let mut id_mismatch_rows = 0usize;
     let mut max_weight_diff = 0.0f64;
     let mut max_weight_rel = 0.0f64;
@@ -630,9 +630,9 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
             let fused_ids = fused_topk_ids.to_vec(Some(stream))?;
             let fused_weights = fused_topk_probs.to_vec(Some(stream))?;
             let fused_ok = got_ids == fused_ids
-                && got_weights.iter().zip(&fused_weights).all(|(a, b)| a.to_bits() == b.to_bits());
+                && got_weights.iter().zip(&fused_weights).all(|(a, b)| (a - b).abs() <= 1e-6);
             if !fused_ok {
-                fused_bit_mismatch_cases += 1;
+                fused_mismatch_cases += 1;
             }
             cases += 1;
             if got_ids != want_topk {
@@ -668,12 +668,12 @@ fn run_router(stream: &GpuStream, model_path: &str, capture_root: &str) -> Resul
         }
     }
     println!(
-        "[router] {cases} (prompt,layer) cases: topk mismatches {id_mismatch_cases} cases / {id_mismatch_rows} rows; weight bitwise mismatches {weight_bit_mismatch_cases} cases; fused-router bit mismatches {fused_bit_mismatch_cases} cases; max |dw|={max_weight_diff:.3e} rel={max_weight_rel:.3e} ({:.2}s)",
+        "[router] {cases} (prompt,layer) cases: topk mismatches {id_mismatch_cases} cases / {id_mismatch_rows} rows; weight bitwise mismatches {weight_bit_mismatch_cases} cases; fused-router bit mismatches {fused_mismatch_cases} cases; max |dw|={max_weight_diff:.3e} rel={max_weight_rel:.3e} ({:.2}s)",
         t0.elapsed().as_secs_f64()
     );
-    if tie_failures > 0 || id_mismatch_cases > 0 || fused_bit_mismatch_cases > 0 {
+    if tie_failures > 0 || id_mismatch_cases > 0 || fused_mismatch_cases > 0 {
         return Err(format!(
-            "[router] FAIL: tie_failures={tie_failures}, topk_mismatch_cases={id_mismatch_cases}, fused_bit_mismatch_cases={fused_bit_mismatch_cases}"
+            "[router] FAIL: tie_failures={tie_failures}, topk_mismatch_cases={id_mismatch_cases}, fused_mismatch_cases={fused_mismatch_cases}"
         ));
     }
     println!("[router] PASS (top-k ids and order match all captures)");

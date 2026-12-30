@@ -1,13 +1,14 @@
 // MoE router: scores of all experts for 1..8 tokens and the top-k, one launch.
 //
-// Same result, bit for bit, as nano_moe_router_logits_kernel +
-// nano_moe_router_topk_kernel (decode) and nano_moe_router_scores_tile_kernel +
-// nano_moe_router_topk_from_scores_kernel (verify): every score is one
-// j = 0 .. n_embd-1 FMA chain.  That order fixes the lane count (one lane per
-// expert, 16 waves in all), so the only way to use the memory bus is to keep
-// many reads in flight per lane.  A lane holds a ring of 64-column groups and
-// asks for the next group before it needs it; the activations are broadcast
-// from a VGPR inside the FMA (DPP row_share), without LDS or barriers.
+// A workgroup owns 32 experts, one per lane, and splits the 3,072 columns over
+// its 8 waves.  A lane adds its 384 columns in four FMA chains (column mod 4),
+// so that no FMA waits for the one before it, and the 32 partial sums of a
+// score are added in a fixed order.  Token count and layout change nothing in
+// that order: decode and verify get the same bits.
+//
+// A lane holds a ring of 64-column groups and asks for the next group before
+// it needs it; the activations are broadcast from a VGPR inside the FMA (DPP
+// row_share), without LDS.
 //
 // The gate may be stored as bf16 when every weight is exactly a bf16 value;
 // the products are then the same with half the bytes read.
@@ -22,8 +23,11 @@ namespace {
 using namespace nano_wave;
 
 constexpr int kDim = 3072;
-constexpr int kCols = 64;               // columns per group
-constexpr int kGroups = kDim / kCols;   // 48
+constexpr int kWaves = 8;
+constexpr int kWaveCols = kDim / kWaves; // 384
+constexpr int kCols = 64;                // columns per group
+constexpr int kGroups = kWaveCols / kCols;
+constexpr int kChains = 4;
 constexpr int kMaxTokens = 8;
 constexpr int kMaxExperts = 512;
 constexpr int kLanes = 32;
@@ -88,12 +92,18 @@ struct Group {
     __device__ __forceinline__ void fetch(
         const uint8_t* gate_row, const float* const* xt, int group
     ) {
-        const uint4* p = reinterpret_cast<const uint4*>(gate_row) + group * kWords;
-#pragma unroll
-        for (int i = 0; i < kWords; ++i) g[i] = p[i];
         const int col4 = group * (kCols / 4) + (threadIdx.x & 15);
 #pragma unroll
         for (int t = 0; t < MT; ++t) x[t] = reinterpret_cast<const float4*>(xt[t])[col4];
+        const uint4* p = reinterpret_cast<const uint4*>(gate_row) + group * kWords;
+#pragma unroll
+        for (int i = 0; i < kWords; ++i) g[i] = p[i];
+#if defined(SB32_GFX12_ASM)
+        // Loads complete in order, so a wait for one is a wait for all before
+        // it.  Without this the compiler mixes the loads of the first groups,
+        // and the first use of a group waits for the whole ring.
+        asm volatile("" ::: "memory");
+#endif
     }
 
     template <int W>
@@ -104,19 +114,19 @@ struct Group {
 
     // Column C of every token.
     template <int C>
-    __device__ __forceinline__ void column(float* acc, float w) const {
+    __device__ __forceinline__ void column(float (*acc)[kChains], float w) const {
 #pragma unroll
         for (int t = 0; t < MT; ++t) {
             const float v = (C & 3) == 0 ? x[t].x : (C & 3) == 1 ? x[t].y
                           : (C & 3) == 2 ? x[t].z : x[t].w;
-            fma_share<C / 4>(acc[t], v, w);
+            fma_share<C / 4>(acc[t][C & 3], v, w);
         }
     }
 
     // bf16: the next word is expanded between the FMAs of the current one, so
     // no FMA waits for its weight.
     template <int W>
-    __device__ __forceinline__ void words(float* acc, float lo, float hi) const {
+    __device__ __forceinline__ void words(float (*acc)[kChains], float lo, float hi) const {
         if constexpr (2 * W + 2 < kCols) {
             const uint32_t w = word<W + 1>();
             const float next_lo = bf16_lo(w);
@@ -131,12 +141,12 @@ struct Group {
     }
 
     template <int C>
-    __device__ __forceinline__ void columns(float* acc) const {
+    __device__ __forceinline__ void columns(float (*acc)[kChains]) const {
         column<C>(acc, __uint_as_float(word<C>()));
         if constexpr (C + 1 < kCols) columns<C + 1>(acc);
     }
 
-    __device__ __forceinline__ void eat(float* acc) const {
+    __device__ __forceinline__ void eat(float (*acc)[kChains]) const {
         if constexpr (kBf16) {
             const uint32_t w = word<0>();
             words<0>(acc, bf16_lo(w), bf16_hi(w));
@@ -196,29 +206,45 @@ __device__ __forceinline__ void top_k(const RouterArgs& a, int token) {
     }
 }
 
+// Groups in flight per lane, as many as the registers hold.
+__host__ __device__ constexpr int ring_size(bool bf16, int mt) {
+    return bf16 ? (mt == 1 ? 6 : mt <= 4 ? 3 : 2) : (mt <= 2 ? 3 : 2);
+}
+
 template <bool kBf16, int MT>
-__global__ void __launch_bounds__(kLanes) nano_router_kernel(const RouterArgs a) {
-    constexpr int kRing = kBf16 ? 3 : 2;
-    static_assert(kGroups % 3 == 0 && kGroups % 2 == 0, "ring must divide the groups");
-    const int expert = blockIdx.x * kLanes + (threadIdx.x & 31);
+__global__ void __launch_bounds__(kLanes * kWaves) nano_router_kernel(const RouterArgs a) {
+    static_assert(MT <= kWaves);
+    constexpr int kRing = ring_size(kBf16, MT);
+    static_assert(kGroups % kRing == 0, "ring must divide the groups");
+    __shared__ float s_part[MT][kWaves][kLanes];
+    __shared__ int32_t s_last;
+    (void)s_last;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int expert = blockIdx.x * kLanes + lane;
     // Lanes past the last expert repeat it and store nothing.
     const int row = expert < a.n_expert ? expert : a.n_expert - 1;
     const uint8_t* gate_row = reinterpret_cast<const uint8_t*>(a.gate) +
-        static_cast<size_t>(row) * kDim * (kBf16 ? 2 : 4);
+        (static_cast<size_t>(row) * kDim + wave * kWaveCols) * (kBf16 ? 2 : 4);
     const float* xt[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
-        xt[t] = a.x + static_cast<size_t>(t < a.T ? t : a.T - 1) * kDim;
+        xt[t] = a.x + static_cast<size_t>(t < a.T ? t : a.T - 1) * kDim + wave * kWaveCols;
     }
+    const bool scores = wave < a.T; // this wave finishes token `wave`
 
+    const float bias = a.bias[row];
     Group<kBf16, MT> ring[kRing];
 #pragma unroll
     for (int s = 0; s < kRing; ++s) ring[s].fetch(gate_row, xt, s);
-    const float bias = a.bias[row];
 
-    float acc[MT];
+    float acc[MT][kChains];
 #pragma unroll
-    for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < MT; ++t) {
+#pragma unroll
+        for (int c = 0; c < kChains; ++c) acc[t][c] = 0.0f;
+    }
+#pragma unroll 1
     for (int i = kRing; i < kGroups; i += kRing) {
 #pragma unroll
         for (int s = 0; s < kRing; ++s) {
@@ -229,33 +255,52 @@ __global__ void __launch_bounds__(kLanes) nano_router_kernel(const RouterArgs a)
 #pragma unroll
     for (int s = 0; s < kRing; ++s) ring[s].eat(acc);
 
-    if (expert < a.n_expert) {
 #pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            if (t >= a.T) continue;
-            const float p = 1.0f / (1.0f + expf(-acc[t]));
-            const size_t at = static_cast<size_t>(t) * a.n_expert + expert;
+    for (int t = 0; t < MT; ++t) {
+        s_part[t][wave][lane] = (acc[t][0] + acc[t][1]) + (acc[t][2] + acc[t][3]);
+    }
+    lds_barrier();
+    if (scores) {
+        const float (*q)[kLanes] = s_part[MT == 1 ? 0 : wave];
+        const float logit = ((q[0][lane] + q[1][lane]) + (q[2][lane] + q[3][lane])) +
+                            ((q[4][lane] + q[5][lane]) + (q[6][lane] + q[7][lane]));
+        if (expert < a.n_expert) {
+            const float p = 1.0f / (1.0f + expf(-logit));
+            const size_t at = static_cast<size_t>(wave) * a.n_expert + expert;
             a.prob[at] = p;
-            a.sel[at] = (a.bias_on_logits ? acc[t] : p) + bias;
+            a.sel[at] = (a.bias_on_logits ? logit : p) + bias;
         }
+        __threadfence();
+    } else if (MT == 1) {
+        return;
     }
 
     // The workgroup that finishes last picks the experts.  Nobody waits, so
-    // this needs no forward-progress guarantee between workgroups.
-    const uint32_t groups = gridDim.x;
-    uint32_t before = 0u;
-    // The fences around the counter cover the stores and loads of every lane.
-    __threadfence();
-    if ((threadIdx.x & 31) == 0) {
-        before = __hip_atomic_fetch_add(a.done, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    // this needs no forward-progress guarantee between workgroups.  The fences
+    // before and after the counter cover the stores and loads of every lane.
+    const auto count = [&] {
+        uint32_t before = 0u;
+        if (lane == 0) {
+            before = __hip_atomic_fetch_add(a.done, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        return sb32::first_lane(before) + 1u == gridDim.x;
+    };
+    bool last;
+    if constexpr (MT == 1) {
+        last = count();
+    } else {
+        lds_barrier(); // every wave's scores are out
+        if (wave == 0) s_last = count();
+        lds_barrier();
+        last = s_last && scores;
     }
-    before = sb32::first_lane(before);
-    if (before + 1u != groups) return;
+    if (!last) return;
     __threadfence();
-    for (int t = 0; t < a.T; ++t) top_k(a, t);
+    top_k(a, wave);
     if (a.host_ids != nullptr) __threadfence_system();
-    if ((threadIdx.x & 31) == 0) {
-        __hip_atomic_store(a.done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    // Every workgroup has counted, so nobody reads this before the next launch.
+    if (threadIdx.x == 0) {
+        __hip_atomic_store(a.done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
 }
 
@@ -290,9 +335,11 @@ int32_t my_hip_nano_router_f32(
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid((n_expert + kLanes - 1) / kLanes), block(kLanes);
-    for (int32_t first = 0; first < tokens; first += kMaxTokens) {
-        const int32_t part = tokens - first < kMaxTokens ? tokens - first : kMaxTokens;
+    const dim3 grid((n_expert + kLanes - 1) / kLanes), block(kLanes * kWaves);
+    // Eight tokens beside an f32 gate do not fit the registers.
+    const int32_t most = gate_bf16 ? kMaxTokens : kMaxTokens / 2;
+    for (int32_t first = 0; first < tokens; first += most) {
+        const int32_t part = tokens - first < most ? tokens - first : most;
         const size_t scores = static_cast<size_t>(first) * n_expert;
         const size_t picks = static_cast<size_t>(first) * used;
         const RouterArgs a = {
@@ -308,7 +355,7 @@ int32_t my_hip_nano_router_f32(
         if (part == 1) { SWIK_ROUTER(1) }
         else if (part == 2) { SWIK_ROUTER(2) }
         else if (part <= 4) { SWIK_ROUTER(4) }
-        else { SWIK_ROUTER(8) }
+        else { hipLaunchKernelGGL((nano_router_kernel<true, 8>), grid, block, 0, s, a); }
 #undef SWIK_ROUTER
         const hipError_t e = hipGetLastError();
         if (e != hipSuccess) return static_cast<int32_t>(e);

@@ -791,7 +791,8 @@ fn check_grouped_moe(args: &[String]) -> Result<(), String> {
         }
     }
     println!("[grouped] router: id_diff={router_id_diff} prob_max_abs={router_prob_max:.6e}");
-    if router_id_diff != 0 || router_prob_max != 0.0 {
+    // The fused router adds the same products in another order.
+    if router_id_diff != 0 || router_prob_max > 1e-6 {
         return Err(format!(
             "nano_router_f32 mismatch: id_diff={router_id_diff} prob_max={router_prob_max}"
         ));

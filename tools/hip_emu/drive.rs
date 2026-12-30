@@ -73,7 +73,7 @@ fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, out_path, mode] = &args[..] else {
-        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap|sparse".into());
+        return Err("usage: hip_emu_drive MODEL OUT decode|prompt|graph|overlap|sparse|verify".into());
     };
     let stream = GpuStream::new()?;
     let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
@@ -100,7 +100,24 @@ fn main() -> Result<(), String> {
         last = total;
     };
 
-    if mode == "sparse" {
+    if mode == "verify" {
+        // Every verify row must have the bits of the same token decoded alone.
+        for tokens in [&[9u32, 8, 7][..], &[1, 2], &[100, 101, 102, 103, 104, 105]] {
+            let mut plan = m.forward_verify(tokens, &stream)?;
+            let (logits, hidden) = (plan.logits.clone(), plan.hidden.clone());
+            m.commit_verify(&mut plan, 0, &stream)?;
+            let mut same = true;
+            for (i, &token) in tokens.iter().enumerate() {
+                let s = m.forward_token_hidden(token, true, true, false, &stream)?;
+                let (l, h) = (s.logits.ok_or("no logits")?, s.hidden.ok_or("no hidden state")?);
+                same &= l[..] == logits[i * l.len()..(i + 1) * l.len()];
+                same &= h[..] == hidden[i * h.len()..(i + 1) * h.len()];
+                out.extend(l);
+            }
+            let result = if same { "same bits" } else { "DIFFERENT" };
+            println!("verify of {} and decode: {result}", tokens.len());
+        }
+    } else if mode == "sparse" {
         out = sparse(&m, &stream)?;
     } else if mode != "prompt" {
         let mut decode = |m: &mut NanoFullModel, token: u32| -> Result<(), String> {

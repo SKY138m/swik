@@ -15,10 +15,18 @@ It writes a random 7-layer model (GDP, sparse, MoE, dense and no-FFN layers,
 32 experts, real widths), builds both revisions with `hipcc` from this folder,
 and runs decode, verify + commit, a 34-token prompt, decode with captured expert
 graphs, and decode with 60% of the missed experts on the CPU through
-`NanoFullModel`. Every logit and hidden value must be equal. Then
+`NanoFullModel`. It also runs one sparse layer past 2,048 cached tokens, and
+checks that every verify row has the bits of the same token decoded alone.
+Every logit and hidden value must be equal. Then
 `nano_kernel_check` of the new revision compares single kernels with the ones
 they replaced. If the old revision has no `quant_gemv.hip`, it gets the new one,
-because that kernel alone rounds differently (see the note in `compare.sh`).
+because that kernel rounds differently (see the note in `compare.sh`).
+
+The router adds its products in another order since "Split the router over 128
+waves". Across that commit nothing is bit-equal and the script prints the
+largest difference instead; compare the revisions before it and after it
+separately. A difference in a router weight of 1e-7 can move a value across a
+rounding step of Q8_1, so a few tokens differ by up to about 0.5%.
 
 ## How it works
 
