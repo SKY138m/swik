@@ -433,6 +433,20 @@ impl GpuQuantMatrix {
         self.matmul_prefill(x, y, m, w_f16_scratch, Some(stream))
     }
 
+    fn part<'a>(&'a self, y: &'a mut DeviceBuf<f32>) -> gpu::GemvPart<'a> {
+        gpu::GemvPart { w: &self.data, ggml_type: self.exec_type, n: self.rows, y }
+    }
+
+    /// `matmul_q8_1` with the kernel of the decode graph; same bits.
+    fn decode_gemv(
+        &self,
+        x_q8_1: &DeviceBuf<u8>,
+        y: &mut DeviceBuf<f32>,
+        stream: Option<&GpuStream>,
+    ) -> Result<(), String> {
+        gpu::glimmer_gemv_q8_1_f32(x_q8_1, &mut [self.part(y)], false, self.cols, stream)
+    }
+
     fn matmul_q8_1(
         &self,
         x_q8_1: &DeviceBuf<u8>,
@@ -736,12 +750,15 @@ impl<'a> GlimmerGpuModel<'a> {
             for il in 0..n_layer {
                 let layer = &self.layers[il];
 
-                gpu::glimmer_gemv_qkvg_q8_1_f32(
+                gpu::glimmer_gemv_q8_1_f32(
                     &state.work.q8_1_buf,
-                    &layer.attn_q.data, layer.attn_q.exec_type, layer.attn_q.rows, &mut state.work.q,
-                    &layer.attn_k.data, layer.attn_k.exec_type, layer.attn_k.rows, &mut state.work.k,
-                    &layer.attn_v.data, layer.attn_v.exec_type, layer.attn_v.rows, &mut state.work.v,
-                    &layer.attn_gate.data, layer.attn_gate.exec_type, layer.attn_gate.rows, &mut state.work.attn_gate,
+                    &mut [
+                        layer.attn_q.part(&mut state.work.q),
+                        layer.attn_k.part(&mut state.work.k),
+                        layer.attn_v.part(&mut state.work.v),
+                        layer.attn_gate.part(&mut state.work.attn_gate),
+                    ],
+                    true,
                     n_embd,
                     s,
                 )?;
@@ -778,7 +795,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     swa,
                     s,
                 )?;
-                layer.attn_output.matmul_q8_1(&state.work.q8_1_buf, &mut state.work.op_out, s)?;
+                layer.attn_output.decode_gemv(&state.work.q8_1_buf, &mut state.work.op_out, s)?;
 
                 // Fused post_attention_norm(1e-8) + residual_add + ffn_norm(1e-5) + Q8_1
                 gpu::post_norm_add_rms_norm_eps_q8_1_f32(
@@ -793,17 +810,15 @@ impl<'a> GlimmerGpuModel<'a> {
                     s,
                 )?;
 
-                gpu::glimmer_gemv_ffn_swiglu_q8_1_f32(
+                gpu::glimmer_gemv_q8_1_f32(
                     &state.work.q8_1_buf,
-                    &layer.ffn_gate.data, layer.ffn_gate.exec_type,
-                    &layer.ffn_up.data, layer.ffn_up.exec_type,
-                    &mut state.work.ffn_gate,
-                    &mut state.work.q8_1_ffn_buf,
-                    n_ff,
+                    &mut [layer.ffn_gate.part(&mut state.work.ffn_gate), layer.ffn_up.part(&mut state.work.ffn_up)],
+                    false,
                     n_embd,
                     s,
                 )?;
-                layer.ffn_down.matmul_q8_1(&state.work.q8_1_ffn_buf, &mut state.work.op_out, s)?;
+                gpu::swiglu_q8_1_f32(&state.work.ffn_gate, &state.work.ffn_up, &mut state.work.q8_1_ffn_buf, n_ff, s)?;
+                layer.ffn_down.decode_gemv(&state.work.q8_1_ffn_buf, &mut state.work.op_out, s)?;
 
                 // Fused post_ffw_norm(1e-8) + residual_add + next_layer attn_norm / output_norm(1e-5) + Q8_1
                 let next_norm = if il + 1 < n_layer {
@@ -824,7 +839,7 @@ impl<'a> GlimmerGpuModel<'a> {
                 )?;
             }
 
-            self.output_weight.matmul_q8_1(&state.work.q8_1_buf, &mut state.work.logits, s)?;
+            self.output_weight.decode_gemv(&state.work.q8_1_buf, &mut state.work.logits, s)?;
             // softcap * tanh(x * scale / softcap) is strictly monotonic, so argmax(logits) is identical!
             gpu::argmax_f32(&state.work.logits, &mut state.work.next_token_idx, s)?;
 

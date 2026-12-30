@@ -32,6 +32,7 @@ fn build_hip() {
         "hip/nano_prompt.hip",
         "hip/nano_mtp.hip",
         "hip/quant_wmma16.hip",
+        "hip/glimmer_decode.hip",
         "hip/rms_norm.hip",
         "hip/rope.hip",
         "hip/shortconv.hip",
@@ -48,6 +49,7 @@ fn build_hip() {
     println!("cargo:rerun-if-changed=hip/nano_expert.h");
     println!("cargo:rerun-if-changed=hip/quant_gemv.h");
     println!("cargo:rerun-if-changed=hip/launch.h");
+    println!("cargo:rerun-if-changed=hip/glimmer_rows.h");
     println!("cargo:rerun-if-env-changed=HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");
     println!("cargo:rerun-if-env-changed=HIPCC");

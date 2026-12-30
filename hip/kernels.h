@@ -299,27 +299,23 @@ int32_t my_hip_matmul_quant_q8_1_kv_q8_0_f32(
     void*          stream
 );
 
-/// Single-launch fused Q + K + V + Gate GEMV (mixed quant types).
-int32_t my_hip_glimmer_gemv_qkvg_q8_1_f32(
-    const uint8_t* x_q8_1,
-    const uint8_t* wq, int32_t qt_q, int32_t n_q, float* yq,
-    const uint8_t* wk, int32_t qt_k, int32_t n_k, float* yk,
-    const uint8_t* wv, int32_t qt_v, int32_t n_v, float* yv,
-    const uint8_t* wg, int32_t qt_g, int32_t n_g, float* yg,
-    int32_t        k,
-    void*          stream
-);
+/// One matrix of my_hip_glimmer_gemv_q8_1_f32: y[n] = w[n, k] * x[k].
+typedef struct {
+    const uint8_t* w;
+    float*         y;
+    int32_t        qt;
+    int32_t        n;
+} SwikGemvPart;
 
-/// Single-launch (homo) or 2-launch (mixed) specialized FFN Gate + Up + SwiGLU -> Q8_1.
-int32_t my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
-    const uint8_t* x_q8_1,
-    const uint8_t* w_gate, int32_t qt_gate,
-    const uint8_t* w_up,   int32_t qt_up,
-    float*         gate_tmp_f32,
-    uint8_t*       out_q8_1,
-    int32_t        n_ff,
-    int32_t        k,
-    void*          stream
+/// Up to four matrices times the same Q8_1 activations, in one launch.
+/// lanes8 picks the lane layout of Q4_K and IQ4_XS, which decides the last bits.
+int32_t my_hip_glimmer_gemv_q8_1_f32(
+    const uint8_t*      x_q8_1,
+    const SwikGemvPart* parts,
+    int32_t             count,
+    int32_t             lanes8,
+    int32_t             k,
+    void*               stream
 );
 
 /// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.

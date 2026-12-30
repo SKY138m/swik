@@ -4,6 +4,15 @@
 
 use std::ffi::{c_char, c_void};
 
+/// One matrix of `my_hip_glimmer_gemv_q8_1_f32`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+pub struct SwikGemvPart {
+    pub w: *const u8,
+    pub y: *mut f32,
+    pub qt: i32,
+    pub n: i32,
+}
+
 unsafe extern "C" {
     pub fn my_hip_error_string(err: i32) -> *const c_char;
 
@@ -296,23 +305,11 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_glimmer_gemv_qkvg_q8_1_f32(
+    pub fn my_hip_glimmer_gemv_q8_1_f32(
         x_q8_1: *const u8,
-        wq: *const u8, qt_q: i32, n_q: i32, yq: *mut f32,
-        wk: *const u8, qt_k: i32, n_k: i32, yk: *mut f32,
-        wv: *const u8, qt_v: i32, n_v: i32, yv: *mut f32,
-        wg: *const u8, qt_g: i32, n_g: i32, yg: *mut f32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
-        x_q8_1: *const u8,
-        w_gate: *const u8, qt_gate: i32,
-        w_up: *const u8, qt_up: i32,
-        gate_tmp_f32: *mut f32,
-        out_q8_1: *mut u8,
-        n_ff: i32,
+        parts: *const SwikGemvPart,
+        count: i32,
+        lanes8: i32,
         k: i32,
         stream: *mut c_void,
     ) -> i32;

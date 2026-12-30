@@ -1437,59 +1437,49 @@ pub fn matmul_quant_q8_1_kv_q8_0_f32(
     )
 }
 
-/// Single-launch fused Q + K + V + Gate GEMV (mixed quant types).
-#[allow(clippy::too_many_arguments)]
-pub fn glimmer_gemv_qkvg_q8_1_f32(
-    x_q8_1: &DeviceBuf<u8>,
-    wq: &DeviceBuf<u8>, qt_q: u32, n_q: usize, yq: &mut DeviceBuf<f32>,
-    wk: &DeviceBuf<u8>, qt_k: u32, n_k: usize, yk: &mut DeviceBuf<f32>,
-    wv: &DeviceBuf<u8>, qt_v: u32, n_v: usize, yv: &mut DeviceBuf<f32>,
-    wg: &DeviceBuf<u8>, qt_g: u32, n_g: usize, yg: &mut DeviceBuf<f32>,
-    k: usize,
-    stream: Option<&GpuStream>,
-) -> Result<(), String> {
-    check_hip(
-        unsafe {
-            ffi::my_hip_glimmer_gemv_qkvg_q8_1_f32(
-                x_q8_1.as_ptr(),
-                wq.as_ptr(), qt_q as i32, n_q as i32, yq.as_mut_ptr(),
-                wk.as_ptr(), qt_k as i32, n_k as i32, yk.as_mut_ptr(),
-                wv.as_ptr(), qt_v as i32, n_v as i32, yv.as_mut_ptr(),
-                wg.as_ptr(), qt_g as i32, n_g as i32, yg.as_mut_ptr(),
-                k as i32,
-                stream_ptr(stream),
-            )
-        },
-        "glimmer_gemv_qkvg_q8_1_f32",
-    )
+/// One matrix of [`glimmer_gemv_q8_1_f32`]: `y[n] = w[n, k] * x[k]`.
+pub struct GemvPart<'a> {
+    pub w: &'a DeviceBuf<u8>,
+    pub ggml_type: u32,
+    pub n: usize,
+    pub y: &'a mut DeviceBuf<f32>,
 }
 
-/// Specialized FFN Gate + Up + SwiGLU -> Q8_1 (1 launch when homo, 2 launches when mixed).
-#[allow(clippy::too_many_arguments)]
-pub fn glimmer_gemv_ffn_swiglu_q8_1_f32(
+/// Up to four matrices times the same Q8_1 activations, in one launch.
+/// `lanes8` picks the lane layout of Q4_K and IQ4_XS, which decides the last bits.
+pub fn glimmer_gemv_q8_1_f32(
     x_q8_1: &DeviceBuf<u8>,
-    w_gate: &DeviceBuf<u8>, qt_gate: u32,
-    w_up: &DeviceBuf<u8>, qt_up: u32,
-    gate_tmp_f32: &mut DeviceBuf<f32>,
-    out_q8_1: &mut DeviceBuf<u8>,
-    n_ff: usize,
+    parts: &mut [GemvPart<'_>],
+    lanes8: bool,
     k: usize,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
+    if x_q8_1.len() < (k / 32) * 40 || parts.iter().any(|p| p.y.len() < p.n) {
+        return Err("glimmer_gemv_q8_1_f32 buffer size mismatch".into());
+    }
+    let raw = parts
+        .iter_mut()
+        .map(|p| {
+            Ok(ffi::SwikGemvPart {
+                w: p.w.as_ptr(),
+                y: p.y.as_mut_ptr(),
+                qt: p.ggml_type as i32,
+                n: i32::try_from(p.n).map_err(|_| "n overflow")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     check_hip(
         unsafe {
-            ffi::my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
+            ffi::my_hip_glimmer_gemv_q8_1_f32(
                 x_q8_1.as_ptr(),
-                w_gate.as_ptr(), qt_gate as i32,
-                w_up.as_ptr(), qt_up as i32,
-                gate_tmp_f32.as_mut_ptr(),
-                out_q8_1.as_mut_ptr(),
-                n_ff as i32,
-                k as i32,
+                raw.as_ptr(),
+                raw.len() as i32,
+                lanes8 as i32,
+                i32::try_from(k).map_err(|_| "k overflow")?,
                 stream_ptr(stream),
             )
         },
-        "glimmer_gemv_ffn_swiglu_q8_1_f32",
+        "glimmer_gemv_q8_1_f32",
     )
 }
 
