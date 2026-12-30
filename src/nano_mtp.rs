@@ -189,7 +189,7 @@ pub struct NanoMtpModel {
     indexer_scale: f32,
     cache: SparseKvLayerCache,
     // MoE
-    gate: DeviceBuf<f32>,
+    gate: gpu::RouterGate,
     bias: DeviceBuf<f32>,
     latent_down: GpuQuantMatrix,
     latent_up: GpuQuantMatrix,
@@ -214,8 +214,7 @@ pub struct NanoMtpModel {
     concat_dev: DeviceBuf<f32>,
     concat_done: GpuEvent,
     concat_pending: bool,
-    router_logits_dev: DeviceBuf<f32>,
-    router_probs_dev: DeviceBuf<f32>,
+    router_scratch: gpu::RouterScratch,
     topk_probs_dev: DeviceBuf<f32>,
     topk_ids_dev: DeviceBuf<u32>,
     topk_probs_pinned: HostPinnedBuf,
@@ -590,7 +589,7 @@ impl NanoMtpModel {
             (ids, gate, bias)
         };
         let n_expert_router = gate_rows.len() / e;
-        let gate = gpu::upload_slice_pinned(&gate_rows, Some(stream))?;
+        let gate = gpu::RouterGate::upload(&gate_rows, n_expert_router, e, Some(stream))?;
         let bias = gpu::upload_slice_pinned(&bias_rows, Some(stream))?;
 
         let resident_slots = if options.calibration {
@@ -673,8 +672,7 @@ impl NanoMtpModel {
         let concat_pinned = HostPinnedBuf::alloc(2 * e * 4, false)?;
         let concat_dev = DeviceBuf::<f32>::alloc(2 * e)?;
         let concat_done = GpuEvent::new()?;
-        let router_logits_dev = DeviceBuf::<f32>::alloc(n_expert_router)?;
-        let router_probs_dev = DeviceBuf::<f32>::alloc(n_expert_router)?;
+        let router_scratch = gpu::RouterScratch::new(1, n_expert_router, Some(stream))?;
         let topk_probs_dev = DeviceBuf::<f32>::alloc(used)?;
         let topk_ids_dev = DeviceBuf::<u32>::alloc(used)?;
         let topk_probs_pinned = HostPinnedBuf::alloc(used * 4, false)?;
@@ -745,8 +743,7 @@ impl NanoMtpModel {
             concat_dev,
             concat_done,
             concat_pending: false,
-            router_logits_dev,
-            router_probs_dev,
+            router_scratch,
             topk_probs_dev,
             topk_ids_dev,
             topk_probs_pinned,
@@ -796,7 +793,7 @@ impl NanoMtpModel {
             self.idx_k_norm_b.len(),
             self.idx_q_norm_w.len(),
             self.idx_q_norm_b.len(),
-            self.gate.len(),
+            self.gate.vram_bytes() / 4,
             self.bias.len(),
             self.routed_norm.len(),
         ]
@@ -1242,16 +1239,15 @@ impl NanoMtpModel {
         let ffn_in = gpu_rms_norm(&residual, &self.ffn_norm, e, cfg.rms_eps, stream)?;
         let routed_in = gpu_rms_norm(&x_dev, &self.ffn_pre_exp_norm, e, cfg.rms_eps, stream)?;
 
-        gpu::nano_moe_router_split_f32(
+        gpu::nano_router_f32(
             &routed_in,
             &self.gate,
             &self.bias,
-            &mut self.router_logits_dev,
-            &mut self.router_probs_dev,
+            &mut self.router_scratch,
             &mut self.topk_probs_dev,
             &mut self.topk_ids_dev,
-            e,
-            self.n_expert_router,
+            None,
+            1,
             used,
             cfg.router_bias_on_logits,
             Some(stream),
@@ -1548,16 +1544,15 @@ impl NanoMtpModel {
         let ffn_in = gpu_rms_norm(&residual, &self.ffn_norm, e, cfg.rms_eps, stream)?;
         let routed_in = gpu_rms_norm(&x_dev, &self.ffn_pre_exp_norm, e, cfg.rms_eps, stream)?;
 
-        gpu::nano_moe_router_split_f32(
+        gpu::nano_router_f32(
             &routed_in,
             &self.gate,
             &self.bias,
-            &mut self.router_logits_dev,
-            &mut self.router_probs_dev,
+            &mut self.router_scratch,
             &mut self.topk_probs_dev,
             &mut self.topk_ids_dev,
-            e,
-            self.n_expert_router,
+            None,
+            1,
             used,
             cfg.router_bias_on_logits,
             Some(stream),

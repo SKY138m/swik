@@ -11,6 +11,8 @@
 //!      and converts any non-zero HIP error code into a readable `Err(String)`.
 
 mod ffi;
+mod nano_fused;
+pub use nano_fused::*;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -2068,7 +2070,7 @@ pub fn matmul_quant_q8_1_batch_consistent_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_matmul_quant_q8_1_batch_consistent_f32(
+            ffi::my_hip_quant_gemv_f32(
                 x_q8_1.as_ptr(),
                 w.as_ptr(),
                 y.as_mut_ptr(),
@@ -3014,10 +3016,14 @@ pub fn nano_moe_relu_sqr_q8k_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_relu_sqr_q8k_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 x.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                1,
                 stream_ptr(stream),
             )
         },
@@ -3042,10 +3048,14 @@ pub fn nano_moe_quantize_q8k_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_quantize_q8k_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 x.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                0,
                 stream_ptr(stream),
             )
         },
@@ -3085,7 +3095,7 @@ pub fn nano_moe_expert_dot_f32(
         .checked_mul(rows)
         .ok_or("nano_moe_expert_dot_f32 output size overflow")?;
     if used == 0
-        || used > n_expert
+        || used > n_expert.min(64)
         || rows == 0
         || n_blocks == 0
         || block_bytes == 0
@@ -3101,7 +3111,7 @@ pub fn nano_moe_expert_dot_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_f32(
+            ffi::my_hip_nano_expert_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 ids.as_ptr(),
@@ -3110,10 +3120,10 @@ pub fn nano_moe_expert_dot_f32(
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
                 i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
-                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
                 i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
                 i32::try_from(q8_choice_stride_blocks)
                     .map_err(|_| "q8_choice_stride_blocks overflow")?,
+                u64::MAX >> (64 - used),
                 stream_ptr(stream),
             )
         },
@@ -3182,7 +3192,7 @@ pub fn nano_moe_expert_dot_masked_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_masked_f32(
+            ffi::my_hip_nano_expert_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 ids.as_ptr(),
@@ -3191,7 +3201,6 @@ pub fn nano_moe_expert_dot_masked_f32(
                 i32::try_from(rows).map_err(|_| "rows overflow")?,
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
                 i32::try_from(weight_type).map_err(|_| "weight_type overflow")?,
-                i32::try_from(block_bytes).map_err(|_| "block_bytes overflow")?,
                 i32::try_from(down_offset).map_err(|_| "down_offset overflow")?,
                 i32::try_from(q8_choice_stride_blocks)
                     .map_err(|_| "q8_choice_stride_blocks overflow")?,
@@ -3448,7 +3457,7 @@ pub fn nano_moe_expert_dot_grouped_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+            ffi::my_hip_nano_expert_grouped_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 group_expert_ids.as_ptr(),
@@ -3533,7 +3542,7 @@ pub fn nano_moe_expert_dot_grouped_packed_f32(
     };
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_expert_dot_grouped_f32(
+            ffi::my_hip_nano_expert_grouped_f32(
                 q8_blocks.as_ptr(),
                 table.as_ptr(),
                 gids_ptr,
@@ -3610,10 +3619,14 @@ pub fn nano_moe_quantize_q8k_warp_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_quantize_q8k_warp_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 x.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                0,
                 stream_ptr(stream),
             )
         },
@@ -3639,10 +3652,14 @@ pub fn nano_moe_relu_sqr_q8k_warp_f32(
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_moe_relu_sqr_q8k_warp_f32(
+            ffi::my_hip_nano_act_f32(
+                ptr::null(),
+                ptr::null_mut(),
+                0,
                 up.as_ptr(),
                 out.as_mut_ptr(),
                 i32::try_from(n_blocks).map_err(|_| "n_blocks overflow")?,
+                1,
                 stream_ptr(stream),
             )
         },

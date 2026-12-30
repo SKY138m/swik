@@ -9,10 +9,13 @@
 //! Streams use the layout `[tokens][streams][dim]`.  Quantized matmuls use the
 //! batch-consistent Q8_1 path, so evaluating a row alone and evaluating it as
 //! part of a larger batch gives the same bits.  The fused relu-square + Q8_1
-//! path is the recommended fast path for FFNs (`fused_activation = true`); the
-//! fused read + RMSNorm path is also available and bitwise identical to the
-//! two-kernel path, but measured slower on RDNA4, so callers normally pass
-//! `fused = false` for stream reads.
+//! path is the recommended fast path for FFNs (`fused_activation = true`).
+//!
+//! Decode and verify use [`NanoGpuModel::step`]: the stream write, the next
+//! one or two reads, their RMSNorm and the Q8_1 blocks in one launch.  The
+//! separate `write_*` / `read_*` operations are kept for the prompt path and
+//! the checkers; their fused read + RMSNorm variant (`fused = true`) reads the
+//! sum back from VRAM and measured slower on RDNA4, which `step` does not do.
 
 #[cfg(feature = "hip")]
 use crate::gguf::{GgmlType, GgufFile};
@@ -26,6 +29,97 @@ use crate::nano::config::NanoConfig;
 use crate::nano::cpu::NanoCpuModel;
 #[cfg(feature = "hip")]
 use crate::nano::quant;
+
+/// Width the fused stream, router and combine kernels are built for.
+#[cfg(feature = "hip")]
+const FUSED_EMBD: usize = 3072;
+
+/// A normalized stream read of [`NanoGpuModel::step`].
+#[cfg(feature = "hip")]
+#[derive(Clone, Copy, Debug)]
+pub enum NanoReadKind {
+    /// Pre-attention shortcut of a MoE layer (router and latent projection).
+    Shortcut(usize),
+    /// Attention input; `f32` also keeps the unquantized rows.
+    Attn { layer: usize, f32: bool },
+    Ffn(usize),
+    Head,
+}
+
+#[cfg(feature = "hip")]
+impl NanoReadKind {
+    fn needs_f32(self) -> bool {
+        match self {
+            // The router multiplies F32 rows; the MTP model takes F32 hidden states.
+            NanoReadKind::Shortcut(_) | NanoReadKind::Head => true,
+            NanoReadKind::Attn { f32, .. } => f32,
+            NanoReadKind::Ffn(_) => false,
+        }
+    }
+}
+
+/// Normalized rows: Q8_1 blocks and, where a consumer needs them, F32.
+#[cfg(feature = "hip")]
+pub struct NanoNormed {
+    pub q8: DeviceBuf<u8>,
+    pub f32: Option<DeviceBuf<f32>>,
+}
+
+#[cfg(feature = "hip")]
+impl NanoNormed {
+    pub fn f32(&self) -> Result<&DeviceBuf<f32>, String> {
+        self.f32
+            .as_ref()
+            .ok_or_else(|| "normalized rows were read without F32".to_string())
+    }
+}
+
+/// A stream update, possibly still split in two addends (shared expert and
+/// routed experts); the stream write adds them.
+#[cfg(feature = "hip")]
+pub struct NanoUpdate {
+    pub a: DeviceBuf<f32>,
+    pub b: Option<DeviceBuf<f32>>,
+}
+
+#[cfg(feature = "hip")]
+impl From<DeviceBuf<f32>> for NanoUpdate {
+    fn from(a: DeviceBuf<f32>) -> Self {
+        Self { a, b: None }
+    }
+}
+
+#[cfg(feature = "hip")]
+impl NanoUpdate {
+    /// Add the two parts into one buffer.
+    pub fn merge(self, stream: &GpuStream) -> Result<DeviceBuf<f32>, String> {
+        let NanoUpdate { mut a, b } = self;
+        if let Some(b) = b {
+            gpu::add_inplace_f32(&mut a, &b, Some(stream))?;
+        }
+        Ok(a)
+    }
+}
+
+/// Stream write of [`NanoGpuModel::step`].
+#[cfg(feature = "hip")]
+pub struct NanoWrite<'a> {
+    pub layer: usize,
+    pub ffn: bool,
+    pub a: &'a DeviceBuf<f32>,
+    pub b: Option<&'a DeviceBuf<f32>>,
+}
+
+#[cfg(feature = "hip")]
+impl<'a> NanoWrite<'a> {
+    pub fn attn(layer: usize, update: &'a DeviceBuf<f32>) -> Self {
+        Self { layer, ffn: false, a: update, b: None }
+    }
+
+    pub fn ffn(layer: usize, update: &'a NanoUpdate) -> Self {
+        Self { layer, ffn: true, a: &update.a, b: update.b.as_ref() }
+    }
+}
 
 /// Dense FFN weights for layers 0, 1, 38 and 39.
 pub struct NanoGpuDense {
@@ -101,8 +195,12 @@ impl NanoGpuModel {
         let gguf = &cpu.gguf;
         let n_embd = cfg.n_embd;
         let n_stream = cfg.hyper_connections;
-        if n_stream == 0 {
-            return Err("NanoChonk hyper_connections must be positive".into());
+        if n_stream != 3 || n_embd != FUSED_EMBD || cfg.moe_latent_size != 768 {
+            return Err(format!(
+                "Nano GPU kernels are built for 3 streams of {FUSED_EMBD} and a latent size of 768, \
+                 got {n_stream} of {n_embd} and {}",
+                cfg.moe_latent_size
+            ));
         }
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -204,6 +302,109 @@ impl NanoGpuModel {
             hc_head_read,
             output_norm,
             output,
+        })
+    }
+
+    /// Write one update into the streams (in place) and read them for the next
+    /// steps, in one launch.  Same arithmetic as `write_*` followed by `read_*`
+    /// and the Q8_1 quantizer.
+    pub fn step(
+        &self,
+        streams: &mut DeviceBuf<f32>,
+        write: Option<NanoWrite<'_>>,
+        reads: &[NanoReadKind],
+        m: usize,
+        stream: &GpuStream,
+    ) -> Result<Vec<NanoNormed>, String> {
+        let n_embd = self.cfg.n_embd;
+        let write = match &write {
+            Some(w) => {
+                let l = self.layers.get(w.layer).ok_or("layer out of range")?;
+                let (mix, write_w) = if w.ffn {
+                    (
+                        l.hc_ffn_mix
+                            .as_ref()
+                            .ok_or_else(|| format!("layer {} has no FFN mix", w.layer))?,
+                        l.hc_ffn_write
+                            .as_ref()
+                            .ok_or_else(|| format!("layer {} has no FFN write", w.layer))?,
+                    )
+                } else {
+                    (&l.hc_attn_mix, &l.hc_attn_write)
+                };
+                Some(gpu::StepWrite {
+                    mix,
+                    write_w,
+                    update_a: w.a,
+                    update_b: w.b,
+                })
+            }
+            None => None,
+        };
+        let mut out = Vec::with_capacity(reads.len());
+        for read in reads {
+            out.push(NanoNormed {
+                q8: DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(m * n_embd))?,
+                f32: if read.needs_f32() {
+                    Some(DeviceBuf::<f32>::alloc(m * n_embd)?)
+                } else {
+                    None
+                },
+            });
+        }
+        let mut steps = Vec::with_capacity(reads.len());
+        for (read, buf) in reads.iter().zip(out.iter_mut()) {
+            let (read_w, norm) = self.read_weights(*read)?;
+            steps.push(gpu::StepRead {
+                read_w,
+                norm,
+                q8: &mut buf.q8,
+                f32_out: buf.f32.as_mut(),
+            });
+        }
+        gpu::nano_step_f32(
+            streams,
+            write,
+            &mut steps,
+            m,
+            self.cfg.hyper_connections,
+            n_embd,
+            self.cfg.rms_eps,
+            Some(stream),
+        )?;
+        drop(steps);
+        Ok(out)
+    }
+
+    fn read_weights(
+        &self,
+        read: NanoReadKind,
+    ) -> Result<(&DeviceBuf<f32>, &DeviceBuf<f32>), String> {
+        let layer = |il: usize| self.layers.get(il).ok_or("layer out of range");
+        Ok(match read {
+            NanoReadKind::Shortcut(il) => {
+                let moe = layer(il)?
+                    .moe
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {il} is not a MoE layer"))?;
+                (&moe.hc_moe_read, &moe.ffn_pre_exp_norm)
+            }
+            NanoReadKind::Attn { layer: il, .. } => {
+                let l = layer(il)?;
+                (&l.hc_attn_read, &l.attn_norm)
+            }
+            NanoReadKind::Ffn(il) => {
+                let l = layer(il)?;
+                (
+                    l.hc_ffn_read
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {il} has no FFN read"))?,
+                    l.ffn_norm
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {il} has no FFN norm"))?,
+                )
+            }
+            NanoReadKind::Head => (&self.hc_head_read, &self.output_norm),
         })
     }
 
@@ -466,19 +667,6 @@ impl NanoGpuModel {
         self.write_streams_inplace_with(layer, streams, update, m, true, stream)
     }
 
-    fn quant_matmul_consistent(
-        &self,
-        x: &DeviceBuf<f32>,
-        w: &GpuQuantMatrix,
-        y: &mut DeviceBuf<f32>,
-        m: usize,
-        n: usize,
-        k: usize,
-        stream: &GpuStream,
-    ) -> Result<(), String> {
-        quant_matmul_q8_1_consistent(x, w, y, m, n, k, stream)
-    }
-
     fn relu_and_quant(
         &self,
         up: &DeviceBuf<f32>,
@@ -499,7 +687,7 @@ impl NanoGpuModel {
 
     fn ffn_with_up_down(
         &self,
-        x_norm: &DeviceBuf<f32>,
+        x_q8: &DeviceBuf<u8>,
         up: &GpuQuantMatrix,
         down: &GpuQuantMatrix,
         m: usize,
@@ -507,28 +695,43 @@ impl NanoGpuModel {
         fused_activation: bool,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let n_embd = self.cfg.n_embd;
-        let mut up_out = DeviceBuf::<f32>::alloc(m * n_ff)?;
-        self.quant_matmul_consistent(x_norm, up, &mut up_out, m, n_ff, n_embd, stream)?;
+        let up_out = quant_matmul_from_q8(x_q8, up, m, stream)?;
         let q8_act = self.relu_and_quant(&up_out, m * n_ff, fused_activation, stream)?;
-        let mut out = DeviceBuf::<f32>::alloc(m * n_embd)?;
-        gpu::matmul_quant_q8_1_batch_consistent_f32(
-            &q8_act,
-            &down.data,
-            &mut out,
-            down.exec_type,
-            m,
-            n_embd,
-            n_ff,
-            Some(stream),
-        )?;
-        Ok(out)
+        quant_matmul_from_q8(&q8_act, down, m, stream)
+    }
+
+    /// Q8_1 copy of `m` rows of `n_embd` values.
+    pub fn quantize_rows(
+        &self,
+        x: &DeviceBuf<f32>,
+        m: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<u8>, String> {
+        let n = m * self.cfg.n_embd;
+        if m == 0 || x.len() < n {
+            return Err("quantize_rows: buffer too small".into());
+        }
+        let mut q8 = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(n))?;
+        gpu::quantize_q8_1_f32(x, &mut q8, n, Some(stream))?;
+        Ok(q8)
     }
 
     pub fn dense_ffn(
         &self,
         layer: usize,
         x_norm: &DeviceBuf<f32>,
+        m: usize,
+        fused_activation: bool,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let x_q8 = self.quantize_rows(x_norm, m, stream)?;
+        self.dense_ffn_q8(layer, &x_q8, m, fused_activation, stream)
+    }
+
+    pub fn dense_ffn_q8(
+        &self,
+        layer: usize,
+        x_q8: &DeviceBuf<u8>,
         m: usize,
         fused_activation: bool,
         stream: &GpuStream,
@@ -540,7 +743,7 @@ impl NanoGpuModel {
             .ok_or_else(|| format!("layer {layer} is not a dense FFN layer"))?;
         let n_ff = self.cfg.n_ff[layer];
         self.ffn_with_up_down(
-            x_norm,
+            x_q8,
             &dense.up,
             &dense.down,
             m,
@@ -595,6 +798,14 @@ impl NanoGpuModel {
         )
     }
 
+    /// Shared-expert weights of a MoE layer.
+    pub fn moe_weights(&self, layer: usize) -> Result<&NanoGpuMoe, String> {
+        self.layers
+            .get(layer)
+            .and_then(|l| l.moe.as_ref())
+            .ok_or_else(|| format!("layer {layer} has no shared expert"))
+    }
+
     pub fn shared_expert(
         &self,
         layer: usize,
@@ -609,8 +820,9 @@ impl NanoGpuModel {
             .as_ref()
             .ok_or_else(|| format!("layer {layer} has no shared expert"))?;
         let n_ff = self.cfg.n_ff_exp[layer];
+        let x_q8 = self.quantize_rows(x_norm, m, stream)?;
         self.ffn_with_up_down(
-            x_norm,
+            &x_q8,
             &moe.up_shared,
             &moe.down_shared,
             m,
@@ -651,20 +863,62 @@ impl NanoGpuModel {
         m: usize,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let n_embd = self.cfg.n_embd;
-        let n_vocab = self.cfg.n_vocab;
-        let mut logits = DeviceBuf::<f32>::alloc(m * n_vocab)?;
-        self.quant_matmul_consistent(
-            result_norm,
-            &self.output,
-            &mut logits,
-            m,
-            n_vocab,
-            n_embd,
-            stream,
-        )?;
-        Ok(logits)
+        let q8 = self.quantize_rows(result_norm, m, stream)?;
+        self.output_logits_q8(&q8, m, stream)
     }
+
+    pub fn output_logits_q8(
+        &self,
+        result_norm_q8: &DeviceBuf<u8>,
+        m: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        quant_matmul_from_q8(result_norm_q8, &self.output, m, stream)
+    }
+}
+
+/// `m` Q8_1 rows times one weight matrix, into a new buffer.
+#[cfg(feature = "hip")]
+pub fn quant_matmul_from_q8(
+    x_q8: &DeviceBuf<u8>,
+    w: &GpuQuantMatrix,
+    m: usize,
+    stream: &GpuStream,
+) -> Result<DeviceBuf<f32>, String> {
+    let mut y = DeviceBuf::<f32>::alloc(m * w.rows)?;
+    gpu::matmul_quant_q8_1_batch_consistent_f32(
+        x_q8,
+        &w.data,
+        &mut y,
+        w.exec_type,
+        m,
+        w.rows,
+        w.cols,
+        Some(stream),
+    )?;
+    Ok(y)
+}
+
+/// Two independent products of `m` Q8_1 rows in one launch.
+#[cfg(feature = "hip")]
+pub fn quant_matmul_pair_from_q8(
+    first: (&DeviceBuf<u8>, &GpuQuantMatrix),
+    second: (&DeviceBuf<u8>, &GpuQuantMatrix),
+    m: usize,
+    stream: &GpuStream,
+) -> Result<(DeviceBuf<f32>, DeviceBuf<f32>), String> {
+    let mut a = DeviceBuf::<f32>::alloc(m * first.1.rows)?;
+    let mut b = DeviceBuf::<f32>::alloc(m * second.1.rows)?;
+    let mut jobs = [(first, &mut a), (second, &mut b)].map(|((x_q8, w), y)| gpu::QuantGemv {
+        x_q8,
+        w: &w.data,
+        exec_type: w.exec_type,
+        n: w.rows,
+        k: w.cols,
+        y,
+    });
+    gpu::quant_gemv_multi_f32(&mut jobs, m, Some(stream))?;
+    Ok((a, b))
 }
 
 /// Batch-consistent Q8_1 quantized matmul: `y[m,n] = x[m,k] * w[n,k]^T`.

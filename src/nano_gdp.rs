@@ -137,6 +137,21 @@ struct GdpProjections {
     alpha_lin: DeviceBuf<f32>,
 }
 
+impl GdpProjections {
+    fn core_inputs<'a>(&'a self, w: &'a NanoGdpLayer) -> gpu::GdpCoreInputs<'a> {
+        gpu::GdpCoreInputs {
+            q_raw: &self.q_raw,
+            k_raw: &self.k_raw,
+            v_raw: &self.v_raw,
+            beta_lin: &self.beta_lin,
+            alpha_lin: &self.alpha_lin,
+            conv_w: &w.conv_w,
+            a: &w.a,
+            dt_b: &w.dt_b,
+        }
+    }
+}
+
 struct GdpPrepared {
     q_norm: DeviceBuf<f32>,
     k_norm: DeviceBuf<f32>,
@@ -156,8 +171,6 @@ pub struct GdpVerifyPlan {
     v_raw: DeviceBuf<f32>,
     beta_lin: DeviceBuf<f32>,
     alpha_lin: DeviceBuf<f32>,
-    prepared: GdpPrepared,
-    gdp_out: DeviceBuf<f32>,
     scratch_state: Option<DeviceBuf<f32>>,
     scratch_conv: Option<DeviceBuf<f32>>,
     committed: bool,
@@ -365,71 +378,85 @@ impl NanoGdpModel {
         prompt: bool,
         stream: &GpuStream,
     ) -> Result<GdpProjections, String> {
-        let w = self.layer(layer)?;
         let e = self.cfg.n_embd;
-        let h = self.h;
-        let d = self.d;
-        let dv = self.dv;
-        let r = self.r;
         if t == 0 || x.len() < t * e {
             return Err("GDP projection: empty or undersized x".into());
         }
-        let mut q_raw = DeviceBuf::<f32>::alloc(t * h * d)?;
-        let mut k_raw = DeviceBuf::<f32>::alloc(t * r * h * d)?;
-        let mut v_raw = DeviceBuf::<f32>::alloc(t * r * h * dv)?;
-        let mut gate = DeviceBuf::<f32>::alloc(t * h * dv)?;
-        let mut beta_lin = DeviceBuf::<f32>::alloc(t * r * h)?;
-        let mut alpha_lin = DeviceBuf::<f32>::alloc(t * h)?;
         if prompt && t >= 32 {
-            let max_elems = [
-                w.q.rows * w.q.cols,
-                w.k.rows * w.k.cols,
-                w.v.rows * w.v.cols,
-                w.gate.rows * w.gate.cols,
-                w.beta.rows * w.beta.cols,
-                w.alpha.rows * w.alpha.cols,
-            ]
+            return self.project_prompt(layer, x, t, stream);
+        }
+        nano_profile::span_begin("gdp_q8_x", stream);
+        let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
+        nano_profile::span_end(stream);
+        self.project_q8(layer, &x_q8, t, stream)
+    }
+
+    fn alloc_projections(&self, t: usize) -> Result<GdpProjections, String> {
+        let (h, d, dv, r) = (self.h, self.d, self.dv, self.r);
+        Ok(GdpProjections {
+            q_raw: DeviceBuf::<f32>::alloc(t * h * d)?,
+            k_raw: DeviceBuf::<f32>::alloc(t * r * h * d)?,
+            v_raw: DeviceBuf::<f32>::alloc(t * r * h * dv)?,
+            gate: DeviceBuf::<f32>::alloc(t * h * dv)?,
+            beta_lin: DeviceBuf::<f32>::alloc(t * r * h)?,
+            alpha_lin: DeviceBuf::<f32>::alloc(t * h)?,
+        })
+    }
+
+    /// The six input projections in one launch.
+    fn project_q8(
+        &self,
+        layer: usize,
+        x_q8: &DeviceBuf<u8>,
+        t: usize,
+        stream: &GpuStream,
+    ) -> Result<GdpProjections, String> {
+        let w = self.layer(layer)?;
+        let mut p = self.alloc_projections(t)?;
+        nano_profile::span_begin("gdp_proj", stream);
+        let mut jobs = [
+            (&w.k, &mut p.k_raw),
+            (&w.v, &mut p.v_raw),
+            (&w.q, &mut p.q_raw),
+            (&w.gate, &mut p.gate),
+            (&w.beta, &mut p.beta_lin),
+            (&w.alpha, &mut p.alpha_lin),
+        ]
+        .map(|(w, y)| gpu::QuantGemv {
+            x_q8,
+            w: &w.data,
+            exec_type: w.exec_type,
+            n: w.rows,
+            k: w.cols,
+            y,
+        });
+        gpu::quant_gemv_multi_f32(&mut jobs, t, Some(stream))?;
+        nano_profile::span_end(stream);
+        Ok(p)
+    }
+
+    fn project_prompt(
+        &self,
+        layer: usize,
+        x: &DeviceBuf<f32>,
+        t: usize,
+        stream: &GpuStream,
+    ) -> Result<GdpProjections, String> {
+        let w = self.layer(layer)?;
+        let mut p = self.alloc_projections(t)?;
+        let max_elems = [&w.q, &w.k, &w.v, &w.gate, &w.beta, &w.alpha]
             .into_iter()
+            .map(|m| m.rows * m.cols)
             .max()
             .unwrap_or(0);
-            let mut scratch = DeviceBuf::<u16>::alloc(max_elems)?;
-            w.q.matmul_prompt_wmma(x, &mut q_raw, t, &mut scratch, Some(stream))?;
-            w.k.matmul_prompt_wmma(x, &mut k_raw, t, &mut scratch, Some(stream))?;
-            w.v.matmul_prompt_wmma(x, &mut v_raw, t, &mut scratch, Some(stream))?;
-            w.gate.matmul_prompt_wmma(x, &mut gate, t, &mut scratch, Some(stream))?;
-            w.beta.matmul_prompt_wmma(x, &mut beta_lin, t, &mut scratch, Some(stream))?;
-            w.alpha.matmul_prompt_wmma(x, &mut alpha_lin, t, &mut scratch, Some(stream))?;
-        } else {
-            nano_profile::span_begin("gdp_q8_x", stream);
-            let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_q", stream);
-            self.matmul_q8(&x_q8, &w.q, &mut q_raw, t, h * d, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_k", stream);
-            self.matmul_q8(&x_q8, &w.k, &mut k_raw, t, r * h * d, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_v", stream);
-            self.matmul_q8(&x_q8, &w.v, &mut v_raw, t, r * h * dv, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_gate", stream);
-            self.matmul_q8(&x_q8, &w.gate, &mut gate, t, h * dv, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_beta", stream);
-            self.matmul_q8(&x_q8, &w.beta, &mut beta_lin, t, r * h, e, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_alpha", stream);
-            self.matmul_q8(&x_q8, &w.alpha, &mut alpha_lin, t, h, e, stream)?;
-            nano_profile::span_end(stream);
-        }
-        Ok(GdpProjections {
-            q_raw,
-            k_raw,
-            v_raw,
-            gate,
-            beta_lin,
-            alpha_lin,
-        })
+        let mut scratch = DeviceBuf::<u16>::alloc(max_elems)?;
+        w.q.matmul_prompt_wmma(x, &mut p.q_raw, t, &mut scratch, Some(stream))?;
+        w.k.matmul_prompt_wmma(x, &mut p.k_raw, t, &mut scratch, Some(stream))?;
+        w.v.matmul_prompt_wmma(x, &mut p.v_raw, t, &mut scratch, Some(stream))?;
+        w.gate.matmul_prompt_wmma(x, &mut p.gate, t, &mut scratch, Some(stream))?;
+        w.beta.matmul_prompt_wmma(x, &mut p.beta_lin, t, &mut scratch, Some(stream))?;
+        w.alpha.matmul_prompt_wmma(x, &mut p.alpha_lin, t, &mut scratch, Some(stream))?;
+        Ok(p)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -514,13 +541,13 @@ impl NanoGdpModel {
         Ok(prepared)
     }
 
+    /// Output gate and projection of the prompt path.
     fn finish(
         &self,
         layer: usize,
         proj: &GdpProjections,
         gdp_out: &DeviceBuf<f32>,
         t: usize,
-        prompt: bool,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
         let w = self.layer(layer)?;
@@ -541,23 +568,9 @@ impl NanoGdpModel {
         )?;
         nano_profile::span_end(stream);
         let mut updates = DeviceBuf::<f32>::alloc(t * e)?;
-        if prompt && t >= 32 {
-            let mut scratch = DeviceBuf::<u16>::alloc(w.output.rows * w.output.cols)?;
-            w.output.matmul_prompt_wmma(
-                &gated,
-                &mut updates,
-                t,
-                &mut scratch,
-                Some(stream),
-            )?;
-        } else {
-            nano_profile::span_begin("gdp_out_q8", stream);
-            let gated_q8 = self.quantize_q8_1(&gated, t, h * dv, stream)?;
-            nano_profile::span_end(stream);
-            nano_profile::span_begin("gdp_proj_out", stream);
-            self.matmul_q8(&gated_q8, &w.output, &mut updates, t, e, h * dv, stream)?;
-            nano_profile::span_end(stream);
-        }
+        let mut scratch = DeviceBuf::<u16>::alloc(w.output.rows * w.output.cols)?;
+        w.output
+            .matmul_prompt_wmma(&gated, &mut updates, t, &mut scratch, Some(stream))?;
         Ok(updates)
     }
 
@@ -571,7 +584,6 @@ impl NanoGdpModel {
         state_out: &mut DeviceBuf<f32>,
         stream: &GpuStream,
         gdp_out: &mut DeviceBuf<f32>,
-        prompt: bool,
     ) -> Result<DeviceBuf<f32>, String> {
         let h = self.h;
         nano_profile::span_begin("gdp_apply", stream);
@@ -590,7 +602,91 @@ impl NanoGdpModel {
             Some(stream),
         )?;
         nano_profile::span_end(stream);
-        self.finish(layer, proj, gdp_out, t, prompt, stream)
+        self.finish(layer, proj, gdp_out, t, stream)
+    }
+
+    /// Everything between the input projections and the output projection, in
+    /// one launch.  Decode, verify and prefix commit all use this kernel, so
+    /// their states are bitwise equal.
+    #[allow(clippy::too_many_arguments)]
+    fn core(
+        &self,
+        layer: usize,
+        inputs: &gpu::GdpCoreInputs<'_>,
+        gate: Option<&DeviceBuf<f32>>,
+        t: usize,
+        conv_in: Option<&DeviceBuf<f32>>,
+        conv_out: &mut DeviceBuf<f32>,
+        state_in: Option<&DeviceBuf<f32>>,
+        state_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<Option<DeviceBuf<u8>>, String> {
+        let w = self.layer(layer)?;
+        let mut q8 = match gate {
+            Some(_) => Some(DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(t * self.h * self.dv))?),
+            None => None,
+        };
+        let output = match (gate, q8.as_mut()) {
+            (Some(gate), Some(q8)) => Some(gpu::GdpCoreOutput {
+                gate,
+                ssm_norm: &w.ssm_norm,
+                q8,
+            }),
+            _ => None,
+        };
+        nano_profile::span_begin("gdp_core", stream);
+        gpu::nano_gdp_core_f32(
+            inputs,
+            conv_in,
+            conv_out,
+            state_in,
+            state_out,
+            output,
+            t,
+            self.h,
+            GDP_L2_EPS,
+            self.cfg.ssm_decay_min,
+            self.scale(),
+            self.cfg.rms_eps,
+            Some(stream),
+        )?;
+        nano_profile::span_end(stream);
+        Ok(q8)
+    }
+
+    /// Core and output projection for `t` projected tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn core_and_output(
+        &self,
+        layer: usize,
+        proj: &GdpProjections,
+        t: usize,
+        conv_in: Option<&DeviceBuf<f32>>,
+        conv_out: &mut DeviceBuf<f32>,
+        state_in: Option<&DeviceBuf<f32>>,
+        state_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let w = self.layer(layer)?;
+        let e = self.cfg.n_embd;
+        let gated_q8 = self
+            .core(
+                layer,
+                &proj.core_inputs(w),
+                Some(&proj.gate),
+                t,
+                conv_in,
+                conv_out,
+                state_in,
+                state_out,
+                stream,
+            )?
+            .ok_or("GDP core returned no output")?;
+        let mut updates = DeviceBuf::<f32>::alloc(t * e)?;
+        nano_profile::span_begin("gdp_proj_out", stream);
+        self.matmul_q8(&gated_q8, &w.output, &mut updates, t, e, self.h * self.dv, stream)?;
+        nano_profile::span_end(stream);
+        Ok(updates)
     }
 
     fn scale(&self) -> f32 {
@@ -608,27 +704,26 @@ impl NanoGdpModel {
         if x.len() < self.cfg.n_embd {
             return Err("GDP decode: x must contain one token".into());
         }
-        let proj = self.project_x(layer, x, 1, false, stream)?;
-        let result = {
-            let GdpLayerState {
-                state: real_state,
-                conv: real_conv,
-                ..
-            } = state;
-            let prepared = self.prepare_inputs(layer, &proj, 1, None, real_conv, false, stream)?;
-            let mut gdp_out = DeviceBuf::<f32>::alloc(self.h * self.dv)?;
-            self.apply_and_finish(
-                layer,
-                &proj,
-                &prepared,
-                1,
-                None,
-                real_state,
-                stream,
-                &mut gdp_out,
-                false,
-            )
-        };
+        let x_q8 = self.quantize_q8_1(x, 1, self.cfg.n_embd, stream)?;
+        self.decode_q8(layer, &x_q8, state, stream)
+    }
+
+    /// [`Self::decode`] for an input that is already Q8_1.
+    pub fn decode_q8(
+        &self,
+        layer: usize,
+        x_q8: &DeviceBuf<u8>,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let proj = self.project_q8(layer, x_q8, 1, stream)?;
+        let GdpLayerState {
+            state: real_state,
+            conv: real_conv,
+            ..
+        } = state;
+        let result =
+            self.core_and_output(layer, &proj, 1, None, real_conv, None, real_state, stream);
         if result.is_ok() {
             state.version = state.version.wrapping_add(1);
         }
@@ -763,20 +858,23 @@ impl NanoGdpModel {
                 conv: real_conv,
                 ..
             } = state;
-            let prepared =
-                self.prepare_inputs(layer, &proj, t, None, real_conv, prompt, stream)?;
-            let mut gdp_out = DeviceBuf::<f32>::alloc(t * self.h * self.dv)?;
-            self.apply_and_finish(
-                layer,
-                &proj,
-                &prepared,
-                t,
-                None,
-                real_state,
-                stream,
-                &mut gdp_out,
-                prompt,
-            )
+            if prompt && t >= 32 {
+                let prepared =
+                    self.prepare_inputs(layer, &proj, t, None, real_conv, prompt, stream)?;
+                let mut gdp_out = DeviceBuf::<f32>::alloc(t * self.h * self.dv)?;
+                self.apply_and_finish(
+                    layer,
+                    &proj,
+                    &prepared,
+                    t,
+                    None,
+                    real_state,
+                    stream,
+                    &mut gdp_out,
+                )
+            } else {
+                self.core_and_output(layer, &proj, t, None, real_conv, None, real_state, stream)
+            }
         };
         if result.is_ok() {
             state.version = state.version.wrapping_add(1);
@@ -829,8 +927,27 @@ impl NanoGdpModel {
                 crate::nano_full::VERIFY_LIMIT
             ));
         }
+        let x_q8 = self.quantize_q8_1(x, t, e, stream)?;
+        self.prepare_verify_q8(layer, &x_q8, t, state, stream)
+    }
+
+    /// [`Self::prepare_verify`] for an input that is already Q8_1.
+    pub fn prepare_verify_q8(
+        &self,
+        layer: usize,
+        x_q8: &DeviceBuf<u8>,
+        t: usize,
+        state: &mut GdpLayerState,
+        stream: &GpuStream,
+    ) -> Result<GdpVerifyPlan, String> {
+        if t == 0 || t > crate::nano_full::VERIFY_LIMIT {
+            return Err(format!(
+                "GDP prepare_verify expects 1..={} tokens, got {t}",
+                crate::nano_full::VERIFY_LIMIT
+            ));
+        }
         let state_version = state.version;
-        let proj = self.project_x(layer, x, t, false, stream)?;
+        let proj = self.project_q8(layer, x_q8, t, stream)?;
         let GdpLayerState {
             state: real_state,
             conv: real_conv,
@@ -846,26 +963,15 @@ impl NanoGdpModel {
             Some(buf) => buf,
             None => DeviceBuf::<f32>::alloc((self.kernel - 1) * self.channels)?,
         };
-        let prepared = self.prepare_inputs(
+        let updates = self.core_and_output(
             layer,
             &proj,
             t,
             Some(real_conv),
             &mut scratch_conv,
-            false,
-            stream,
-        )?;
-        let mut gdp_out = DeviceBuf::<f32>::alloc(t * self.h * self.dv)?;
-        let updates = self.apply_and_finish(
-            layer,
-            &proj,
-            &prepared,
-            t,
             Some(real_state),
             &mut scratch_state,
             stream,
-            &mut gdp_out,
-            false,
         )?;
         let GdpProjections {
             q_raw,
@@ -883,8 +989,6 @@ impl NanoGdpModel {
             v_raw,
             beta_lin,
             alpha_lin,
-            prepared,
-            gdp_out,
             scratch_state: Some(scratch_state),
             scratch_conv: Some(scratch_conv),
             committed: false,
@@ -949,8 +1053,6 @@ impl NanoGdpModel {
                 v_raw,
                 beta_lin,
                 alpha_lin,
-                prepared,
-                gdp_out,
                 ..
             } = plan;
             let GdpLayerState {
@@ -958,35 +1060,18 @@ impl NanoGdpModel {
                 conv: real_conv,
                 ..
             } = state;
-            self.prep_into(
-                layer,
+            let w = self.layer(layer)?;
+            let inputs = gpu::GdpCoreInputs {
                 q_raw,
                 k_raw,
                 v_raw,
                 beta_lin,
                 alpha_lin,
-                k,
-                None,
-                real_conv,
-                prepared,
-                false,
-                stream,
-            )?;
-            let h = self.h;
-            gpu::nano_gdp_apply_f32(
-                &prepared.q_norm,
-                &prepared.k_norm,
-                &prepared.v,
-                &prepared.beta,
-                &prepared.g,
-                None,
-                real_state,
-                gdp_out,
-                k,
-                h,
-                self.scale(),
-                Some(stream),
-            )?;
+                conv_w: &w.conv_w,
+                a: &w.a,
+                dt_b: &w.dt_b,
+            };
+            self.core(layer, &inputs, None, k, None, real_conv, None, real_state, stream)?;
         }
         if let Some(s) = plan.scratch_state.take() {
             state.verify_state = Some(s);

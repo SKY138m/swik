@@ -19,6 +19,7 @@ use crate::nano::config::{KvFormat, NanoConfig};
 use crate::nano::sparse::{
     PREFILTER_MAX_CANDIDATES, PREFILTER_MIN_CONTEXT, PREFILTER_STRIDE,
 };
+use crate::nano_gpu::NanoNormed;
 use crate::nano_profile;
 use half::f16;
 
@@ -952,6 +953,7 @@ impl NanoSparseModel {
         &self,
         layer: usize,
         x: &DeviceBuf<f32>,
+        x_q8: Option<&DeviceBuf<u8>>,
         t: usize,
         cache: &mut SparseKvLayerCache,
         force_indexer: bool,
@@ -994,13 +996,36 @@ impl NanoSparseModel {
         }
 
         nano_profile::span_begin("sparse_proj", stream);
-        let mut x_q8 = DeviceBuf::<u8>::alloc(t * (e / 32) * 40)?;
-        gpu::quantize_q8_1_f32(x, &mut x_q8, t * e, Some(stream))?;
-        let q = self.quant_matmul_from_q8(&x_q8, &l.q, t, n_head * kd, e, stream)?;
-        let k = self.quant_matmul_from_q8(&x_q8, &l.k, t, kd, e, stream)?;
-        let v = self.quant_matmul_from_q8(&x_q8, &l.v, t, vd, e, stream)?;
-
-        let idx_k_raw = self.quant_matmul_from_q8(&x_q8, &l.idx_k, t, idx_dim, e, stream)?;
+        let quantized;
+        let x_q8 = match x_q8 {
+            Some(q8) => q8,
+            None => {
+                let mut q8 = DeviceBuf::<u8>::alloc(gpu::q8_1_bytes(t * e))?;
+                gpu::quantize_q8_1_f32(x, &mut q8, t * e, Some(stream))?;
+                quantized = q8;
+                &quantized
+            }
+        };
+        // The four projections in one launch.
+        let mut q = DeviceBuf::<f32>::alloc(t * n_head * kd)?;
+        let mut k = DeviceBuf::<f32>::alloc(t * kd)?;
+        let mut v = DeviceBuf::<f32>::alloc(t * vd)?;
+        let mut idx_k_raw = DeviceBuf::<f32>::alloc(t * idx_dim)?;
+        let mut jobs = [
+            (&l.q, &mut q),
+            (&l.k, &mut k),
+            (&l.v, &mut v),
+            (&l.idx_k, &mut idx_k_raw),
+        ]
+        .map(|(w, y)| gpu::QuantGemv {
+            x_q8,
+            w: &w.data,
+            exec_type: w.exec_type,
+            n: w.rows,
+            k: w.cols,
+            y,
+        });
+        gpu::quant_gemv_multi_f32(&mut jobs, t, Some(stream))?;
         let mut idx_k = DeviceBuf::<f32>::alloc(t * idx_dim)?;
         gpu::nano_sparse_layernorm_f32(
             &idx_k_raw,
@@ -1542,7 +1567,23 @@ impl NanoSparseModel {
         cache: &mut SparseKvLayerCache,
         stream: &GpuStream,
     ) -> Result<DeviceBuf<f32>, String> {
-        let all = self.forward_all(layer, x, t, cache, false, stream)?;
+        let all = self.forward_all(layer, x, None, t, cache, false, stream)?;
+        Ok(all.update)
+    }
+
+    /// [`Self::forward_verify`] for rows whose Q8_1 blocks already exist.
+    pub fn forward_normed(
+        &self,
+        layer: usize,
+        x: &NanoNormed,
+        t: usize,
+        cache: &mut SparseKvLayerCache,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        if t > 16 {
+            return self.forward_verify(layer, x.f32()?, t, cache, stream);
+        }
+        let all = self.forward_all(layer, x.f32()?, Some(&x.q8), t, cache, false, stream)?;
         Ok(all.update)
     }
 
@@ -1582,6 +1623,6 @@ impl NanoSparseModel {
         cache: &mut SparseKvLayerCache,
         stream: &GpuStream,
     ) -> Result<SparseForwardDebug, String> {
-        self.forward_all(layer, x, t, cache, true, stream)
+        self.forward_all(layer, x, None, t, cache, true, stream)
     }
 }
