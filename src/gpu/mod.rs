@@ -13,6 +13,8 @@
 mod ffi;
 mod nano_fused;
 pub use nano_fused::*;
+mod nano_prompt;
+pub use nano_prompt::*;
 pub mod nano_reference;
 
 use std::collections::HashMap;

@@ -60,6 +60,9 @@ int32_t my_hip_graph_exec_destroy(void*g){delete (emu::Graph*)g;return 0;}
 extern "C" int32_t my_hip_matmul_f32(){__builtin_abort();}
 extern "C" int32_t my_hip_matmul_wmma(const float*x,const uint16_t*w,float*y,int32_t m,int32_t n,int32_t k,void*){
  const _Float16*f=(const _Float16*)w;for(int i=0;i<m;i++)for(int j=0;j<n;j++){float s=0;for(int c=0;c<k;c++)s+=(float)(_Float16)x[(long)i*k+c]*(float)f[(long)j*k+c];y[(long)i*n+j]=s;}return 0;}
+extern "C" int32_t my_hip_f32_to_f16(const float*x,uint16_t*y,int64_t n,void*){for(int64_t i=0;i<n;i++)((_Float16*)y)[i]=(_Float16)x[i];return 0;}
+extern "C" int32_t my_hip_matmul_wmma_f16_f32(const uint16_t*x,const uint16_t*w,float*y,int32_t m,int32_t n,int32_t k,void*){
+ const _Float16*g=(const _Float16*)x,*f=(const _Float16*)w;for(int i=0;i<m;i++)for(int j=0;j<n;j++){float s=0;for(int c=0;c<k;c++)s+=(float)g[(long)i*k+c]*(float)f[(long)j*k+c];y[(long)i*n+j]=s;}return 0;}
 extern "C" int32_t my_hip_matmul_wmma_i8_blk256_f32(const int8_t*x,const float*sx,const int8_t*w,const float*sw,float*y,int32_t m,int32_t n,int32_t k,void*){
  for(int i=0;i<m;i++)for(int j=0;j<n;j++){float s=0;for(int b=0;b<k/256;b++){int a=0;const int8_t*p=x+(long)i*k+b*256,*q=w+(long)j*k+b*256;for(int c=0;c<256;c++)a+=p[c]*q[c];s+=(float)a*(sx[(long)i*(k/256)+b]*sw[(long)j*(k/256)+b]);}y[(long)i*n+j]=s;}return 0;}
 #endif

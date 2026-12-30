@@ -27,6 +27,7 @@ fn build_hip() {
         "hip/nano_gdp.hip",
         "hip/nano_sparse.hip",
         "hip/nano_moe.hip",
+        "hip/nano_prompt.hip",
         "hip/nano_mtp.hip",
         "hip/quant_wmma16.hip",
         "hip/rms_norm.hip",
@@ -40,6 +41,7 @@ fn build_hip() {
     println!("cargo:rerun-if-changed=hip/quant_tables.h");
     println!("cargo:rerun-if-changed=hip/quant_sb32.h");
     println!("cargo:rerun-if-changed=hip/nano_wave.h");
+    println!("cargo:rerun-if-changed=hip/wmma_common.h");
     println!("cargo:rerun-if-env-changed=HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");
     println!("cargo:rerun-if-env-changed=HIPCC");

@@ -3663,7 +3663,6 @@ impl NanoMoeModel {
         timing: Option<&mut BatchMoeTimings>,
         mut w_scratch: Option<&mut DeviceBuf<u16>>,
     ) -> Result<DeviceBuf<f32>, String> {
-        const GROUP_CAP: usize = 1024;
         let measure = timing.is_some();
         let mut tm = BatchMoeTimings::default();
         let cfg = self.cfg.clone();
@@ -3802,31 +3801,19 @@ impl NanoMoeModel {
             tm.other_s += latent_start.elapsed().as_secs_f64();
         }
 
-        let cap = GROUP_CAP.min(tokens.max(1));
-        let mut x_f32 = DeviceBuf::<f32>::alloc(cap * d)?;
-        let mut x_i8 = DeviceBuf::<i8>::alloc(cap * d)?;
-        let mut x_scales = DeviceBuf::<f32>::alloc(cap * d / 256)?;
-        let mut x_sum16 = DeviceBuf::<f32>::alloc(cap * d / 16)?;
-        let mut up_out = DeviceBuf::<f32>::alloc(cap * f)?;
-        let mut act_f32 = DeviceBuf::<f32>::alloc(cap * f)?;
-        let mut act_i8 = DeviceBuf::<i8>::alloc(cap * f)?;
-        let mut act_scales = DeviceBuf::<f32>::alloc(cap * f / 256)?;
-        let mut act_sum16 = DeviceBuf::<f32>::alloc(cap * f / 16)?;
-        let mut down_out = DeviceBuf::<f32>::alloc(cap * d)?;
-        let mut w_i8_up = DeviceBuf::<i8>::alloc(up_elems)?;
-        let mut w_scales_up = DeviceBuf::<f32>::alloc(up_elems / 256)?;
-        let mut w_i8_down = DeviceBuf::<i8>::alloc(up_elems)?;
-        let mut w_scales_down = DeviceBuf::<f32>::alloc(up_elems / 256)?;
-        let mut idx_dev = DeviceBuf::<u32>::alloc(cap)?;
-        let mut w_dev = DeviceBuf::<f32>::alloc(cap)?;
-        // Pinned host staging for the per-subchunk index and weight rows.  A
-        // copy event keeps the host buffer alive until its H2D transfer is
-        // complete; stream order still protects the device buffer.
-        let mut token_idx_host =
-            HostPinnedBuf::alloc(cap * std::mem::size_of::<u32>(), false)?;
-        let mut weights_host =
-            HostPinnedBuf::alloc(cap * std::mem::size_of::<f32>(), false)?;
-        let mut copy_event: Option<GpuEvent> = None;
+        let mut runner = gpu::ExpertPrompt::new(
+            &latent,
+            tokens,
+            tokens * used,
+            gpu::ExpertShape {
+                d,
+                f,
+                up_type: l.up_dtype.to_u32(),
+                down_type: l.down_dtype.to_u32(),
+                down_offset: l.down_offset,
+            },
+            stream,
+        )?;
 
         let active: Vec<u32> = (0..n_expert)
             .filter(|&e| !groups[e].is_empty())
@@ -3857,133 +3844,22 @@ impl NanoMoeModel {
                     .map(|&e| table.get(e as usize).copied().unwrap_or(0))
                     .collect()
             };
-            for (ci, &expert) in chunk.iter().enumerate() {
-                let base = bases[ci];
-                if base == 0 {
+            let mut work = Vec::with_capacity(chunk.len());
+            for (&expert, &address) in chunk.iter().zip(&bases) {
+                if address == 0 {
                     return Err(format!(
                         "layer {layer} expert {expert}: prompt chunk has no VRAM slot"
                     ));
                 }
-                let rows = &groups[expert as usize];
-                gpu::dequantize_ptr_i8_blk256(
-                    base as *const u8,
-                    &mut w_i8_up,
-                    &mut w_scales_up,
-                    l.up_dtype.to_u32(),
-                    up_elems,
-                    Some(stream),
-                )?;
-                gpu::dequantize_ptr_i8_blk256(
-                    (base + l.down_offset as u64) as *const u8,
-                    &mut w_i8_down,
-                    &mut w_scales_down,
-                    l.down_dtype.to_u32(),
-                    up_elems,
-                    Some(stream),
-                )?;
-                for sub in rows.chunks(GROUP_CAP) {
-                    let m = sub.len();
-                    if let Some(ev) = copy_event.take() {
-                        ev.synchronize()?;
-                    }
-                    let token_idx = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            token_idx_host.as_mut_ptr() as *mut u32,
-                            m,
-                        )
-                    };
-                    let weights = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            weights_host.as_mut_ptr() as *mut f32,
-                            m,
-                        )
-                    };
-                    for (i, r) in sub.iter().enumerate() {
-                        token_idx[i] = r.0;
-                        weights[i] = r.1;
-                    }
-                    gpu::memcpy_h2d_async(
-                        idx_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                        token_idx.as_ptr() as *const std::ffi::c_void,
-                        m * std::mem::size_of::<u32>(),
-                        Some(stream),
-                    )?;
-                    gpu::memcpy_h2d_async(
-                        w_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                        weights.as_ptr() as *const std::ffi::c_void,
-                        m * std::mem::size_of::<f32>(),
-                        Some(stream),
-                    )?;
-                    let ev = GpuEvent::new()?;
-                    ev.record(Some(stream))?;
-                    copy_event = Some(ev);
-
-                    gpu::nano_moe_gather_rows_f32(
-                        &latent,
-                        &idx_dev,
-                        &mut x_f32,
-                        m,
-                        d,
-                        Some(stream),
-                    )?;
-                    gpu::quantize_f32_to_i8_blk256_sum16(
-                        &x_f32,
-                        &mut x_i8,
-                        &mut x_scales,
-                        &mut x_sum16,
-                        m * d,
-                        Some(stream),
-                    )?;
-                    gpu::matmul_wmma_i8_blk256_f32_i8(
-                        &x_i8,
-                        &x_scales,
-                        &w_i8_up,
-                        &w_scales_up,
-                        &mut up_out,
-                        m,
-                        f,
-                        d,
-                        Some(stream),
-                    )?;
-                    gpu::nano_relu_sqr_f32(&up_out, &mut act_f32, m * f, Some(stream))?;
-                    gpu::quantize_f32_to_i8_blk256_sum16(
-                        &act_f32,
-                        &mut act_i8,
-                        &mut act_scales,
-                        &mut act_sum16,
-                        m * f,
-                        Some(stream),
-                    )?;
-                    gpu::matmul_wmma_i8_blk256_f32_i8(
-                        &act_i8,
-                        &act_scales,
-                        &w_i8_down,
-                        &w_scales_down,
-                        &mut down_out,
-                        m,
-                        d,
-                        f,
-                        Some(stream),
-                    )?;
-                    gpu::nano_moe_scatter_add_scaled_rows_f32(
-                        &down_out,
-                        &idx_dev,
-                        &w_dev,
-                        &mut routed_result,
-                        m,
-                        d,
-                        Some(stream),
-                    )?;
-                }
+                work.push(gpu::ExpertRows { address, rows: &groups[expert as usize] });
             }
+            runner.run(&work, &mut routed_result, stream)?;
             if measure {
                 stream.sync()?;
                 tm.expert_s += compute_start.elapsed().as_secs_f64();
             }
         }
-        if let Some(ev) = copy_event.take() {
-            ev.synchronize()?;
-        }
+        drop(runner);
 
         let combine_start = Instant::now();
         let mut routed_norm_out = DeviceBuf::<f32>::alloc(tokens * d)?;
