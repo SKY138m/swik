@@ -3,9 +3,8 @@
 ## Pull requests
 
 - Open pull requests against `nightly`.
-- Name the branch `feat/`, `fix/`, `perf/`, `docs/` or `release/` plus a few English words, like `fix/ssd-read-retry`.
 - One feature or fix per pull request.
-- Title pull requests and commits `module : what changed`, like `warehouse : retry failed SSD reads`.
+- Title pull requests and commits `type(module): what changed`, like `fix(warehouse): retry failed SSD reads`.
 - Say whether AI wrote any of it.
 
 ## Testing
