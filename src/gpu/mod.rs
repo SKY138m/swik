@@ -461,6 +461,11 @@ impl GpuStream {
         check_hip(unsafe { ffi::my_hip_stream_sync(self.raw) }, "stream_sync")
     }
 
+    /// Wait for all streams on the current device.
+    pub fn sync_all() -> Result<(), String> {
+        check_hip(unsafe { ffi::my_hip_stream_sync(ptr::null_mut()) }, "device_sync")
+    }
+
     pub fn begin_capture(&self) -> Result<(), String> {
         check_hip(
             unsafe { ffi::my_hip_stream_begin_capture(self.raw) },

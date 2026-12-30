@@ -1733,7 +1733,7 @@ int32_t my_hip_nano_expert_plan(
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
     const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, int32_t layer,
-    void* stream
+    uint32_t* promo_late, void* stream
 );
 
 /// Copy one matrix of the plan's host-resident experts into its scratch slots: the

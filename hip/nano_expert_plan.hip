@@ -34,6 +34,7 @@ struct PlanArgs {
     const uint32_t* promo_ready;
     uint64_t        promo_mask;
     uint32_t        promo_epoch;
+    uint32_t*       promo_late;
     int32_t         layer;
 };
 
@@ -45,7 +46,10 @@ __global__ void __launch_bounds__(kPlanItems) nano_expert_plan_kernel(const Plan
     const int i = threadIdx.x, n = a.tokens * a.used;
     if (i < n) s_id[i] = a.ids[i];
     if (i == 0 && ((a.promo_mask >> a.layer) & 1ull) != 0) {
-        (void)promo_wait(&a.promo_ready[a.layer], a.promo_epoch, nullptr, 0, kPromoPolls);
+        if (!promo_wait(&a.promo_ready[a.layer], a.promo_epoch, nullptr, 0, kPromoPolls) &&
+            a.promo_late != nullptr) {
+            __hip_atomic_store(a.promo_late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
     expert_barrier();
 
@@ -311,12 +315,13 @@ int32_t my_hip_nano_expert_plan(
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
     const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, int32_t layer,
-    void* stream
+    uint32_t* promo_late, void* stream
 ) {
     if (ids == nullptr || probs == nullptr || table == nullptr || weights == nullptr ||
         plan == nullptr || tokens <= 0 || used <= 0 || tokens * used > kPlanItems ||
         scratch_slots < 0 || scratch_slots > kPlanCopies || (scratch_slots > 0 && scratch == 0) ||
-        layer < 0 || layer >= kBoardLayers || (promo_mask != 0 && promo_ready == nullptr)) {
+        layer < 0 || layer >= kBoardLayers ||
+        (promo_mask != 0 && (promo_ready == nullptr || promo_late == nullptr))) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     PlanArgs a{};
@@ -337,6 +342,7 @@ int32_t my_hip_nano_expert_plan(
     a.promo_ready = promo_ready;
     a.promo_mask = promo_mask;
     a.promo_epoch = promo_epoch;
+    a.promo_late = promo_late;
     a.layer = layer;
     hipLaunchKernelGGL(nano_expert_plan_kernel, dim3(1), dim3(kPlanItems), 0,
                        static_cast<hipStream_t>(stream), a);

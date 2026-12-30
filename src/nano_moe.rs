@@ -3388,8 +3388,9 @@ mod verify_group_tests {
 
 impl Drop for NanoMoeModel {
     fn drop(&mut self) {
-        // Promotion copies run on their own stream.  Do not free the slots or
-        // RAM ranges they read and write before the copies have finished.
-        let _ = self.router_stream.sync();
+        // Promotion copies, pass fetch and the current pass can still be on
+        // their own streams.  Do not free slots, RAM ranges or scratch while
+        // any of them may use those buffers.
+        let _ = gpu::GpuStream::sync_all();
     }
 }

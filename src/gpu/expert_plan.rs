@@ -22,6 +22,8 @@ pub const PROMO_LAYERS: usize = 64;
 #[derive(Clone, Copy)]
 pub struct PromoOrder {
     pub ready: *const u32,
+    /// Host-visible flag the plan kernel raises if a promotion wait times out.
+    pub late: *mut u32,
     pub epoch: u32,
     pub mask: u64,
 }
@@ -29,7 +31,7 @@ pub struct PromoOrder {
 impl PromoOrder {
     /// No layer has pending promotions.
     pub const fn none() -> Self {
-        Self { ready: ptr::null(), epoch: 0, mask: 0 }
+        Self { ready: ptr::null(), late: ptr::null_mut(), epoch: 0, mask: 0 }
     }
 }
 
@@ -303,7 +305,9 @@ impl ExpertPlan {
         if items == 0 || items > PLAN_ITEMS || ids.len() < items || probs.len() < items {
             return Err(format!("expert plan: {tokens} tokens with {used} experts"));
         }
-        if layer >= PROMO_LAYERS || (promo.mask != 0 && promo.ready.is_null()) {
+        if layer >= PROMO_LAYERS
+            || (promo.mask != 0 && (promo.ready.is_null() || promo.late.is_null()))
+        {
             return Err("expert plan: invalid promotion wait".into());
         }
         let mut buf = DeviceBuf::<u8>::alloc(PLAN_BYTES)?;
@@ -329,6 +333,7 @@ impl ExpertPlan {
                     promo.mask,
                     promo.epoch,
                     layer as i32,
+                    promo.late,
                     stream.as_ptr(),
                 )
             },

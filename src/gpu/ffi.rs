@@ -1646,6 +1646,7 @@ unsafe extern "C" {
         promo_mask: u64,
         promo_epoch: u32,
         layer: i32,
+        promo_late: *mut u32,
         stream: *mut c_void,
     ) -> i32;
 
