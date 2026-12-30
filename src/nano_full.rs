@@ -751,7 +751,11 @@ impl NanoFullModel {
             // One wait for all results.
             match &logits_dev {
                 Some(logits_dev) if want_logits => logits = Some(logits_dev.to_vec(Some(stream))?),
-                _ => stream.sync()?,
+                _ => {
+                    let (launch_s, wait) = (token_start.elapsed().as_secs_f64(), Instant::now());
+                    stream.sync()?;
+                    moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
+                }
             }
             if want_hidden {
                 token_io.hidden.wait(stream)?;
@@ -1501,7 +1505,9 @@ impl NanoFullModel {
                     Some(stream),
                 )?;
             }
+            let (launch_s, wait) = (batch_start.elapsed().as_secs_f64(), Instant::now());
             stream.sync()?;
+            moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
             vrt.hidden.wait(stream)?;
             let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();
             let argmax_ids: Vec<u32> = unsafe {

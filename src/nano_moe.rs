@@ -449,6 +449,7 @@ struct VerifyRuntime {
     /// Latent rows for the CPU and the CPU's expert outputs per output slot.
     cpu_latent: gpu::HostMail,
     cpu_down_pinned: HostPinnedBuf,
+    prof_launch_s: f64,
     prof_router_wait_s: f64,
     prof_ensure_host_s: f64,
     prof_miss_groups: u64,
@@ -472,6 +473,7 @@ impl VerifyRuntime {
             scratch_init: false,
             cpu_latent: gpu::HostMail::new(tokens * d * 4)?,
             cpu_down_pinned: HostPinnedBuf::alloc(tokens * used * d * 4, false)?,
+            prof_launch_s: 0.0,
             prof_router_wait_s: 0.0,
             prof_ensure_host_s: 0.0,
             prof_miss_groups: 0,
@@ -2511,20 +2513,35 @@ impl NanoMoeModel {
         Ok(out)
     }
 
-    /// Cumulative speculative-verify host profiling counters (router event
-    /// wait, `ensure_experts_verify_*` host time, miss groups, miss items).
-    pub fn verify_prof_stats(&self) -> (f64, f64, u64, u64) {
+    /// Note how long the host took to queue a pass and then waited for it.
+    pub(crate) fn note_gpu_pass(&mut self, launch_s: f64, wait_s: f64) {
+        if !self.gpu_pass_on() {
+            return;
+        }
+        nano_profile::note_host("launch", launch_s);
+        nano_profile::note_host("wait_for_gpu", wait_s);
+        if let Some(v) = self.verify.as_mut() {
+            v.prof_launch_s += launch_s;
+            v.prof_router_wait_s += wait_s;
+        }
+    }
+
+    /// Cumulative speculative-verify host profiling counters (queueing of
+    /// GPU-only passes, waits for the GPU, `ensure_experts_verify_*` host time,
+    /// miss groups, miss items).
+    pub fn verify_prof_stats(&self) -> (f64, f64, f64, u64, u64) {
         self.verify
             .as_ref()
             .map(|v| {
                 (
+                    v.prof_launch_s,
                     v.prof_router_wait_s,
                     v.prof_ensure_host_s,
                     v.prof_miss_groups,
                     v.prof_miss_items,
                 )
             })
-            .unwrap_or((0.0, 0.0, 0, 0))
+            .unwrap_or((0.0, 0.0, 0.0, 0, 0))
     }
 
     /// Drain the expert copies.  Called on verify error cleanup before discarding deferred observations.
@@ -2602,6 +2619,7 @@ impl NanoMoeModel {
         v.scratch_slots = old.scratch_slots;
         v.scratch_cap = old.scratch_cap;
         v.scratch_init = true;
+        v.prof_launch_s = old.prof_launch_s;
         v.prof_router_wait_s = old.prof_router_wait_s;
         v.prof_ensure_host_s = old.prof_ensure_host_s;
         v.prof_miss_groups = old.prof_miss_groups;

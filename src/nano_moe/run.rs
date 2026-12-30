@@ -732,10 +732,7 @@ impl NanoMoeModel {
         if !std::mem::take(&mut self.gpu_pass.on) {
             return Ok(());
         }
-        let t = Instant::now();
         stream.sync()?;
-        let wait_s = t.elapsed().as_secs_f64();
-        nano_profile::note_host("wait_for_gpu", wait_s);
         let t = Instant::now();
         let used = self.cfg.n_expert_used;
         let (tokens, room) = (self.gpu_pass.tokens, self.gpu_pass.mail_tokens);
@@ -782,7 +779,6 @@ impl NanoMoeModel {
         let host_s = t.elapsed().as_secs_f64();
         nano_profile::note_host("ensure_experts", host_s);
         if let Some(v) = self.verify.as_mut() {
-            v.prof_router_wait_s += wait_s;
             v.prof_ensure_host_s += host_s;
         }
         Ok(())

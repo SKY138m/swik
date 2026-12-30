@@ -1272,10 +1272,10 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 (after.staging_wait_s - before.staging_wait_s).max(0.0),
                 after.ram_evictions.saturating_sub(before.ram_evictions),
             );
-            let (rw, eh, mg, mi) = model.moe.verify_prof_stats();
+            let (launch, rw, eh, mg, mi) = model.moe.verify_prof_stats();
             if mg > 0 || rw > 0.0 {
                 println!(
-                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
+                    "[decode-verify-prof] launch={launch:.3}s gpu_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
                     rw, eh, mg, mi, model.moe.verify_cpu_computed()
                 );
             }

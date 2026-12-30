@@ -1943,9 +1943,21 @@ The experiment was therefore not adopted and no output kernel was changed.
 
 `nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting
 loop.  The target model decides every token; what follows only changes how many
-of them one round confirms and what a round costs.  These parts were written
-without a GPU at hand: unit tests cover the host logic and the kernels compile,
-but **neither speed nor GPU output has been measured yet**.
+of them one round confirms and what a round costs.
+
+Decode speed in tok/s on a rented PC (RX 9070 XT, Ryzen 9 9900X, 30 GB RAM,
+WSL2, one run each, greedy, `--mtp-auto --pinned-ram --ram-experts-gib 20`):
+
+| Prompt, tokens written | VRAM slots | `c3b67ec` | `31022d0` |
+|---|---|---|---|
+| Python module, 512 | 5,000 | 54.7 | 106.4 |
+| Rust module, 512 | 5,000 | 57.9 | 116.9 |
+| Edit of a 150-line file, 512 | 5,000 | 61.7 | 113.2 |
+| Edit of a 150-line file, 2,500 | 5,000 | 65.4 | 110.2 |
+| Python module, 512 | all that fit | 57.0 | 112.3 |
+
+The first 500 characters of the Python answer are the same in both versions; the
+rest of the answers was not compared.
 
 - Copies of repeated text grow up to 31 tokens per round while they are right.
 - After an edit inside a copy, 3 matching tokens nearby restart it.
