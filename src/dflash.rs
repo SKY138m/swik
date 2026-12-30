@@ -473,7 +473,7 @@ impl DFlashModel {
             for i in 0..n_valid.min(branch_cap) {
                 let lp = scored[i].1 - lse;
                 if i == 0 || lp > -4.5 {
-                    frontier.push((parent_lp + lp, parent_idx, scored[i].0, parent_depth + 1));
+                    frontier.push((parent_lp + accept_lp(lp), parent_idx, scored[i].0, parent_depth + 1));
                 }
             }
         };
@@ -512,6 +512,15 @@ impl DFlashModel {
             masks,
         })
     }
+}
+
+/// Log of how often the target takes a child to which the drafter gives the log
+/// probability `lp`.  The drafter is too sure of itself; the two numbers are a
+/// logistic fit over the rounds of `benchmarks/tokens`.
+fn accept_lp(lp: f32) -> f32 {
+    let lp = lp.clamp(-9.0, -0.005);
+    let logit = lp - (-lp.exp_m1()).ln();
+    -(-(0.81 * logit - 0.66)).exp().ln_1p()
 }
 
 pub struct DFlashState {
