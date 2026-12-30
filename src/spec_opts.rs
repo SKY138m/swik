@@ -11,7 +11,9 @@ pub const SPEC_USAGE: &str = "\
        --mtp-wide <N>              Draft up to N MTP tokens (4..7) while measured gain exceeds cost\n\
        --mtp-prefetch              Read predicted experts from the SSD while drafting\n\
        --mtp-skip-miss <F>         Skip experts outside VRAM whose weight share is below F\n\
-                                   (0.01..0.09; may change the output)";
+                                   (0.01..0.09; may change the output)\n\
+       --mtp-accept-margin <X>     Keep a draft token whose logit is within X of the chosen one\n\
+                                   (0.05..3; may change the output)";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
@@ -30,6 +32,9 @@ pub struct SpecOptions {
     pub prefetch: bool,
     /// Weight share below which a missed expert is skipped; 0 is off.
     pub skip_miss: f32,
+    /// Largest logit distance at which a draft replaces the target's choice;
+    /// 0 keeps only exact matches.
+    pub accept_margin: f32,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -62,6 +67,7 @@ impl SpecOptions {
             "--mtp-wide" => self.wide = number(flag, &value()?, 4, 7)?,
             "--mtp-prefetch" => self.prefetch = true,
             "--mtp-skip-miss" => self.skip_miss = decimal(flag, &value()?, 0.01, 0.09)?,
+            "--mtp-accept-margin" => self.accept_margin = decimal(flag, &value()?, 0.05, 3.0)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -78,6 +84,14 @@ impl SpecOptions {
             })?;
         }
         Ok(out)
+    }
+}
+
+/// Whether `draft` stands in for the target's `chosen` token.
+pub fn accepts(logits: &[f32], chosen: u32, draft: u32, margin: f32) -> bool {
+    match (logits.get(draft as usize), logits.get(chosen as usize)) {
+        (Some(d), Some(c)) => *d >= *c - margin,
+        _ => false,
     }
 }
 
@@ -375,6 +389,15 @@ mod tests {
         // Tokens that cost as much as a whole round are not worth a guess.
         let dear = trained(1.0, 30.0);
         assert!(!dear.go_on(&[5.0, 5.0]));
+    }
+
+    #[test]
+    fn near_ties_are_accepted_within_the_margin() {
+        let logits = [1.0, 9.0, 8.8, f32::NAN];
+        assert!(accepts(&logits, 1, 2, 0.3));
+        assert!(!accepts(&logits, 1, 2, 0.1));
+        assert!(!accepts(&logits, 1, 3, 3.0));
+        assert!(!accepts(&logits, 1, 4, 3.0));
     }
 
     #[test]

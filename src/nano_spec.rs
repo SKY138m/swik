@@ -28,7 +28,7 @@ use crate::nano_mtp::{
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_opts::{copy_after_drafts, CopyLength, CopyResume, SpecOptions, WidthPolicy};
+use crate::spec_opts::{accepts, copy_after_drafts, CopyLength, CopyResume, SpecOptions, WidthPolicy};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -860,7 +860,8 @@ impl SpecSession {
             model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
         }
         let verify_start = Instant::now();
-        let mut plan = if sampler.is_some() {
+        let margin = self.cfg.opts.accept_margin;
+        let mut plan = if sampler.is_some() || margin > 0.0 {
             model.forward_verify_sampled(&candidates, self.cfg.timing, stream)?
         } else {
             model.forward_verify_argmax_timed(&candidates, self.cfg.timing, stream)?
@@ -873,7 +874,12 @@ impl SpecSession {
                 Some(s) => s.sample_logits(model.verify_logits(&plan, accepted)?)?,
                 None => plan.argmax_ids[accepted],
             };
-            if drafts.get(accepted) != Some(&token) {
+            let Some(&draft) = drafts.get(accepted) else {
+                break token;
+            };
+            let near = margin > 0.0
+                && accepts(model.verify_logits(&plan, accepted)?, token, draft, margin);
+            if draft != token && !near {
                 break token;
             }
             accepted += 1;
