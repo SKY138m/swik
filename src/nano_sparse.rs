@@ -1427,19 +1427,10 @@ impl NanoSparseModel {
                     Some(stream),
                 )?;
                 let mut allowed_dev = DeviceBuf::<i32>::alloc(mb)?;
-                let mut nsel_sub_dev = DeviceBuf::<i32>::alloc(mb)?;
                 let byte_offset = start * std::mem::size_of::<i32>();
                 gpu::memcpy_h2d_async(
                     allowed_dev.as_mut_ptr() as *mut std::ffi::c_void,
                     unsafe { (allowed_ptr as *const u8).add(byte_offset) }
-                        as *const std::ffi::c_void,
-                    mb * std::mem::size_of::<i32>(),
-                    Some(stream),
-                )?;
-                prompt_upload.record(Some(stream))?;
-                gpu::memcpy_h2d_async(
-                    nsel_sub_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                    unsafe { (nsel_ptr as *const u8).add(byte_offset) }
                         as *const std::ffi::c_void,
                     mb * std::mem::size_of::<i32>(),
                     Some(stream),
@@ -1476,8 +1467,10 @@ impl NanoSparseModel {
                     )?;
                 }
                 if any_dense {
+                    // The real cell count, not the one capped at top_k: rows
+                    // with more than top_k cells keep their selection.
                     gpu::nano_sparse_fill_dense_indices_u32(
-                        Some(&nsel_sub_dev),
+                        Some(&allowed_dev),
                         0,
                         &mut selected_sub,
                         mb,
