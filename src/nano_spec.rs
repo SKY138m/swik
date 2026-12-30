@@ -29,7 +29,7 @@ use crate::nano_mtp::{
 };
 use crate::sampling::TokenSampler;
 use crate::spec_policy::{
-    common_tail, copy_after_drafts, find_in_files, CopyLength, CopyResume, CopySource, WidthPolicy,
+    common_tail, copy_after_drafts, draft_head_rows, find_in_files, CopyLength, CopyResume, CopySource, WidthPolicy,
 };
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
@@ -771,6 +771,8 @@ impl SpecSession {
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let NanoFullModel { gpu, cpu, mtp, moe, .. } = model;
         let mtp = mtp.as_mut().ok_or("MTP model is missing")?;
+        let hist = self.suffix.as_ref().map_or(&[][..], |s| s.history());
+        let head_rows = draft_head_rows(hist, cpu.cfg.n_vocab);
         let mut drafts = Vec::with_capacity(width);
         let mut margins = Vec::with_capacity(width);
         let mut token = current;
@@ -791,6 +793,7 @@ impl SpecSession {
                     h.as_deref(),
                     token,
                     true,
+                    head_rows,
                     stream,
                 )?
             };

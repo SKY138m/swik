@@ -1107,6 +1107,7 @@ impl NanoMtpModel {
         h_prev_host: Option<&[f32]>,
         token: u32,
         want_margin: bool,
+        head_rows: usize,
         stream: &GpuStream,
     ) -> Result<(u32, f32), String> {
         if self.calibration {
@@ -1360,11 +1361,9 @@ impl NanoMtpModel {
             cfg.rms_eps,
             Some(stream),
         )?;
-        let logits_dev = if let Some(own) = self.own_output_matrix.as_ref() {
-            qmatmul(&self.h_chain_dev, own, cfg.n_vocab, e, stream)?
-        } else {
-            gpu.output_logits(&self.h_chain_dev, 1, stream)?
-        };
+        let head = self.own_output_matrix.as_ref().unwrap_or(&gpu.output);
+        let rows = head_rows.clamp(1, cfg.n_vocab);
+        let logits_dev = qmatmul(&self.h_chain_dev, head, rows, e, stream)?;
         if want_margin {
             gpu::nano_mtp_argmax_top2_f32(
                 &logits_dev,

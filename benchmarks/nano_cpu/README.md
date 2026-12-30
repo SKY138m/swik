@@ -1957,3 +1957,5 @@ but **neither speed nor GPU output has been measured yet**.
 - Files that the prompt lists with line numbers are also copied without the
   numbers, and passages of the prompt in the escaped form of a JSON string, as
   tool calls write them.
+- A draft step scores the first 131,072 rows of the output head, or all of
+  them while more than 2% of the last 256 tokens lie outside.

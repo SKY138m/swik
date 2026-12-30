@@ -85,6 +85,22 @@ pub fn copy_after_drafts(
         .collect()
 }
 
+/// Rows of the output head that a draft step scores.  Token ids follow how
+/// common a token is, so the first half holds nearly all tokens of code; text
+/// that uses the other half gets the whole head.  A draft missing from the
+/// scored part only costs acceptance.
+pub fn draft_head_rows(hist: &[usize], n_vocab: usize) -> usize {
+    const SHORT: usize = 131_072;
+    const RECENT: usize = 256;
+    let recent = &hist[hist.len().saturating_sub(RECENT)..];
+    let rare = recent.iter().filter(|&&t| t >= SHORT).count();
+    if recent.is_empty() || 50 * rare > recent.len() {
+        n_vocab
+    } else {
+        SHORT.min(n_vocab)
+    }
+}
+
 /// Draft length of long copies: doubles while whole drafts are accepted and
 /// falls back to just past the accepted part otherwise.
 #[derive(Clone, Debug)]
@@ -336,6 +352,18 @@ mod tests {
         assert_eq!(copy(&[3, 4], 4, 1), None);
         assert_eq!(copy(&[3, 8], 3, 7), Some(vec![30, 31]));
         assert_eq!(copy_after_drafts(&[1, 2], &[], &[3], 4, 3), None);
+    }
+
+    #[test]
+    fn rare_tokens_bring_back_the_whole_head() {
+        let mut hist = vec![200_000; 10];
+        assert_eq!(draft_head_rows(&hist, 262_144), 262_144);
+        hist.extend([5; 256]);
+        assert_eq!(draft_head_rows(&hist, 262_144), 131_072);
+        assert_eq!(draft_head_rows(&hist, 1000), 1000);
+        hist.extend([140_000; 6]);
+        assert_eq!(draft_head_rows(&hist, 262_144), 262_144);
+        assert_eq!(draft_head_rows(&[], 262_144), 262_144);
     }
 
     /// Policy trained with rounds that cost `fixed` + `per` ms per token.
