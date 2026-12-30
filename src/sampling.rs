@@ -153,6 +153,15 @@ impl TokenSampler {
         self.params
     }
 
+    /// How far below the best logit a token may be and still be drawn; `None`
+    /// when the choice depends on the whole vocabulary.
+    pub fn window(&self) -> Option<f32> {
+        let SamplingParams { temperature, top_p, min_p, .. } = self.params;
+        // Top-p needs the probability mass of every token.
+        (!self.params.is_greedy() && min_p > 0.0 && top_p >= 1.0)
+            .then(|| (-(min_p as f64).ln() * temperature as f64) as f32)
+    }
+
     /// Sample one token ID directly from a vocabulary logit slice.
     pub fn sample_logits(&mut self, logits: &[f32]) -> Result<u32, String> {
         if logits.is_empty() {
@@ -162,17 +171,30 @@ impl TokenSampler {
             return Ok(argmax_logits(logits));
         }
 
-        // Collect finite candidates, keeping track of the maximum finite logit.
-        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(logits.len());
         let mut max_logit = f32::NEG_INFINITY;
-        for (idx, &v) in logits.iter().enumerate() {
-            if v.is_finite() {
-                if v > max_logit {
-                    max_logit = v;
-                }
-                candidates.push((idx as u32, v));
+        for &v in logits {
+            if v.is_finite() && v > max_logit {
+                max_logit = v;
             }
         }
+        // The vocabulary has 262,144 entries and min-p keeps only a few of
+        // them, so drop the rest before the sort below.
+        let floor = self.window().map_or(f32::NEG_INFINITY, |w| {
+            // Slightly below the threshold; the min-p step applies it exactly.
+            max_logit - w - 1e-3 * (1.0 + max_logit.abs())
+        });
+        let candidates: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite() && **v >= floor)
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        self.sample_candidates(candidates)
+    }
+
+    /// Sample from tokens and their logits, which must include every token
+    /// inside [`Self::window`].
+    pub fn sample_candidates(&mut self, mut candidates: Vec<(u32, f32)>) -> Result<u32, String> {
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -239,6 +261,10 @@ impl TokenSampler {
         if total <= 0.0 {
             return Ok(probs[0].0);
         }
+        // In token order rather than by probability, so that two similar
+        // distributions with the same random number mostly pick the same token
+        // even when they rank the candidates differently.
+        probs.sort_unstable_by_key(|&(id, _)| id);
         let target = self.rng.next_f64() * total;
         let mut acc = 0.0f64;
         for &(id, p) in &probs {
@@ -290,6 +316,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn similar_distributions_pick_the_same_token() {
+        // The two rank tokens 1 and 2 differently; their overlap is 98%.
+        let target = [0.0f32, 2.02, 2.00, 0.5];
+        let draft = [0.0f32, 2.00, 2.02, 0.5];
+        let params = SamplingParams {
+            seed: Some(7),
+            ..SamplingParams::nano_default()
+        };
+        let mut a = TokenSampler::new(params).unwrap();
+        let mut b = a.clone();
+        let same = (0..2000)
+            .filter(|_| a.sample_logits(&target).unwrap() == b.sample_logits(&draft).unwrap())
+            .count();
+        assert!(same > 1900, "{same}");
+    }
+
+    #[test]
     fn nano_defaults_match_model_card() {
         let p = SamplingParams::nano_default();
         assert_eq!(p.temperature, 1.0);
@@ -326,6 +369,25 @@ mod tests {
         assert!(p.validate().is_err());
         p.min_p = 1.5;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn candidates_draw_like_the_whole_vocabulary() {
+        let logits: Vec<f32> = (0..500).map(|i| (i * 37 % 101) as f32 * 0.1).collect();
+        for (temperature, top_k) in [(1.0, 0), (0.6, 0), (1.0, 5)] {
+            let params = SamplingParams { temperature, top_k, seed: Some(3), ..SamplingParams::nano_default() };
+            let mut a = TokenSampler::new(params).unwrap();
+            let mut b = a.clone();
+            let floor = 10.0 - a.window().unwrap() - 0.01;
+            let mut few: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).filter(|c| c.1 >= floor).collect();
+            few.reverse();
+            for _ in 0..50 {
+                assert_eq!(a.sample_logits(&logits), b.sample_candidates(few.clone()));
+            }
+        }
+        let top_p = SamplingParams { top_p: 0.9, ..SamplingParams::nano_default() };
+        assert_eq!(TokenSampler::new(top_p).unwrap().window(), None);
+        assert_eq!(TokenSampler::new(SamplingParams::greedy()).unwrap().window(), None);
     }
 
     #[test]
@@ -427,6 +489,32 @@ mod tests {
             (480..=620).contains(&hot_zero),
             "hot sampler should be close to uniform: {hot_zero}"
         );
+    }
+
+    #[test]
+    fn min_p_prefilter_keeps_the_same_draws() {
+        // A tiny top_p cut forces the full-vocabulary path without changing
+        // which tokens min-p keeps.
+        let mut rng = SplitMix64::new(5);
+        let params = SamplingParams {
+            min_p: 0.02,
+            top_p: 1.0,
+            seed: Some(3),
+            ..SamplingParams::nano_default()
+        };
+        let mut fast = TokenSampler::new(params).unwrap();
+        let mut full = TokenSampler::new(SamplingParams {
+            top_p: 1.0 - f32::EPSILON / 2.0,
+            ..params
+        })
+        .unwrap();
+        for _ in 0..200 {
+            let logits: Vec<f32> = (0..512).map(|_| rng.next_f64() as f32 * 12.0).collect();
+            assert_eq!(
+                fast.sample_logits(&logits).unwrap(),
+                full.sample_logits(&logits).unwrap()
+            );
+        }
     }
 
     #[test]

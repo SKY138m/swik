@@ -1245,9 +1245,29 @@ fn dot_row_q4k_q8k(row_bytes: &[u8], xq: &[Q8KBlock]) -> f32 {
     sumf
 }
 
+/// `x` as bf16 (the upper half of each f32), or None if any value would change.
+pub fn pack_bf16_exact(x: &[f32]) -> Option<Vec<u16>> {
+    x.iter()
+        .map(|v| {
+            let bits = v.to_bits();
+            (bits & 0xFFFF == 0).then_some((bits >> 16) as u16)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_packing_is_exact_or_refused() {
+        let exact = [0.0f32, -1.0, 0.007_812_5, f32::from_bits(0x3F81_0000)];
+        let packed = pack_bf16_exact(&exact).unwrap();
+        for (v, p) in exact.iter().zip(packed) {
+            assert_eq!(v.to_bits(), (p as u32) << 16);
+        }
+        assert!(pack_bf16_exact(&[1.0, 0.1]).is_none());
+    }
     use std::fs;
     use std::path::PathBuf;
 

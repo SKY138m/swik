@@ -1,20 +1,21 @@
 //! Real GPU backend wrapping [`NanoFullModel`] (and optional MTP drafting)
 //! behind the protocol-independent [`ChatBackend`] trait.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::dflash::SuffixDrafter;
+use crate::file_copy::FileCopies;
 use crate::gpu::{self, GpuStream};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::expert::CpuKernel;
 use crate::nano::layout::NanoLayout;
 use crate::nano_full::NanoFullModel;
-use crate::nano_mtp::{MtpLoadOptions, NanoMtpModel};
+use crate::nano_mtp::NanoMtpModel;
+use crate::nano_spec::{MtpSource, PromptHidden, SpecConfig, SpecSession};
+use crate::spec_policy::WidthPolicy;
 use crate::probe::{default_cache_path, load_cache};
-use crate::sampling::{argmax_logits, SamplingParams, TokenSampler};
+use crate::sampling::{SamplingParams, TokenSampler};
 use crate::server::engine::{
     BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
 };
@@ -54,14 +55,17 @@ pub struct NanoBackendConfig {
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
     pub mtp_model: Option<PathBuf>,
-    pub mtp_draft: usize,
+    /// Draft with the MTP block when `mtp_model` is loaded.
+    pub mtp_enabled: bool,
+    pub spec: SpecConfig,
     pub mtp_experts: usize,
     pub mtp_counts: Option<PathBuf>,
     pub mtp_expert_ids: Option<Vec<u32>>,
     pub mtp_kv: usize,
     pub mtp_prefill: usize,
     pub mtp_own_head: bool,
-    pub mtp_suffix: bool,
+    /// Compute some missed experts on the CPU; answers can change.
+    pub mtp_cpu_share: bool,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
 }
@@ -74,18 +78,17 @@ pub struct NanoChatBackend {
     stream: GpuStream,
     prefill_chunk: usize,
     no_prefill_batch: bool,
-    mtp_width: usize,
+    spec: SpecConfig,
+    files: FileCopies,
+    /// Draft acceptance and costs measured in earlier answers.
+    widths: Option<WidthPolicy>,
     mtp_prefill: usize,
-    mtp_suffix: bool,
 }
 
 impl NanoChatBackend {
     pub fn load(cfg: &NanoBackendConfig) -> Result<Self, String> {
         if cfg.freeze_placement && !cfg.cpu_experts {
             return Err("--freeze-placement requires --cpu-experts".into());
-        }
-        if cfg.mtp_draft > 3 {
-            return Err("--mtp-draft must be 0..=3".into());
         }
         if cfg.prefill_chunk == 0 {
             return Err("--prefill-chunk must be >= 1".into());
@@ -120,7 +123,7 @@ impl NanoChatBackend {
             .unwrap_or_else(|| "mistral-5-nano".into());
 
         let warehouse_cfg = build_warehouse_config(cfg, &cpu)?;
-        let mtp = load_optional_mtp(cfg, &stream)?;
+        let mtp = load_optional_mtp(cfg, &cpu, ctx_size, &stream)?;
         let mut model = NanoFullModel::from_cpu_with_mtp(
             cpu,
             cfg.expert_slots,
@@ -130,6 +133,12 @@ impl NanoChatBackend {
             &stream,
         )?;
         configure_cpu_experts(cfg, &mut model, &stream)?;
+        if model.mtp.is_some() {
+            model.moe.warehouse.enable_read_ahead()?;
+            if cfg.mtp_cpu_share {
+                model.moe.enable_verify_cpu(&stream)?;
+            }
+        }
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);
         let free_gib = gpu::free_mem_bytes(cfg.device).unwrap_or(0) as f64 / (GIB as f64);
@@ -160,13 +169,10 @@ impl NanoChatBackend {
             stream,
             prefill_chunk: cfg.prefill_chunk,
             no_prefill_batch: cfg.no_prefill_batch,
-            mtp_width: if cfg.mtp_model.is_some() {
-                cfg.mtp_draft
-            } else {
-                0
-            },
+            spec: cfg.spec.clone(),
+            files: FileCopies::default(),
+            widths: None,
             mtp_prefill: cfg.mtp_prefill,
-            mtp_suffix: cfg.mtp_suffix,
         })
     }
 }
@@ -212,14 +218,18 @@ impl ChatBackend for NanoChatBackend {
 
         let greedy = req.sampling.is_greedy();
         let mut sampler = TokenSampler::new(req.sampling)?;
-        let use_mtp = greedy && self.model.mtp.is_some() && self.mtp_width > 0;
-        let mtp_prompt_hidden = use_mtp && self.mtp_prefill > 0;
-        let max_prompt_hidden_rows = self.mtp_prefill + 1;
+        let use_mtp = self.model.mtp.is_some();
+        let mtp_prefill = if use_mtp { self.mtp_prefill } else { 0 };
+        let mut prompt_hidden = PromptHidden::new(self.model.cfg.n_embd, mtp_prefill);
+        let prompt_u32: Vec<u32> = req
+            .prompt_tokens
+            .iter()
+            .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
+            .collect::<Result<_, _>>()?;
 
         let t_pre = Instant::now();
         let mut first_token: Option<u32> = None;
         let mut last_hidden: Option<Vec<f32>> = None;
-        let mut prompt_hidden_rows: Vec<f32> = Vec::new();
         // Batched prompt chunks use the GPU-only grouped MoE path and bypass
         // the overlap ring safely even when `--cpu-experts` is enabled for
         // decode, keeping multi-thousand-token agent prompts fast.
@@ -227,7 +237,7 @@ impl ChatBackend for NanoChatBackend {
 
         if batch_prompt {
             let n_chunks = req.prompt_tokens.len().div_ceil(self.prefill_chunk);
-            for (ci, part) in req.prompt_tokens.chunks(self.prefill_chunk).enumerate() {
+            for (ci, part) in prompt_u32.chunks(self.prefill_chunk).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(BackendStats {
                         prompt_tokens: req.prompt_tokens.len(),
@@ -237,35 +247,22 @@ impl ChatBackend for NanoChatBackend {
                     });
                 }
                 let last = ci + 1 == n_chunks;
-                let part_u32: Vec<u32> = part
-                    .iter()
-                    .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
-                    .collect::<Result<_, _>>()?;
                 let want_logits = last && !greedy;
                 let want_next = last && greedy;
-                let (step, tail) = if last && mtp_prompt_hidden {
-                    let tail_req = (self.mtp_prefill + 1).min(part.len());
-                    self.model.forward_prompt_chunk_with_hidden_tail(
-                        &part_u32,
-                        want_logits,
-                        want_next,
-                        false,
-                        tail_req,
-                        &self.stream,
-                    )?
-                } else {
-                    let step = self.model.forward_prompt_chunk(
-                        &part_u32,
-                        want_logits,
-                        want_next,
-                        false,
-                        &self.stream,
-                    )?;
-                    (step, Vec::new())
-                };
-                if !tail.is_empty() {
-                    prompt_hidden_rows = tail;
-                }
+                let tail_rows = prompt_hidden.wanted(
+                    ci * self.prefill_chunk,
+                    part.len(),
+                    prompt_u32.len(),
+                );
+                let (step, tail) = self.model.forward_prompt_chunk_with_hidden_tail(
+                    part,
+                    want_logits,
+                    want_next,
+                    false,
+                    tail_rows,
+                    &self.stream,
+                )?;
+                prompt_hidden.push(&tail);
                 if last {
                     first_token = if greedy {
                         step.next_token
@@ -277,7 +274,7 @@ impl ChatBackend for NanoChatBackend {
                 }
             }
         } else {
-            for (i, &token) in req.prompt_tokens.iter().enumerate() {
+            for (i, &tok_u32) in prompt_u32.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(BackendStats {
                         prompt_tokens: req.prompt_tokens.len(),
@@ -286,11 +283,10 @@ impl ChatBackend for NanoChatBackend {
                         ..Default::default()
                     });
                 }
-                let last = i + 1 == req.prompt_tokens.len();
-                let tok_u32 = u32::try_from(token).map_err(|_| "prompt token id overflows u32")?;
+                let last = i + 1 == prompt_u32.len();
                 let want_logits = last && !greedy;
                 let want_next = last && greedy;
-                let want_hidden = use_mtp && (last || mtp_prompt_hidden);
+                let want_hidden = use_mtp && (last || mtp_prefill > 0);
                 let step = if want_hidden {
                     self.model.forward_token_hidden(
                         tok_u32,
@@ -310,12 +306,7 @@ impl ChatBackend for NanoChatBackend {
                 };
                 if want_hidden {
                     if let Some(h) = step.hidden.as_ref() {
-                        prompt_hidden_rows.extend_from_slice(h);
-                        let max_elems = max_prompt_hidden_rows * self.model.cfg.n_embd;
-                        if prompt_hidden_rows.len() > max_elems {
-                            let remove = prompt_hidden_rows.len() - max_elems;
-                            prompt_hidden_rows.drain(0..remove);
-                        }
+                        prompt_hidden.push(h);
                     }
                 }
                 if last {
@@ -332,48 +323,7 @@ impl ChatBackend for NanoChatBackend {
 
         let _ = self.model.moe.prompt_boundary(&self.stream)?;
 
-        if mtp_prompt_hidden {
-            let e = self.model.cfg.n_embd;
-            let rows = prompt_hidden_rows.len() / e;
-            if rows >= 2 {
-                let tail_start = req.prompt_tokens.len().saturating_sub(rows);
-                let kv_cap = self
-                    .model
-                    .mtp
-                    .as_ref()
-                    .map(|m| m.kv_window.saturating_sub(1))
-                    .unwrap_or(0);
-                let eff = rows.saturating_sub(1).min(self.mtp_prefill).min(kv_cap);
-                let tok_start = req.prompt_tokens.len().saturating_sub(eff);
-                let NanoFullModel {
-                    gpu,
-                    cpu,
-                    mtp,
-                    ..
-                } = &mut self.model;
-                if let Some(mtp) = mtp.as_mut() {
-                    for p in tok_start..req.prompt_tokens.len() {
-                        let Some(row) = (p - 1).checked_sub(tail_start) else {
-                            continue;
-                        };
-                        if row + 1 > rows {
-                            continue;
-                        }
-                        let h = &prompt_hidden_rows[row * e..(row + 1) * e];
-                        let tok_u32 = u32::try_from(req.prompt_tokens[p])
-                            .map_err(|_| "prompt token id overflows u32")?;
-                        let _ = mtp.forward_step(gpu, &cpu.gguf, h, tok_u32, false, &self.stream)?;
-                    }
-                }
-            }
-        }
-        if last_hidden.is_none() && !prompt_hidden_rows.is_empty() {
-            let e = self.model.cfg.n_embd;
-            let rows = prompt_hidden_rows.len() / e;
-            if rows > 0 {
-                last_hidden = Some(prompt_hidden_rows[(rows - 1) * e..rows * e].to_vec());
-            }
-        }
+        prompt_hidden.prefill(&mut self.model, &prompt_u32, &self.stream)?;
 
         let prompt_secs = t_pre.elapsed().as_secs_f64();
         let mut current = first_token.ok_or("prompt produced no next token")? as usize;
@@ -385,17 +335,13 @@ impl ChatBackend for NanoChatBackend {
         let mut stopped_on_callback = false;
 
         if use_mtp {
-            let mut h_pending = last_hidden.ok_or("MTP drafting needs prompt hidden state")?;
-            let mut suffix = if self.mtp_suffix {
-                Some(SuffixDrafter::new(&req.prompt_tokens))
-            } else {
-                None
-            };
-            let width = self.mtp_width.clamp(1, 3);
-            let e = self.model.cfg.n_embd;
-            let vocab = self.model.cfg.n_vocab;
-
-            while completion_tokens < req.max_tokens {
+            let hidden = last_hidden
+                .or_else(|| prompt_hidden.last())
+                .ok_or("MTP drafting needs prompt hidden state")?;
+            let mut spec = SpecSession::new(self.spec.clone(), &req.prompt_tokens, hidden)?
+                .with_widths(self.widths.take())
+                .with_files(self.files.prepare(&req.prompt_tokens, &self.tokenizer));
+            'answer: while completion_tokens < req.max_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     stopped_on_cancel = true;
                     break;
@@ -404,150 +350,40 @@ impl ChatBackend for NanoChatBackend {
                     stopped_on_eos = true;
                     break;
                 }
-                if let Some(s) = suffix.as_mut() {
-                    s.push(current, true);
-                }
-
-                let rem = req.max_tokens - completion_tokens;
-                let round_w = width.min(rem.saturating_sub(1));
-                if round_w == 0 {
-                    completion_tokens += 1;
-                    let bytes = self.tokenizer.decode_token_bytes(current);
-                    if on_token(current, &bytes)? == BackendStepControl::Stop {
-                        stopped_on_callback = true;
-                    }
-                    break;
-                }
-
-                let start_cache = {
-                    let mtp = self.model.mtp.as_mut().ok_or("MTP missing")?;
-                    mtp.trim_cache_for(round_w + 1, &self.stream)?;
-                    mtp.cache_tokens()
-                };
-
-                let mut drafts: Vec<u32> = Vec::with_capacity(round_w);
-                let mut suffix_used = false;
-                if let Some(s) = suffix.as_ref() {
-                    if let Some(stoks) = s.peek_long(round_w, round_w, 8) {
-                        if let Ok(conv) = stoks
-                            .iter()
-                            .map(|&t| u32::try_from(t))
-                            .collect::<Result<Vec<_>, _>>()
-                        {
-                            drafts.extend_from_slice(&conv);
-                            suffix_used = true;
-                        }
-                    }
-                }
-                if !suffix_used {
-                    let mut h_mtp = h_pending.clone();
-                    let mut tok_mtp = u32::try_from(current).map_err(|_| "token overflows u32")?;
-                    for _ in 0..round_w {
-                        let step = {
-                            let NanoFullModel {
-                                gpu,
-                                cpu,
-                                mtp,
-                                ..
-                            } = &mut self.model;
-                            let mtp = mtp.as_mut().ok_or("MTP missing")?;
-                            mtp.forward_step(gpu, &cpu.gguf, &h_mtp, tok_mtp, false, &self.stream)?
-                        };
-                        let draft = step.next_token.ok_or("MTP produced no draft token")?;
-                        drafts.push(draft);
-                        h_mtp = step.hidden;
-                        tok_mtp = draft;
-                    }
-                }
-
-                let mut candidates = Vec::with_capacity(1 + drafts.len());
-                candidates.push(u32::try_from(current).map_err(|_| "token overflows u32")?);
-                candidates.extend_from_slice(&drafts);
-                let mut plan = self.model.forward_verify(&candidates, &self.stream)?;
-                let mut accepted_drafts = 0usize;
-                for (i, &draft) in drafts.iter().enumerate() {
-                    let pred = argmax_logits(&plan.logits[i * vocab..(i + 1) * vocab]);
-                    if pred == draft {
-                        accepted_drafts += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let accepted_total = 1 + accepted_drafts;
-                let bonus = argmax_logits(
-                    &plan.logits[(accepted_total - 1) * vocab..accepted_total * vocab],
-                ) as usize;
-                self.model
-                    .commit_verify(&mut plan, accepted_total, &self.stream)?;
-
-                // Sync MTP KV cache to match the accepted prefix.
-                if suffix_used {
-                    let NanoFullModel {
-                        gpu,
-                        cpu,
-                        mtp,
-                        ..
-                    } = &mut self.model;
-                    if let Some(mtp) = mtp.as_mut() {
-                        let _ = mtp.forward_step(
-                            gpu,
-                            &cpu.gguf,
-                            &h_pending,
-                            candidates[0],
-                            false,
-                            &self.stream,
-                        )?;
-                        for i in 0..accepted_drafts {
-                            let h_row = &plan.hidden[i * e..(i + 1) * e];
-                            let _ = mtp.forward_step(
-                                gpu,
-                                &cpu.gguf,
-                                h_row,
-                                drafts[i],
-                                false,
-                                &self.stream,
-                            )?;
-                        }
-                    }
-                } else if let Some(mtp) = self.model.mtp.as_mut() {
-                    mtp.truncate_cache(start_cache + accepted_total)?;
-                }
-
-                // Emit `current` and any accepted draft tokens.
-                let mut emit_list = Vec::with_capacity(accepted_total);
-                emit_list.push(current);
-                for &d in &drafts[..accepted_drafts] {
-                    emit_list.push(d as usize);
-                }
-                let mut stop_now = false;
-                for (idx, tok) in emit_list.into_iter().enumerate() {
-                    if completion_tokens >= req.max_tokens {
-                        stop_now = true;
-                        break;
-                    }
-                    if idx > 0 {
-                        if !req.ignore_eos && self.tokenizer.is_stop_token(tok) {
-                            stopped_on_eos = true;
-                            stop_now = true;
-                            break;
-                        }
-                        if let Some(s) = suffix.as_mut() {
-                            s.push(tok, true);
-                        }
+                let round = spec.step(
+                    &mut self.model,
+                    u32::try_from(current).map_err(|_| "token id overflows u32")?,
+                    req.max_tokens - completion_tokens,
+                    (!greedy).then_some(&mut sampler),
+                    &self.stream,
+                )?;
+                for (i, &tok) in round.tokens.iter().enumerate() {
+                    let tok = tok as usize;
+                    if i > 0 && !req.ignore_eos && self.tokenizer.is_stop_token(tok) {
+                        stopped_on_eos = true;
+                        break 'answer;
                     }
                     completion_tokens += 1;
                     let bytes = self.tokenizer.decode_token_bytes(tok);
                     if on_token(tok, &bytes)? == BackendStepControl::Stop {
                         stopped_on_callback = true;
-                        stop_now = true;
-                        break;
+                        break 'answer;
                     }
                 }
-                if stop_now {
-                    break;
+                match round.next {
+                    Some(next) => current = next as usize,
+                    None => break,
                 }
-                h_pending = plan.hidden[(accepted_total - 1) * e..accepted_total * e].to_vec();
-                current = bonus;
+            }
+            let secs = t_dec.elapsed().as_secs_f64();
+            eprintln!(
+                "[swik serve] {}: {completion_tokens} tokens, {:.1} tok/s",
+                spec.stats.summary(),
+                completion_tokens as f64 / secs.max(1e-9)
+            );
+            self.widths = spec.into_widths();
+            if let Some(line) = self.model.moe.warehouse.read_ahead_summary() {
+                eprintln!("[swik serve] {line}");
             }
         } else {
             while completion_tokens < req.max_tokens {
@@ -708,56 +544,26 @@ fn configure_cpu_experts(
 
 fn load_optional_mtp(
     cfg: &NanoBackendConfig,
+    cpu: &NanoCpuModel,
+    ctx_size: usize,
     stream: &GpuStream,
 ) -> Result<Option<NanoMtpModel>, String> {
-    let Some(ref path) = cfg.mtp_model else {
+    let Some(path) = cfg.mtp_model.clone().filter(|_| cfg.mtp_enabled) else {
         return Ok(None);
     };
-    if cfg.mtp_draft == 0 {
-        return Ok(None);
-    }
-    let expert_ids = if let Some(ref ids) = cfg.mtp_expert_ids {
-        ids.clone()
-    } else if cfg.mtp_experts == 512 {
-        (0..512u32).collect()
-    } else if let Some(ref counts_path) = cfg.mtp_counts {
-        load_top_mtp_ids(counts_path, cfg.mtp_experts)?
-    } else {
-        return Err(format!(
-            "--mtp-experts {} requires --mtp-counts PATH or --mtp-expert-ids LIST (or 512)",
-            cfg.mtp_experts
-        ));
-    };
-    let opts = MtpLoadOptions {
-        expert_ids,
-        calibration: false,
+    let source = MtpSource {
+        path,
+        experts: cfg.mtp_experts,
         kv_tokens: cfg.mtp_kv.max(1),
+        expert_ids: cfg.mtp_expert_ids.clone(),
+        counts: cfg.mtp_counts.clone(),
         own_embedding: cfg.mtp_own_head,
         own_output: cfg.mtp_own_head,
+        calibration: false,
     };
-    let m = NanoMtpModel::from_path(path, opts, stream)?;
-    Ok(Some(m))
-}
-
-fn load_top_mtp_ids(path: &Path, keep: usize) -> Result<Vec<u32>, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let arr = val
-        .get("counts")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("{}: missing counts array", path.display()))?;
-    let counts: Vec<u64> = arr
-        .iter()
-        .map(|v| v.as_u64().ok_or_else(|| "invalid MTP count".to_string()))
-        .collect::<Result<_, _>>()?;
-    let mut order: Vec<u32> = (0..counts.len() as u32).collect();
-    order.sort_by(|&a, &b| {
-        counts[b as usize]
-            .cmp(&counts[a as usize])
-            .then_with(|| a.cmp(&b))
-    });
-    order.truncate(keep);
-    Ok(order)
+    source
+        .load(cpu, cfg.expert_slots, ctx_size, cfg.device, stream, &|line| {
+            eprintln!("{line}")
+        })
+        .map(Some)
 }

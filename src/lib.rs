@@ -3,6 +3,7 @@ pub mod chat;
 #[cfg(feature = "hip")]
 pub mod dflash;
 pub mod engine;
+pub mod expert_ahead;
 pub mod gguf;
 #[cfg(feature = "hip")]
 pub mod glimmer_gpu;
@@ -16,6 +17,8 @@ pub mod nano;
 #[cfg(feature = "hip")]
 pub mod nano_gpu;
 #[cfg(feature = "hip")]
+mod nano_chain;
+#[cfg(feature = "hip")]
 pub mod nano_full;
 #[cfg(feature = "hip")]
 pub mod nano_gdp;
@@ -27,6 +30,12 @@ pub mod nano_mtp;
 pub mod nano_profile;
 #[cfg(feature = "hip")]
 pub mod nano_sparse;
+#[cfg(feature = "hip")]
+pub mod nano_spec;
+pub mod file_copy;
+#[cfg(feature = "hip")]
+pub mod shortlist;
+pub mod spec_policy;
 pub mod platform;
 #[cfg(feature = "hip")]
 pub mod probe;

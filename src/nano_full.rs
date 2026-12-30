@@ -18,70 +18,89 @@
 
 use std::time::Instant;
 
-use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
+use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostMail, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
-use crate::nano_gpu::{NanoGpuModel, nano_embedding_row};
+use crate::nano_gpu::{
+    NanoGpuModel, NanoNormed, NanoReadKind, NanoUpdate, NanoWrite, nano_embedding_row,
+};
 use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings};
+use crate::sampling::TokenSampler;
+use crate::shortlist::Shortlist;
+use crate::nano_chain::Chain;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
 use crate::warehouse::WarehouseConfig;
 
-/// Pinned embedding staging.  The host buffer stays alive until the H2D copy
-/// has completed; `Drop` synchronizes the copy event, so even an early return
-/// cannot free or overwrite the source while the GPU is reading it.
-struct PinnedStreamUpload {
-    _host: HostPinnedBuf,
+/// Pinned embedding staging, reused from token to token: pinning host memory
+/// takes longer than most kernels.  `event` ends the latest copy.
+struct StreamUpload {
+    host: HostPinnedBuf,
     event: GpuEvent,
 }
 
-impl Drop for PinnedStreamUpload {
+impl StreamUpload {
+    fn new(values: usize) -> Result<Self, String> {
+        Ok(Self {
+            host: HostPinnedBuf::alloc(values * std::mem::size_of::<f32>(), false)?,
+            event: GpuEvent::new()?,
+        })
+    }
+
+    /// Embeddings of `tokens`, repeated for every hyper-connection stream.
+    fn upload(
+        &mut self,
+        cpu: &NanoCpuModel,
+        tokens: &[u32],
+        n_stream: usize,
+        n_embd: usize,
+        stream: &GpuStream,
+    ) -> Result<DeviceBuf<f32>, String> {
+        let n_values = tokens.len() * n_stream * n_embd;
+        let bytes = n_values * std::mem::size_of::<f32>();
+        if self.host.len() < bytes {
+            *self = Self::new(n_values)?;
+        } else {
+            // Long over, unless the last token asked for no result.
+            self.event.synchronize()?;
+        }
+        let values = unsafe {
+            std::slice::from_raw_parts_mut(self.host.as_mut_ptr() as *mut f32, n_values)
+        };
+        for (&token, rows) in tokens.iter().zip(values.chunks_exact_mut(n_stream * n_embd)) {
+            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            for row in rows.chunks_exact_mut(n_embd) {
+                row.copy_from_slice(&emb);
+            }
+        }
+        let mut streams = DeviceBuf::<f32>::alloc(n_values)?;
+        gpu::memcpy_h2d_async(
+            streams.as_mut_ptr() as *mut std::ffi::c_void,
+            self.host.as_ptr() as *const std::ffi::c_void,
+            bytes,
+            Some(stream),
+        )?;
+        if let Err(e) = self.event.record(Some(stream)) {
+            let _ = stream.sync();
+            return Err(e);
+        }
+        Ok(streams)
+    }
+}
+
+impl Drop for StreamUpload {
     fn drop(&mut self) {
         let _ = self.event.synchronize();
     }
 }
 
-fn upload_streams_pinned(
-    cpu: &NanoCpuModel,
-    tokens: &[u32],
-    n_stream: usize,
-    n_embd: usize,
-    stream: &GpuStream,
-) -> Result<(DeviceBuf<f32>, PinnedStreamUpload), String> {
-    let n_values = tokens
-        .len()
-        .checked_mul(n_stream)
-        .and_then(|v| v.checked_mul(n_embd))
-        .ok_or("stream upload size overflow")?;
-    let mut host = HostPinnedBuf::alloc(n_values * std::mem::size_of::<f32>(), false)?;
-    {
-        let values = unsafe {
-            std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut f32, n_values)
-        };
-        let mut off = 0usize;
-        for &token in tokens {
-            let emb = nano_embedding_row(&cpu.gguf, n_embd, token)?;
-            for _ in 0..n_stream {
-                values[off..off + n_embd].copy_from_slice(&emb);
-                off += n_embd;
-            }
-        }
-    }
-    let mut streams = DeviceBuf::<f32>::alloc(n_values)?;
-    let event = GpuEvent::new()?;
-    gpu::memcpy_h2d_async(
-        streams.as_mut_ptr() as *mut std::ffi::c_void,
-        host.as_ptr() as *const std::ffi::c_void,
-        n_values * std::mem::size_of::<f32>(),
-        Some(stream),
-    )?;
-    if let Err(e) = event.record(Some(stream)) {
-        let _ = stream.sync();
-        return Err(e);
-    }
-    Ok((streams, PinnedStreamUpload { _host: host, event }))
+/// Host memory for what one decoded token sends and gets back.
+struct TokenIo {
+    upload: StreamUpload,
+    hidden: HostMail,
+    next_idx: HostPinnedBuf,
 }
 
 /// Wall-clock breakdown of one token, in seconds.
@@ -141,6 +160,11 @@ pub struct FullStep {
     pub timings: FullTimings,
 }
 
+/// Most tokens per verify batch unless a wider one was prepared.
+pub const VERIFY_MAX_TOKENS: usize = 8;
+/// Most tokens per verify batch after [`NanoFullModel::prepare_wide_verify`].
+pub const VERIFY_LIMIT: usize = 32;
+
 /// Tentative result of a verification batch.  The real GDP state and
 /// model position have not advanced yet; call [`NanoFullModel::commit_verify`]
 /// with the accepted prefix, or drop it and roll the sparse caches back.
@@ -157,8 +181,24 @@ pub struct FullVerifyPlan {
 struct FullVerifyRuntime {
     argmax_dev: DeviceBuf<i32>,
     streams_pinned: HostPinnedBuf,
-    hidden_pinned: HostPinnedBuf,
+    hidden: HostMail,
     argmax_pinned: HostPinnedBuf,
+    /// Verified logits, allocated by the first call that needs them.
+    logits_pinned: Option<HostPinnedBuf>,
+    /// Tokens a sampler may pick, allocated the same way.
+    shortlist: Option<Shortlist>,
+    /// The latest verification filled `shortlist`; rows that did not fit are
+    /// in `logits_pinned`.
+    short: bool,
+}
+
+/// What the host keeps of the verified logits.
+#[derive(Clone, Copy, PartialEq)]
+enum KeepLogits {
+    No,
+    /// Tokens at most this far below the best one of their row.
+    Window(f32),
+    All,
 }
 
 /// Recurrent and KV-cache state of one sequence.
@@ -231,12 +271,46 @@ pub struct NanoFullModel {
     pub state: NanoFullState,
     max_tokens: usize,
     next_idx_dev: DeviceBuf<i32>,
+    token_io: TokenIo,
     /// Lazily-allocated verify-only scratch (`None` when MTP is off).
     verify_rt: Option<FullVerifyRuntime>,
+    /// Most tokens per verify batch, and whether raising it was tried.
+    verify_max: usize,
+    wide_verify_tried: bool,
     /// True when KV chunks are borrowed from the shared expert arena.
     kv_shared: bool,
     /// Last KV-chunk switch time and context end, for interval tok/s logging.
     kv_share_mark: Option<(Instant, usize)>,
+}
+
+/// Normalized reads that start layer `il`: the MoE shortcut, then the attention
+/// input.  After the last layer it is the output head.
+pub(crate) fn layer_reads(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
+    if il >= cfg.n_layer {
+        return vec![NanoReadKind::Head];
+    }
+    // Sparse attention's indexer also reads the unquantized rows.
+    let attn = NanoReadKind::Attn { layer: il, f32: !cfg.is_gdp(il) };
+    if cfg.is_moe(il) {
+        vec![NanoReadKind::Shortcut(il), attn]
+    } else {
+        vec![attn]
+    }
+}
+
+/// Reads that follow the attention write of layer `il`.
+pub(crate) fn after_attention(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
+    if cfg.has_ffn(il) {
+        vec![NanoReadKind::Ffn(il)]
+    } else {
+        layer_reads(cfg, il + 1)
+    }
+}
+
+/// Split the result of [`layer_reads`] into shortcut and attention input.
+pub(crate) fn split_reads(mut reads: Vec<NanoNormed>) -> Result<(Option<NanoNormed>, NanoNormed), String> {
+    let attn = reads.pop().ok_or("missing attention input")?;
+    Ok((reads.pop(), attn))
 }
 
 impl NanoFullModel {
@@ -316,6 +390,11 @@ impl NanoFullModel {
             stream,
         )?;
         let next_idx_dev = DeviceBuf::<i32>::alloc(1)?;
+        let token_io = TokenIo {
+            upload: StreamUpload::new(cfg.hyper_connections * cfg.n_embd)?,
+            hidden: HostMail::new(cfg.n_embd * 4)?,
+            next_idx: HostPinnedBuf::alloc(4, false)?,
+        };
         Ok(Self {
             cfg,
             cpu,
@@ -327,7 +406,10 @@ impl NanoFullModel {
             state,
             max_tokens,
             next_idx_dev,
+            token_io,
             verify_rt: None,
+            verify_max: VERIFY_MAX_TOKENS,
+            wide_verify_tried: false,
             kv_shared: share_kv,
             kv_share_mark: None,
         })
@@ -487,6 +569,7 @@ impl NanoFullModel {
             moe,
             state,
             next_idx_dev,
+            token_io,
             ..
         } = self;
 
@@ -505,49 +588,49 @@ impl NanoFullModel {
         // Embedding: read one row from the mmap'd table and copy it into all
         // three hyper-connection streams.
         let t0 = Instant::now();
-        let (mut streams, _stream_upload) =
-            upload_streams_pinned(cpu, &[token], n_stream, n_embd, stream)?;
+        let mut streams = token_io.upload.upload(cpu, &[token], n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
         }
 
+        // Every launch that writes the streams also reads them for the next
+        // step, so a layer costs two stream launches instead of seven.
+        nano_profile::span_begin("stream_step", stream);
+        let mut normed = gpu.step(&mut streams, None, &layer_reads(&cfg, 0), 1, stream)?;
+        nano_profile::span_end(stream);
+
         for il in 0..s {
+            if cfg.is_moe(il) && !timing && moe.runs_on_gpu_only(il) {
+                let mut chain =
+                    Chain { cfg: &cfg, gpu, gdp, sparse, moe, state, verify: false, stream };
+                (normed, _) = chain.moe_layer(il, normed, &mut streams, 1)?;
+                continue;
+            }
+            let next = layer_reads(&cfg, il + 1);
             // The router and latent input use the streams before attention.
-            let shortcut = if cfg.is_moe(il) {
+            let (shortcut, attn_x) = split_reads(normed)?;
+            if let Some(shortcut) = shortcut.as_ref() {
                 let t0 = Instant::now();
-                nano_profile::span_begin("read_shortcut", stream);
-                let shortcut = gpu.read_moe_shortcut(il, &streams, 1, false, stream)?;
-                nano_profile::span_end(stream);
                 if overlap {
-                    moe.launch_overlap_router(
-                        il,
-                        &shortcut,
-                        stream,
-                    )?;
-                } else if moe.router_prefetch_enabled() {
+                    moe.launch_overlap_router(il, shortcut, stream)?;
+                } else if moe.router_prefetch_enabled() && !moe.runs_on_gpu_only(il) {
                     nano_profile::span_begin("router_prefetch", stream);
-                    moe.launch_router_prefetch(il, &shortcut, stream)?;
+                    moe.launch_router_prefetch(il, shortcut.f32()?, stream)?;
                     nano_profile::span_end(stream);
                 }
                 if timing && !overlap {
                     stream.sync()?;
-                    timings.router_s += t0.elapsed().as_secs_f64();
-                } else if timing && overlap {
+                }
+                if timing {
                     timings.router_s += t0.elapsed().as_secs_f64();
                 }
-                Some(shortcut)
-            } else {
-                None
-            };
+            }
 
             if overlap && cfg.is_moe(il) {
                 moe.overlap_attention_start(stream)?;
             }
             let attn_start = Instant::now();
-            nano_profile::span_begin("read_attn", stream);
-            let attn_x = gpu.read_attn(il, &streams, 1, false, stream)?;
-            nano_profile::span_end(stream);
             let attn_group = if cfg.is_gdp(il) {
                 "gdp_attention"
             } else {
@@ -560,16 +643,22 @@ impl NanoFullModel {
                     .get_mut(il)
                     .and_then(|st| st.as_mut())
                     .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
-                gdp.decode(il, &attn_x, gdp_state, stream)?
+                gdp.decode_q8(il, &attn_x.q8, gdp_state, stream)?
             } else {
                 let cache = state
                     .kv
                     .layer_mut(il)
                     .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
-                sparse.forward(il, &attn_x, 1, cache, stream)?
+                sparse.forward_normed(il, &attn_x, 1, cache, stream)?
             };
-            streams = gpu.write_attn(il, &streams, &update, 1, stream)?;
             nano_profile::span_end(stream);
+            nano_profile::span_begin("stream_step", stream);
+            let write = Some(NanoWrite::attn(il, &update));
+            normed = gpu.step(&mut streams, write, &after_attention(&cfg, il), 1, stream)?;
+            nano_profile::span_end(stream);
+            if overlap && cfg.is_moe(il) {
+                moe.overlap_attention_end(stream)?;
+            }
             if timing && !overlap {
                 stream.sync()?;
                 let dt = attn_start.elapsed().as_secs_f64();
@@ -579,79 +668,45 @@ impl NanoFullModel {
                     timings.attention_s += dt;
                 }
             }
+            if !cfg.has_ffn(il) {
+                continue;
+            }
 
-            if cfg.has_ffn(il) {
-                if cfg.is_moe(il) {
-                    let shortcut_ref = shortcut
-                        .as_ref()
-                        .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
-                    let t0 = Instant::now();
-                    nano_profile::span_begin("read_ffn", stream);
-                    let ffn_x = gpu.read_ffn(il, &streams, 1, false, stream)?;
-                    nano_profile::span_end(stream);
-                    if overlap {
-                        moe.overlap_attention_end(stream)?;
-                    }
-                    if timing && !overlap {
-                        stream.sync()?;
-                        timings.experts_s += t0.elapsed().as_secs_f64();
-                    }
-                    let mut moe_timings = MoeTimings::default();
-                    let ffn_update = if overlap {
-                        let router = moe.wait_overlap_router()?;
-                        moe.moe_layer_overlap(
-                            gpu,
-                            il,
-                            &ffn_x,
-                            router,
-                            stream,
-                            if timing {
-                                Some(&mut moe_timings)
-                            } else {
-                                None
-                            },
-                        )?
-                    } else {
-                        moe.moe_layer(
-                            gpu,
-                            il,
-                            &ffn_x,
-                            shortcut_ref,
-                            stream,
-                            if timing {
-                                Some(&mut moe_timings)
-                            } else {
-                                None
-                            },
-                        )?
-                    };
-                    if timing {
-                        timings.add_moe(moe_timings);
-                    }
-                    let t0 = Instant::now();
-                    nano_profile::span_begin("write_ffn", stream);
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, 1, stream)?;
-                    nano_profile::span_end(stream);
-                    if timing && !overlap {
-                        stream.sync()?;
-                        timings.experts_s += t0.elapsed().as_secs_f64();
-                    }
+            let ffn_x = normed.pop().ok_or("missing FFN input")?;
+            let ffn_start = Instant::now();
+            let ffn_update: NanoUpdate = if cfg.is_moe(il) {
+                let shortcut = shortcut
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+                let mut moe_timings = MoeTimings::default();
+                let sink = if timing { Some(&mut moe_timings) } else { None };
+                let ffn_update = if overlap {
+                    let router = moe.wait_overlap_router()?;
+                    moe.moe_layer_overlap(gpu, il, &ffn_x.q8, router, stream, sink)?
                 } else {
-                    let t0 = Instant::now();
-                    nano_profile::span_begin("read_ffn", stream);
-                    let ffn_x = gpu.read_ffn(il, &streams, 1, false, stream)?;
-                    nano_profile::span_end(stream);
-                    nano_profile::span_begin("dense_ffn", stream);
-                    let ffn_update = gpu.dense_ffn(il, &ffn_x, 1, true, stream)?;
-                    nano_profile::span_end(stream);
-                    nano_profile::span_begin("write_ffn", stream);
-                    streams = gpu.write_ffn(il, &streams, &ffn_update, 1, stream)?;
-                    nano_profile::span_end(stream);
-                    if timing {
-                        stream.sync()?;
-                        timings.other_s += t0.elapsed().as_secs_f64();
-                    }
+                    moe.moe_layer_q8(gpu, il, &ffn_x.q8, shortcut, stream, sink)?
+                };
+                if timing {
+                    timings.add_moe(moe_timings);
                 }
+                ffn_update
+            } else {
+                nano_profile::span_begin("dense_ffn", stream);
+                let ffn_update = gpu.dense_ffn_q8(il, &ffn_x.q8, 1, true, stream)?;
+                nano_profile::span_end(stream);
+                ffn_update.into()
+            };
+            let step_start = Instant::now();
+            nano_profile::span_begin("stream_step", stream);
+            let write = Some(NanoWrite::ffn(il, &ffn_update));
+            normed = gpu.step(&mut streams, write, &next, 1, stream)?;
+            nano_profile::span_end(stream);
+            if timing && !cfg.is_moe(il) {
+                stream.sync()?;
+                timings.other_s += ffn_start.elapsed().as_secs_f64();
+            } else if timing && !overlap {
+                stream.sync()?;
+                timings.experts_s += step_start.elapsed().as_secs_f64();
             }
         }
 
@@ -660,30 +715,46 @@ impl NanoFullModel {
         let mut hidden = None;
         if want_next || want_logits || want_hidden {
             let t0 = Instant::now();
-            nano_profile::span_begin("head_norm", stream);
-            let result_norm = gpu.read_head(&streams, 1, false, stream)?;
-            nano_profile::span_end(stream);
-            if want_hidden {
-                hidden = Some(result_norm.to_vec(Some(stream))?);
-            }
+            let head = normed.pop().ok_or("missing head input")?;
+            let mut logits_dev = None;
             if want_next || want_logits {
                 nano_profile::span_begin("head_logits", stream);
                 nano_profile::span_begin("output_logits", stream);
-                let logits_dev = gpu.output_logits(&result_norm, 1, stream)?;
+                logits_dev = Some(gpu.output_logits_q8(&head.q8, 1, stream)?);
                 nano_profile::span_end(stream);
+            }
+            if want_hidden {
+                let _beside = gpu::Beside::begin(stream);
+                if logits_dev.is_some() {
+                    gpu::beside_next(stream);
+                }
+                gpu::publish_f32(head.f32()?, n_embd, &mut token_io.hidden, stream)?;
+            }
+            if let Some(logits_dev) = &logits_dev {
                 if want_next {
                     nano_profile::span_begin("argmax", stream);
-                    gpu::argmax_f32(&logits_dev, next_idx_dev, Some(stream))?;
+                    gpu::argmax_f32(logits_dev, next_idx_dev, Some(stream))?;
                     nano_profile::span_end(stream);
+                    gpu::memcpy_d2h_async(
+                        token_io.next_idx.as_mut_ptr() as *mut std::ffi::c_void,
+                        next_idx_dev.device_ptr(),
+                        4,
+                        Some(stream),
+                    )?;
                 }
                 nano_profile::span_end(stream);
-                if want_next {
-                    let ids = next_idx_dev.to_vec(Some(stream))?;
-                    next_token = Some(ids[0] as u32);
-                }
-                if want_logits {
-                    logits = Some(logits_dev.to_vec(Some(stream))?);
-                }
+            }
+            // One wait for all results.
+            match &logits_dev {
+                Some(logits_dev) if want_logits => logits = Some(logits_dev.to_vec(Some(stream))?),
+                _ => stream.sync()?,
+            }
+            if want_hidden {
+                token_io.hidden.wait(stream)?;
+                hidden = Some(token_io.hidden.values::<f32>(0, n_embd).to_vec());
+            }
+            if want_next {
+                next_token = Some(unsafe { *(token_io.next_idx.as_ptr() as *const u32) });
             }
             if timing {
                 stream.sync()?;
@@ -703,9 +774,9 @@ impl NanoFullModel {
             }
         }
 
-        // The warehouse checks available memory and, on Linux, PSI here.
-        // All copies from this token have completed because every
-        // ensure_experts call synchronized its stream.
+        // The warehouse checks available memory and, on Linux, PSI here, and
+        // may give back host memory that a copy still uses.
+        moe.settle_copies()?;
         let pressure_start = Instant::now();
         let _ = moe.warehouse.apply_memory_pressure()?;
         if timing {
@@ -827,6 +898,7 @@ impl NanoFullModel {
             moe,
             state,
             next_idx_dev,
+            token_io,
             ..
         } = self;
 
@@ -838,8 +910,7 @@ impl NanoFullModel {
 
         // Host embedding lookup for the whole chunk, then one H2D transfer.
         let t0 = Instant::now();
-        let (mut streams, _stream_upload) =
-            upload_streams_pinned(cpu, tokens, n_stream, n_embd, stream)?;
+        let mut streams = token_io.upload.upload(cpu, tokens, n_stream, n_embd, stream)?;
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -962,6 +1033,19 @@ impl NanoFullModel {
             }
         }
 
+        if moe.warehouse.reads_ahead() {
+            // Only the newest tokens: older ones would be forgotten anyway.
+            const LEARNED: usize = 8192;
+            for t in n_tokens.saturating_sub(LEARNED)..n_tokens {
+                let layers = (0..cfg.n_layer).filter(|&il| cfg.is_moe(il)).map(|il| {
+                    let off = (t * cfg.n_layer + il) * used;
+                    (il as u32, &selected[off..off + used])
+                });
+                let prev = t.checked_sub(1).map(|p| tokens[p]);
+                moe.warehouse.learn_experts(prev, tokens[t], layers);
+            }
+        }
+
         // Advance the count clock token by token, after the grouped
         // computation.  Each token's layer selections are now in `selected`.
         for token in 0..n_tokens {
@@ -1071,7 +1155,59 @@ impl NanoFullModel {
         tokens: &[u32],
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, true, false, stream)
+        let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, stream)?;
+        let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
+        for row in 0..tokens.len() {
+            logits.extend_from_slice(self.verify_logits(&plan, row)?);
+        }
+        plan.logits = logits;
+        Ok(plan)
+    }
+
+    /// Speculative verification for sampled decoding.  `window` is
+    /// [`TokenSampler::window`]; draw with [`Self::sample_verified`] before
+    /// the next verification.
+    pub fn forward_verify_sampled(
+        &mut self,
+        tokens: &[u32],
+        window: Option<f32>,
+        timing: bool,
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        let keep = window.map_or(KeepLogits::All, KeepLogits::Window);
+        self.forward_verify_impl(tokens, keep, timing, stream)
+    }
+
+    /// Draw the token that follows one row of the latest verification.
+    pub fn sample_verified(
+        &self,
+        plan: &FullVerifyPlan,
+        row: usize,
+        sampler: &mut TokenSampler,
+    ) -> Result<u32, String> {
+        let short = self.verify_rt.as_ref().filter(|rt| rt.short).and_then(|rt| rt.shortlist.as_ref());
+        match short.and_then(|s| s.row(row)) {
+            Some(candidates) => sampler.sample_candidates(candidates),
+            None => sampler.sample_logits(self.verify_logits(plan, row)?),
+        }
+    }
+
+    /// Logits of one row of the latest verification that kept them.
+    pub fn verify_logits(&self, plan: &FullVerifyPlan, row: usize) -> Result<&[f32], String> {
+        let host = self
+            .verify_rt
+            .as_ref()
+            .and_then(|rt| rt.logits_pinned.as_ref())
+            .ok_or("verification kept no logits")?;
+        if row >= plan.tokens {
+            return Err(format!("verify row {row} is outside {} rows", plan.tokens));
+        }
+        let n = self.cfg.n_vocab;
+        // SAFETY: the buffer holds `verify_max` rows of `n` floats, and
+        // the verification synchronized its copy before returning.
+        Ok(unsafe {
+            std::slice::from_raw_parts((host.as_ptr() as *const f32).add(row * n), n)
+        })
     }
 
     /// Fast speculative verification for greedy decoding: skips copying the
@@ -1083,20 +1219,43 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, false, timing, stream)
+        self.forward_verify_impl(tokens, KeepLogits::No, timing, stream)
+    }
+
+    /// Allow verify batches of up to `tokens` tokens (at most
+    /// [`VERIFY_LIMIT`]).  Returns the size now allowed: it stays at
+    /// [`VERIFY_MAX_TOKENS`] when VRAM has no room for the miss scratch.
+    pub fn prepare_wide_verify(
+        &mut self,
+        tokens: usize,
+        stream: &GpuStream,
+    ) -> Result<usize, String> {
+        let want = tokens.clamp(VERIFY_MAX_TOKENS, VERIFY_LIMIT);
+        if want > self.verify_max && !self.wide_verify_tried {
+            self.wide_verify_tried = true;
+            stream.sync()?;
+            if self.moe.prepare_wide_verify(want, stream)? {
+                self.verify_rt = None;
+                self.verify_max = want;
+            } else {
+                eprintln!("[mtp] no VRAM for long verify batches; staying at {VERIFY_MAX_TOKENS} tokens");
+            }
+        }
+        Ok(self.verify_max)
     }
 
     fn forward_verify_impl(
         &mut self,
         tokens: &[u32],
-        want_logits: bool,
+        keep: KeepLogits,
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let n_tokens = tokens.len();
-        if n_tokens == 0 || n_tokens > 8 {
+        if n_tokens == 0 || n_tokens > self.verify_max {
             return Err(format!(
-                "forward_verify expects 1..=8 tokens, got {n_tokens}"
+                "forward_verify expects 1..={} tokens, got {n_tokens}",
+                self.verify_max
             ));
         }
         let cfg = self.cfg.clone();
@@ -1124,18 +1283,28 @@ impl NanoFullModel {
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
-                argmax_dev: DeviceBuf::<i32>::alloc(8)?,
+                argmax_dev: DeviceBuf::<i32>::alloc(self.verify_max)?,
                 streams_pinned: HostPinnedBuf::alloc(
-                    8 * n_stream * n_embd * std::mem::size_of::<f32>(),
+                    self.verify_max * n_stream * n_embd * std::mem::size_of::<f32>(),
                     false,
                 )?,
-                hidden_pinned: HostPinnedBuf::alloc(
-                    8 * n_embd * std::mem::size_of::<f32>(),
+                hidden: HostMail::new(self.verify_max * n_embd * std::mem::size_of::<f32>())?,
+                argmax_pinned: HostPinnedBuf::alloc(
+                    self.verify_max * std::mem::size_of::<i32>(),
                     false,
                 )?,
-                argmax_pinned: HostPinnedBuf::alloc(8 * std::mem::size_of::<i32>(), false)?,
+                logits_pinned: None,
+                shortlist: None,
+                short: false,
             });
         }
+
+        let rt = self.verify_rt.as_mut().unwrap();
+        rt.short = matches!(keep, KeepLogits::Window(_));
+        if rt.short && rt.shortlist.is_none() {
+            rt.shortlist = Some(Shortlist::new(self.verify_max)?);
+        }
+        let logits_bytes = self.verify_max * cfg.n_vocab * std::mem::size_of::<f32>();
 
         let result = (|| -> Result<FullVerifyPlan, String> {
             let NanoFullModel {
@@ -1190,37 +1359,38 @@ impl NanoFullModel {
             moe.warehouse.begin_deferred_observe();
             let mut plans: Vec<Option<GdpVerifyPlan>> = (0..cfg.n_layer).map(|_| None).collect();
 
+            let mut normed =
+                gpu.step(&mut streams, None, &layer_reads(&cfg, 0), n_tokens, stream)?;
             for il in 0..cfg.n_layer {
-                let shortcut = if cfg.is_moe(il) {
-                    let t_sc = Instant::now();
-                    let sc = gpu.read_moe_shortcut(il, &streams, n_tokens, false, stream)?;
-                    moe.launch_verify_router_prefetch(il, &sc, n_tokens, stream)?;
-                    if timing {
-                        stream.sync()?;
-                        timings.router_s += t_sc.elapsed().as_secs_f64();
-                    }
-                    Some(sc)
-                } else {
-                    None
-                };
+                if cfg.is_moe(il) && !timing {
+                    let mut chain =
+                        Chain { cfg: &cfg, gpu, gdp, sparse, moe, state, verify: true, stream };
+                    (normed, plans[il]) = chain.moe_layer(il, normed, &mut streams, n_tokens)?;
+                    continue;
+                }
+                let next = layer_reads(&cfg, il + 1);
+                let (shortcut, attn_x) = split_reads(normed)?;
                 let attn_start = Instant::now();
-                let attn_x = gpu.read_attn(il, &streams, n_tokens, false, stream)?;
+                let after_attn = after_attention(&cfg, il);
                 if cfg.is_gdp(il) {
                     let gdp_state = state
                         .gdp
                         .get_mut(il)
                         .and_then(|st| st.as_mut())
                         .ok_or_else(|| format!("layer {il}: missing GDP state"))?;
-                    let plan = gdp.prepare_verify(il, &attn_x, n_tokens, gdp_state, stream)?;
-                    streams = gpu.write_attn(il, &streams, &plan.updates, n_tokens, stream)?;
+                    let plan =
+                        gdp.prepare_verify_q8(il, &attn_x.q8, n_tokens, gdp_state, stream)?;
+                    let write = Some(NanoWrite::attn(il, &plan.updates));
+                    normed = gpu.step(&mut streams, write, &after_attn, n_tokens, stream)?;
                     plans[il] = Some(plan);
                 } else {
                     let cache = state
                         .kv
                         .layer_mut(il)
                         .ok_or_else(|| format!("layer {il}: missing sparse KV cache"))?;
-                    let update = sparse.forward(il, &attn_x, n_tokens, cache, stream)?;
-                    streams = gpu.write_attn(il, &streams, &update, n_tokens, stream)?;
+                    let update = sparse.forward_normed(il, &attn_x, n_tokens, cache, stream)?;
+                    let write = Some(NanoWrite::attn(il, &update));
+                    normed = gpu.step(&mut streams, write, &after_attn, n_tokens, stream)?;
                 }
                 if timing {
                     stream.sync()?;
@@ -1231,65 +1401,61 @@ impl NanoFullModel {
                         timings.attention_s += dt;
                     }
                 }
+                if !cfg.has_ffn(il) {
+                    continue;
+                }
 
-                if cfg.has_ffn(il) {
+                let ffn_x = normed.pop().ok_or("missing FFN input")?;
+                let t_ffn = Instant::now();
+                let ffn_update: NanoUpdate = if cfg.is_moe(il) {
+                    let shortcut = shortcut
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+                    let mut moe_timings = MoeTimings::default();
+                    let ffn_update = moe.moe_layer_verify_timed(
+                        gpu,
+                        il,
+                        &ffn_x.q8,
+                        shortcut,
+                        n_tokens,
+                        stream,
+                        if timing { Some(&mut moe_timings) } else { None },
+                    )?;
+                    if timing {
+                        timings.add_moe(moe_timings);
+                    }
+                    ffn_update
+                } else {
+                    gpu.dense_ffn_q8(il, &ffn_x.q8, n_tokens, true, stream)?.into()
+                };
+                let t_w = Instant::now();
+                let write = Some(NanoWrite::ffn(il, &ffn_update));
+                normed = gpu.step(&mut streams, write, &next, n_tokens, stream)?;
+                if timing {
+                    stream.sync()?;
                     if cfg.is_moe(il) {
-                        let shortcut_ref = shortcut
-                            .as_ref()
-                            .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
-                        let t_ffn = Instant::now();
-                        let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
-                        if timing {
-                            stream.sync()?;
-                            timings.experts_s += t_ffn.elapsed().as_secs_f64();
-                        }
-                        let mut moe_timings = MoeTimings::default();
-                        let ffn_update = moe.moe_layer_verify_timed(
-                            gpu,
-                            il,
-                            &ffn_x,
-                            shortcut_ref,
-                            n_tokens,
-                            stream,
-                            if timing { Some(&mut moe_timings) } else { None },
-                        )?;
-                        if timing {
-                            timings.add_moe(moe_timings);
-                        }
-                        let t_w = Instant::now();
-                        streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
-                        if timing {
-                            stream.sync()?;
-                            timings.experts_s += t_w.elapsed().as_secs_f64();
-                        }
+                        timings.experts_s += t_w.elapsed().as_secs_f64();
                     } else {
-                        let t_dense = Instant::now();
-                        let ffn_x = gpu.read_ffn(il, &streams, n_tokens, false, stream)?;
-                        let ffn_update = gpu.dense_ffn(il, &ffn_x, n_tokens, true, stream)?;
-                        streams = gpu.write_ffn(il, &streams, &ffn_update, n_tokens, stream)?;
-                        if timing {
-                            stream.sync()?;
-                            timings.other_s += t_dense.elapsed().as_secs_f64();
-                        }
+                        timings.other_s += t_ffn.elapsed().as_secs_f64();
                     }
                 }
             }
 
             let t_out = Instant::now();
-            let result_norm = gpu.read_head(&streams, n_tokens, false, stream)?;
-            let logits_dev = gpu.output_logits(&result_norm, n_tokens, stream)?;
+            let head = normed.pop().ok_or("missing head input")?;
+            let result_norm = head.f32()?;
+            let logits_dev = gpu.output_logits_q8(&head.q8, n_tokens, stream)?;
+            let hidden_elems = result_norm.len();
+            {
+                let _beside = gpu::Beside::begin(stream);
+                gpu::beside_next(stream);
+                gpu::publish_f32(result_norm, hidden_elems, &mut vrt.hidden, stream)?;
+            }
             gpu::argmax_batch_f32(
                 &logits_dev,
                 verify_argmax_dev,
                 n_tokens,
                 cfg.n_vocab,
-                Some(stream),
-            )?;
-            let hidden_elems = result_norm.len();
-            gpu::memcpy_d2h_async(
-                vrt.hidden_pinned.as_mut_ptr() as *mut std::ffi::c_void,
-                result_norm.device_ptr(),
-                hidden_elems * std::mem::size_of::<f32>(),
                 Some(stream),
             )?;
             gpu::memcpy_d2h_async(
@@ -1298,14 +1464,33 @@ impl NanoFullModel {
                 n_tokens * std::mem::size_of::<i32>(),
                 Some(stream),
             )?;
-            stream.sync()?;
-            let hidden: Vec<f32> = unsafe {
-                std::slice::from_raw_parts(
-                    vrt.hidden_pinned.as_ptr() as *const f32,
-                    hidden_elems,
-                )
+            if let (KeepLogits::Window(window), Some(short)) = (keep, vrt.shortlist.as_mut()) {
+                short.launch(&logits_dev, verify_argmax_dev, n_tokens, cfg.n_vocab, window, stream)?;
+                stream.sync()?;
             }
-            .to_vec();
+            let whole: Vec<usize> = match (keep, vrt.shortlist.as_ref()) {
+                (KeepLogits::No, _) => Vec::new(),
+                (KeepLogits::Window(_), Some(short)) => {
+                    (0..n_tokens).filter(|&row| short.row(row).is_none()).collect()
+                }
+                _ => (0..n_tokens).collect(),
+            };
+            if !whole.is_empty() && vrt.logits_pinned.is_none() {
+                vrt.logits_pinned = Some(HostPinnedBuf::alloc(logits_bytes, false)?);
+            }
+            for rows in whole.chunk_by(|a, b| a + 1 == *b) {
+                let host = vrt.logits_pinned.as_mut().unwrap();
+                let at = rows[0] * cfg.n_vocab * std::mem::size_of::<f32>();
+                gpu::memcpy_d2h_async(
+                    unsafe { (host.as_mut_ptr() as *mut u8).add(at) } as *mut std::ffi::c_void,
+                    unsafe { (logits_dev.device_ptr() as *const u8).add(at) } as *const std::ffi::c_void,
+                    rows.len() * cfg.n_vocab * std::mem::size_of::<f32>(),
+                    Some(stream),
+                )?;
+            }
+            stream.sync()?;
+            vrt.hidden.wait(stream)?;
+            let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();
             let argmax_ids: Vec<u32> = unsafe {
                 std::slice::from_raw_parts(
                     vrt.argmax_pinned.as_ptr() as *const i32,
@@ -1315,17 +1500,13 @@ impl NanoFullModel {
             .iter()
             .map(|&id| id as u32)
             .collect();
-            let logits = if want_logits {
-                logits_dev.to_vec(Some(stream))?
-            } else {
-                Vec::new()
-            };
             if timing {
                 timings.output_s += t_out.elapsed().as_secs_f64();
             }
             // Stream is synchronized by `to_vec_prefix`, so all async expert
             // copies from this verify batch have completed.
             let t_p = Instant::now();
+            moe.settle_copies()?;
             let _ = moe.warehouse.apply_memory_pressure()?;
             if timing {
                 timings.other_s += t_p.elapsed().as_secs_f64();
@@ -1340,7 +1521,7 @@ impl NanoFullModel {
             Ok(FullVerifyPlan {
                 tokens: n_tokens,
                 hidden,
-                logits,
+                logits: Vec::new(),
                 argmax_ids,
                 start_pos,
                 timings,

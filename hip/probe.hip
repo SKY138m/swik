@@ -31,16 +31,21 @@ __global__ void swik_probe_roundtrip_kernel(int32_t* flags, int32_t iters) {
 
 extern "C" {
 
-int32_t my_hip_host_malloc(void** ptr_out, size_t bytes, int32_t mapped) {
-    if (!ptr_out) {
+int32_t my_hip_host_malloc(void** ptr_out, void** dev_ptr_out, size_t bytes, int32_t mapped) {
+    if (!ptr_out || !dev_ptr_out) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     *ptr_out = nullptr;
+    *dev_ptr_out = nullptr;
     hipError_t err = hipHostMalloc(ptr_out, bytes, mapped ? hipHostMallocMapped : 0);
     if (err != hipSuccess && mapped) {
         // Some systems do not grant mapped allocations; a plain pinned
         // allocation is still useful for the staging path.
-        err = hipHostMalloc(ptr_out, bytes, 0);
+        return static_cast<int32_t>(hipHostMalloc(ptr_out, bytes, 0));
+    }
+    if (err == hipSuccess && mapped &&
+        hipHostGetDevicePointer(dev_ptr_out, *ptr_out, 0) != hipSuccess) {
+        *dev_ptr_out = nullptr;
     }
     return static_cast<int32_t>(err);
 }
@@ -50,13 +55,6 @@ int32_t my_hip_host_free(void* ptr) {
         return static_cast<int32_t>(hipSuccess);
     }
     return static_cast<int32_t>(hipHostFree(ptr));
-}
-
-int32_t my_hip_host_get_device_pointer(void** dev_ptr_out, void* host_ptr) {
-    if (!dev_ptr_out || !host_ptr) {
-        return static_cast<int32_t>(hipErrorInvalidValue);
-    }
-    return static_cast<int32_t>(hipHostGetDevicePointer(dev_ptr_out, host_ptr, 0));
 }
 
 int32_t my_hip_probe_roundtrip_launch(void* flags_dev, int32_t iters, void* stream) {

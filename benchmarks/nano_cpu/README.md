@@ -1938,3 +1938,37 @@ The experiment was therefore not adopted and no output kernel was changed.
   comparison covers 16 tokens, not the full replay sequences.
 - The output-head bound measurement had 0 violations in 134,217,728 word
   scores; the largest `|exact - approx| / bound` ratio was 0.1828.
+
+## MTP decoding
+
+`nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting
+loop.  The target model decides every token; what follows only changes how many
+of them one round confirms and what a round costs.  These parts were written
+without a GPU at hand: unit tests cover the host logic and the kernels compile,
+but **neither speed nor GPU output has been measured yet**.
+
+- Copies of repeated text grow up to 31 tokens per round while they are right.
+- After an edit inside a copy, 3 matching tokens nearby restart it.
+- An MTP draft whose last 5 tokens match earlier text continues with that text.
+- Up to 7 MTP tokens per round, chosen by measured acceptance and cost.
+  The first draft of a round and later ones have their own acceptance tables.
+  The server keeps them, and the measured costs, for its next answer.
+- That cost includes the experts a token is expected to miss; uncertain last
+  drafts that would need many copies are dropped before the verification.
+- The draft KV of all kept tokens, and of the prompt, is filled in one pass.
+- SSD experts of drafted tokens are read while drafting.
+- Missed experts of the first 4 verified tokens may stay in VRAM.
+- Files that the prompt lists with line numbers are also copied without the
+  numbers, and passages of the prompt in the escaped form of a JSON string, as
+  tool calls write them.
+- A draft step scores the first 131,072 rows of the output head, or all of
+  them while more than 2% of the last 256 tokens lie outside.
+- When the answer is sampled, a draft token is drawn from the draft logits with
+  the random number that will pick the target token at that position.
+- For sampled answers with min-p the GPU lists the tokens that may be drawn, so
+  the 262,144 logits of a row are neither copied nor searched on the host.
+- With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
+  would not stay in VRAM are divided between PCIe copies and the CPU so that
+  both finish together.  The copy speed is measured at start-up and the CPU
+  speed while running.  CPU and GPU expert results are not bitwise identical on
+  every input, so greedy answers can differ from decoding without MTP.

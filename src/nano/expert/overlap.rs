@@ -129,6 +129,15 @@ impl OverlapRing {
         Ok(Self::mapped_offset(&self.cpu_down, slot * self.cpu_stride)? as *const f32)
     }
 
+    /// Device addresses of the slot's expert ids and probabilities, so that the
+    /// router writes them itself instead of two readback copies.
+    pub fn router_out_dev(&self, slot: usize) -> Result<(*mut u32, *mut f32), String> {
+        Ok((
+            Self::mapped_offset(&self.router_ids, slot * self.data_stride)? as *mut u32,
+            Self::mapped_offset(&self.router_probs, slot * self.data_stride)? as *mut f32,
+        ))
+    }
+
     pub fn router_ids_host(&self, slot: usize) -> *mut u32 {
         unsafe {
             self.router_ids

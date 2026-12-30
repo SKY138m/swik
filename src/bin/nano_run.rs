@@ -15,20 +15,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use swik::dflash::SuffixDrafter;
+use swik::file_copy::FileCopies;
 use swik::gguf::GgufFile;
 use swik::probe::{default_cache_path, load_cache};
 use swik::gpu::GpuStream;
-use swik::nano::config::KvFormat;
 use swik::nano::cpu::{NanoCpuModel, write_swiklog1};
 use swik::nano::expert::copy::unpacked_down_bytes;
 use swik::nano::expert::pcie::PCIE_MISS_SHARE_PCT;
 use swik::nano::expert::CpuKernel;
 use swik::nano::layout::NanoLayout;
 use swik::nano_full::{FullTimings, NanoFullModel};
-use swik::nano_mtp::{
-    DEFAULT_MTP_EXPERTS, MtpLoadOptions, NanoMtpModel, choose_mtp_expert_tier,
-    estimate_mtp_vram_bytes, mtp_expert_fallback_candidates,
+use swik::nano_mtp::{DEFAULT_MTP_EXPERTS, MtpLoadOptions, NanoMtpModel};
+use swik::nano_spec::{
+    mtp_top_ids, MtpSource, PromptHidden, SpecConfig, SpecSession,
 };
 use swik::tokenizer::Tokenizer;
 use swik::warehouse::{
@@ -38,10 +37,10 @@ use swik::warehouse::{
 };
 
 const QUESTIONS: &str = "benchmarks/expert_usage/questions.json";
-const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
 
-fn usage() -> &'static str {
-    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--progress-seconds N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--share-kv] [--timing] [--hit-timeline] [--defer-prompt-refill] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--pcie-miss] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--pcie-miss] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value; --pcie-miss experiments with one of four shares per missed-expert count instead of one adaptive share; it can change greedy answers because the current CPU and GPU expert paths are not bitwise identical on every input\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens for eval-tokens and the answer-window total for generate; --timing alone prints the token-average phase and overlap summary\n  --defer-prompt-refill (GPU-only non-MTP generate) emits the first token before the post-prompt VRAM/RAM refill and continues the refill in small slices between decode steps, finishing any remaining copies after the answer; the first token comes sooner but decode is slower and a long answer can end later, so it is off by default\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 512), --mtp-prefill N fills recent prompt pairs into it (default 128), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+fn usage() -> String {
+    "usage:\n  nano_run tokenize --model PATH --prompt TEXT [--raw] [--reasoning-effort low]\n  nano_run generate --model PATH --prompt TEXT [--out-dir DIR] [--n-gen N] [--progress-seconds N] [--expert-slots N] [--ctx N] [--prefill-chunk N] [--no-prefill-batch] [--share-kv] [--timing] [--hit-timeline] [--defer-prompt-refill] [--gpu-profile] [--moe-graph] [--raw] [--reasoning-effort low] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--pcie-miss] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  nano_run mtp-calibrate --model PATH --mtp-model PATH --prompts FILE [--limit N] [--expert-slots N] [--mtp-kv N] [--mtp-prefill N] [--out PATH]\n  nano_run eval-tokens --model PATH --tokens TOKENS.json --logits-out LOGITS.swiklog [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--timeline] [--hit-timeline] [--warmup] [--force-resident] [--gpu-profile] [--moe-graph] [--cpu-experts] [--cpu-threads N] [--cpu-kernel NAME] [--pcie-share PCT] [--pcie-initial PCT] [--pcie-miss] [--replace lru|score] [--freeze-placement] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--prompt-tokens N] [--warehouse-status]\n  nano_run prefill --model PATH --tokens TOKENS.json [--logits-out FILE] [--prefill-chunk N] [--no-prefill-batch] [--expert-slots N] [--ctx N] [--share-kv] [--timing] [--replace lru|score] [--counts-file PATH] [--default-counts PATH] [--no-warm-start] [--warehouse-status]\n  --cpu-experts runs VRAM-resident experts on the GPU and missed experts on the CPU while the GPU computes attention; --pcie-share PCT freezes that percentage of misses to the GPU, --pcie-initial PCT sets only the adaptive starting value, and without either the stored PC share is the initial adaptive value; --pcie-miss experiments with one of four shares per missed-expert count instead of one adaptive share; it can change greedy answers because the current CPU and GPU expert paths are not bitwise identical on every input\n  --gpu-profile prints event-span group times, kernel launch counts, and host gaps for ordinary decode or eval-tokens (GPU-only path, MTP off); it starts after 8 tokens and adds one token-boundary sync\n  --force-resident (eval-tokens) is the upper-bound diagnostic: after the router returns, non-resident experts are replaced by distinct resident experts, so no RAM/SSD/VRAM expert copy occurs. Answers intentionally differ; use --warmup so each layer has resident experts\n  --moe-graph enables the per-layer MoE expert-compute HIP graphs. It is off by default: on this PC the graph build reduced launches but was slightly slower in unprofiled A/B (results in benchmarks/nano_cpu/README.md)\n  --timeline prints one overlap timeline line per eval token; --hit-timeline prints VRAM hit counts every 128 tokens for eval-tokens and the answer-window total for generate; --timing alone prints the token-average phase and overlap summary\n  --defer-prompt-refill (GPU-only non-MTP generate) emits the first token before the post-prompt VRAM/RAM refill and continues the refill in small slices between decode steps, finishing any remaining copies after the answer; the first token comes sooner but decode is slower and a long answer can end later, so it is off by default\n  --warmup runs one GPU-only pass over the token list before resetting state and measuring, so the VRAM/RAM cache is warm (used for hit-rate tests)\n  --cpu-threads/--cpu-kernel override the stored PC probe choice\n  --replace selects VRAM replacement (default score; lru is also available); --freeze-placement keeps the loaded placement and requires --cpu-experts (frozen misses go to CPU); --counts-file loads/saves decayed expert counts (fallback --default-counts) and warm-starts placement; --prompt-tokens marks the prompt length for a one-shot replan\n  --prefill-chunk N reads N prompt tokens per batch (default 8192 for generate, 1024 for prefill); prompts of 100 tokens or fewer, and runs with --cpu-experts, use the token-by-token path; --no-prefill-batch forces that path (prefill also accepts it for a last-logits reference run)\n  --mtp-model enables MTP drafting; --mtp-draft N fixes the width 1..3 (0 is ordinary decode), --mtp-auto chooses the width and turns drafting off if it is slower, --mtp-experts N limits the draft router to N resident experts from --mtp-counts (default benchmarks/nano_cpu/mtp_expert_counts.json) or --mtp-expert-ids, --mtp-calibrate runs all 512 experts through a scratch buffer and writes counts to --mtp-calibrate-out; --mtp-kv N sets the rolling draft KV (default 4096), --mtp-prefill N fills recent prompt pairs into it (default 2048), --mtp-own-head uses the MTP file's embedding and output head instead of the target's, --no-mtp-suffix disables the CPU n-gram suffix shortcut, --mtp-cpu-share computes some missed experts on the CPU while others are copied (off by default: CPU and GPU expert results are not bitwise identical on every input and the split follows measured speeds, so greedy answers can change), --mtp-suffix-min N requires at least N suffix tokens (default 0 = current draft width), --mtp-suffix-key N requires a matched suffix of N tokens (default 8), --mtp-suffix-only uses only the CPU suffix drafter (no MTP drafting; requires --mtp-model and --mtp-draft >= 1), --mtp-debug prints one line per draft round, and --ignore-eos keeps generating past the EOG token\n  nano_run warehouse --model PATH [--expert-slots N] [--ram-experts-gib GIB] [--load-all] [--record RECORD.bin]\n  warehouse options: --ram-experts-gib GIB, --pinned-ram, --no-pinned-ram, --direct-io, --no-direct-io, --no-cpu-copies, --preload-ram, --warehouse-status\n  prompt source: --prompt TEXT, --prompt-file PATH, or --question-id ko-01"
+        .into()
 }
 
 fn get_opt(args: &[String], name: &str) -> Result<Option<String>, String> {
@@ -550,39 +549,6 @@ fn cmd_tokenize(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn mtp_top_ids(counts: &[u64], n: usize) -> Vec<u32> {
-    let mut order: Vec<u32> = (0..counts.len() as u32).collect();
-    order.sort_by(|&a, &b| {
-        counts[b as usize]
-            .cmp(&counts[a as usize])
-            .then_with(|| a.cmp(&b))
-    });
-    order.into_iter().take(n).collect()
-}
-
-fn load_mtp_counts(path: &str, n_expert: usize) -> Result<Vec<u64>, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read MTP counts {path}: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let arr = value
-        .get("counts")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("{path}: missing counts array"))?;
-    if arr.len() != n_expert {
-        return Err(format!(
-            "{path}: expected {n_expert} expert counts, got {}",
-            arr.len()
-        ));
-    }
-    arr.iter()
-        .map(|v| {
-            v.as_u64()
-                .ok_or_else(|| format!("{path}: count is not a non-negative integer"))
-        })
-        .collect()
-}
-
 fn save_mtp_counts(path: &str, mtp: &NanoMtpModel) -> Result<(), String> {
     let json = serde_json::json!({
         "format": "swik_mtp_expert_counts_v1",
@@ -601,122 +567,6 @@ fn save_mtp_counts(path: &str, mtp: &NanoMtpModel) -> Result<(), String> {
     }
     fs::write(path, serde_json::to_string_pretty(&json).unwrap() + "\n")
         .map_err(|e| format!("failed to write MTP counts {path}: {e}"))
-}
-
-/// Greedy top-1 and the top-1/top-2 logit margin.
-fn top2_margin(logits: &[f32]) -> (u32, f32) {
-    let mut first = f32::NEG_INFINITY;
-    let mut second = f32::NEG_INFINITY;
-    let mut best = 0usize;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > first {
-            second = first;
-            first = v;
-            best = i;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best as u32, first - second)
-}
-
-fn argmax_slice(x: &[f32]) -> u32 {
-    let mut best = 0usize;
-    for (i, &v) in x.iter().enumerate() {
-        if v > x[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
-
-#[derive(Default, Clone, Copy)]
-struct SpecWidthStats {
-    rounds: u64,
-    drafted: u64,
-    accepted: u64,
-    emitted: u64,
-    time_s: f64,
-}
-
-/// Exponential moving average of a measured token rate.  Starts at the first
-/// sample so a warm ordinary-decode rate can quickly replace a cold probe.
-fn update_rate_ema(ema: &mut f64, rate: f64) {
-    if rate > 0.0 && rate.is_finite() {
-        *ema = if *ema > 0.0 {
-            0.8 * *ema + 0.2 * rate
-        } else {
-            rate
-        };
-    }
-}
-
-#[derive(Default)]
-struct SpecStats {
-    rounds: u64,
-    /// Rounds where the MTP block actually drafted.  Suffix rounds have no
-    /// MTP draft and must not advance width exploration or probe schedules.
-    mtp_rounds: u64,
-    drafted: u64,
-    accepted: u64,
-    /// Tokens emitted by speculative rounds: always the already-sampled
-    /// current token plus accepted drafts.  The bonus token becomes the next
-    /// round's current token.
-    emitted: u64,
-    round_time_s: f64,
-    verify_time_s: f64,
-    draft_time_s: f64,
-    disabled: bool,
-    /// Rounds where a full-width CPU n-gram suffix draft replaced MTP.
-    suffix_rounds: u64,
-    suffix_drafted: u64,
-    suffix_accepted: u64,
-    suffix_emitted: u64,
-    suffix_time_s: f64,
-    /// Speculative output in the window since the last ordinary decode probe.
-    window_emitted: u64,
-    window_time_s: f64,
-    /// Ordinary decode tokens and time spent measuring the no-draft baseline.
-    auto_probe_tokens: u64,
-    auto_probe_time_s: f64,
-    by_width: [SpecWidthStats; 4],
-}
-
-impl SpecStats {
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        width: usize,
-        accepted: usize,
-        emitted: u64,
-        round_s: f64,
-        verify_s: f64,
-        draft_s: f64,
-        is_suffix: bool,
-    ) {
-        self.rounds += 1;
-        self.drafted += width as u64;
-        self.accepted += accepted as u64;
-        self.emitted += emitted;
-        self.round_time_s += round_s;
-        self.verify_time_s += verify_s;
-        self.draft_time_s += draft_s;
-        // Suffix rounds have no draft cost and must not select an MTP width
-        // or decide whether MTP is slower than ordinary decode.
-        if !is_suffix {
-            self.mtp_rounds += 1;
-            self.window_emitted += emitted;
-            self.window_time_s += round_s;
-            if (1..4).contains(&width) {
-                let w = &mut self.by_width[width];
-                w.rounds += 1;
-                w.drafted += width as u64;
-                w.accepted += accepted as u64;
-                w.emitted += emitted;
-                w.time_s += round_s;
-            }
-        }
-    }
 }
 
 fn load_calibration_prompts(path: &str, limit: usize) -> Result<Vec<String>, String> {
@@ -1016,6 +866,16 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     if !(2..=64).contains(&mtp_suffix_key) {
         return Err("--mtp-suffix-key must be 2..64".into());
     }
+    let spec_config = SpecConfig {
+        auto: mtp_auto,
+        width: mtp_width.max(1),
+        suffix: !has_flag(args, "--no-mtp-suffix"),
+        suffix_only: mtp_suffix_only,
+        suffix_min: mtp_suffix_min,
+        suffix_key: mtp_suffix_key,
+        debug: mtp_debug,
+        timing,
+    };
     let mtp_plan = if mtp_model_path.is_some() && mtp_width > 0 {
         let keep_experts = parse_usize(args, "--mtp-experts", DEFAULT_MTP_EXPERTS)?;
         let mtp_kv = parse_usize(args, "--mtp-kv", 4096)?;
@@ -1039,14 +899,17 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             None
         };
         let counts_path = get_opt(args, "--mtp-counts")?;
-        Some((
-            keep_experts,
-            mtp_kv,
-            explicit_ids,
-            counts_path,
-            has_flag(args, "--mtp-own-embedding") || has_flag(args, "--mtp-own-head"),
-            has_flag(args, "--mtp-own-output") || has_flag(args, "--mtp-own-head"),
-        ))
+        let own_head = has_flag(args, "--mtp-own-head");
+        Some(MtpSource {
+            path: PathBuf::from(mtp_model_path.as_ref().unwrap()),
+            experts: keep_experts,
+            kv_tokens: mtp_kv,
+            expert_ids: explicit_ids,
+            counts: counts_path.map(PathBuf::from),
+            own_embedding: own_head || has_flag(args, "--mtp-own-embedding"),
+            own_output: own_head || has_flag(args, "--mtp-own-output"),
+            calibration: mtp_calibration,
+        })
     } else {
         None
     };
@@ -1073,118 +936,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     };
     let warehouse_cfg = warehouse_config(args, &cpu, false)?;
     let stream = GpuStream::new()?;
-    let mtp = match mtp_plan {
-        Some((keep_experts, mtp_kv, explicit_ids, counts_path, own_embedding, own_output)) => {
-            let path = mtp_model_path.as_ref().unwrap();
-            let resolve_ids = |n_experts: usize, stepped_down: bool| -> Result<Vec<u32>, String> {
-                if n_experts == 512 {
-                    Ok((0..512u32).collect())
-                } else if let Some(cp) = counts_path.as_deref() {
-                    let counts = load_mtp_counts(cp, 512)?;
-                    Ok(mtp_top_ids(&counts, n_experts))
-                } else if Path::new(DEFAULT_MTP_COUNTS).exists() {
-                    let counts = load_mtp_counts(DEFAULT_MTP_COUNTS, 512)?;
-                    Ok(mtp_top_ids(&counts, n_experts))
-                } else if stepped_down {
-                    eprintln!(
-                        "[mtp] warning: {DEFAULT_MTP_COUNTS} not found for {n_experts}-expert VRAM fallback; using experts 0..{n_experts}"
-                    );
-                    Ok((0..n_experts as u32).collect())
-                } else {
-                    Err(format!(
-                        "--mtp-experts {n_experts} needs --mtp-counts PATH or --mtp-expert-ids LIST (run --mtp-calibrate first, or use 512 for all experts)"
-                    ))
-                }
-            };
-            let m = if mtp_calibration || explicit_ids.is_some() {
-                let options = MtpLoadOptions {
-                    expert_ids: explicit_ids.unwrap_or_default(),
-                    calibration: mtp_calibration,
-                    kv_tokens: mtp_kv,
-                    own_embedding,
-                    own_output,
-                };
-                NanoMtpModel::from_path(Path::new(path), options, &stream)?
-            } else {
-                let mut initial_tier = keep_experts;
-                if let (Ok(free_vram), Ok(layout)) =
-                    (swik::gpu::free_mem_bytes(0), NanoLayout::from_gguf(&cpu.gguf))
-                {
-                    let avg_expert =
-                        layout.expert_total_bytes / layout.expert_count().max(1) as u64;
-                    let kv_aligned = max_tokens.max(1).div_ceil(4096) * 4096;
-                    let kv_bytes =
-                        cpu.cfg.kv_bytes_per_token(KvFormat::F16) * kv_aligned as u64;
-                    let main_fixed =
-                        layout.other_weights_file_bytes() + cpu.cfg.gdp_state_bytes() + kv_bytes;
-                    let min_main_slots = slots.min(1000) as u64 * avg_expert;
-                    let workspace_reserve = 1u64 << 30;
-                    let mtp_budget = (free_vram as u64)
-                        .saturating_sub(main_fixed + min_main_slots + workspace_reserve);
-                    let chosen =
-                        choose_mtp_expert_tier(keep_experts, mtp_budget, mtp_kv, own_output);
-                    if chosen < keep_experts {
-                        println!(
-                            "[mtp] free VRAM {:.3} GiB (MTP budget {:.3} GiB, need {:.3} GiB for {} experts): reducing MTP experts {} -> {}",
-                            free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
-                            mtp_budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                            estimate_mtp_vram_bytes(keep_experts, mtp_kv, own_output) as f64
-                                / (1024.0 * 1024.0 * 1024.0),
-                            keep_experts,
-                            keep_experts,
-                            chosen
-                        );
-                        initial_tier = chosen;
-                    }
-                }
-                let tiers = mtp_expert_fallback_candidates(initial_tier);
-                let mut loaded = None;
-                let mut last_err = None;
-                for (ti, &tier) in tiers.iter().enumerate() {
-                    let stepped_down = tier < keep_experts;
-                    let expert_ids = resolve_ids(tier, stepped_down)?;
-                    let options = MtpLoadOptions {
-                        expert_ids,
-                        calibration: false,
-                        kv_tokens: mtp_kv,
-                        own_embedding,
-                        own_output,
-                    };
-                    match NanoMtpModel::from_path(Path::new(path), options, &stream) {
-                        Ok(model) => {
-                            loaded = Some(model);
-                            break;
-                        }
-                        Err(err) => {
-                            if let Some(&next_tier) = tiers.get(ti + 1) {
-                                eprintln!(
-                                    "[mtp] failed to load {tier} experts ({err}); falling back to {next_tier}"
-                                );
-                                last_err = Some(err);
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-                loaded.ok_or_else(|| {
-                    last_err.unwrap_or_else(|| "failed to load MTP model".to_string())
-                })?
-            };
-            println!(
-                "[mtp] loaded {} (block {}, calibration={}, resident experts {}, KV {}, own head={}, VRAM {:.3} GiB)",
-                path,
-                m.layer,
-                m.calibration,
-                m.expert_ids.len(),
-                m.kv_window,
-                m.own_embedding || m.own_output,
-                m.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
-            Some(m)
-        }
-        None => None,
-    };
+    let mtp = mtp_plan
+        .map(|source| {
+            source.load(&cpu, slots, max_tokens, 0, &stream, &|line| println!("{line}"))
+        })
+        .transpose()?;
     let share_kv = want_share_kv(args)?;
     let mut model = NanoFullModel::from_cpu_with_mtp_shared(
         cpu,
@@ -1196,6 +952,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         &stream,
     )?;
     configure_cpu_experts_from_args(args, &mut model, &stream)?;
+    if model.mtp.is_some() {
+        model.moe.warehouse.enable_read_ahead()?;
+        if has_flag(args, "--mtp-cpu-share") {
+            model.moe.enable_verify_cpu(&stream)?;
+        }
+    }
     if moe_graph {
         model.enable_expert_graphs(&stream)?;
     }
@@ -1221,9 +983,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let prompt_start = Instant::now();
     let mut next_token = None;
     let mut last_hidden: Option<Vec<f32>> = None;
-    let mut prompt_hidden_rows: Vec<f32> = Vec::new();
     let mtp_prompt_hidden = model.mtp.is_some() && mtp_prefill > 0;
-    let max_prompt_hidden_rows = mtp_prefill + 1;
+    let mut prompt_hidden = PromptHidden::new(
+        model.cfg.n_embd,
+        if mtp_prompt_hidden { mtp_prefill } else { 0 },
+    );
     let batch_prompt = prompt_tokens.len() > 100
         && !has_flag(args, "--cpu-experts")
         && !has_flag(args, "--no-prefill-batch");
@@ -1235,23 +999,20 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
                 .collect::<Result<_, _>>()?;
-            let (step, tail) = if last && mtp_prompt_hidden {
-                let tail_request = (mtp_prefill + 1).min(part.len());
-                model.forward_prompt_chunk_with_hidden_tail(
-                    &part_u32,
-                    false,
-                    last,
-                    timing,
-                    tail_request,
-                    &stream,
-                )?
-            } else {
-                let step = model.forward_prompt_chunk(&part_u32, false, last, timing, &stream)?;
-                (step, Vec::new())
-            };
-            if !tail.is_empty() {
-                prompt_hidden_rows = tail;
-            }
+            let tail_request = prompt_hidden.wanted(
+                ci * prefill_chunk,
+                part.len(),
+                prompt_tokens.len(),
+            );
+            let (step, tail) = model.forward_prompt_chunk_with_hidden_tail(
+                &part_u32,
+                false,
+                last,
+                timing,
+                tail_request,
+                &stream,
+            )?;
+            prompt_hidden.push(&tail);
             if timing {
                 prompt_timings.add(&step.timings);
             }
@@ -1272,12 +1033,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             };
             if want_hidden {
                 if let Some(h) = step.hidden.as_ref() {
-                    prompt_hidden_rows.extend_from_slice(h);
-                    let max_elems = max_prompt_hidden_rows * model.cfg.n_embd;
-                    if prompt_hidden_rows.len() > max_elems {
-                        let remove = prompt_hidden_rows.len() - max_elems;
-                        prompt_hidden_rows.drain(0..remove);
-                    }
+                    prompt_hidden.push(h);
                 }
             }
             if timing {
@@ -1333,48 +1089,14 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             eprintln!("[counts] prompt boundary replanned placement ({replanned} RAM experts loaded)");
         }
     }
-    let mut mtp_prompt_s = 0.0f64;
-    let mut mtp_prompt_entries = 0usize;
     if mtp_prompt_hidden {
         let mtp_prompt_start = Instant::now();
-        let e = model.cfg.n_embd;
-        let rows = prompt_hidden_rows.len() / e;
-        if rows >= 2 {
-            let tail_start = prompt_tokens.len().saturating_sub(rows);
-            let kv_cap = model
-                .mtp
-                .as_ref()
-                .map(|m| m.kv_window.saturating_sub(1))
-                .unwrap_or(0);
-            let eff = rows
-                .saturating_sub(1)
-                .min(mtp_prefill)
-                .min(kv_cap);
-            let tok_start = prompt_tokens.len().saturating_sub(eff);
-            {
-                let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-                let gpu = &model.gpu;
-                let gguf = &model.cpu.gguf;
-                for p in tok_start..prompt_tokens.len() {
-                    let Some(row) = (p - 1).checked_sub(tail_start) else {
-                        continue;
-                    };
-                    if row + 1 > rows {
-                        continue;
-                    }
-                    let h = &prompt_hidden_rows[row * e..(row + 1) * e];
-                    let token = u32::try_from(prompt_tokens[p])
-                        .map_err(|_| "prompt token id overflows u32")?;
-                    if mtp.calibration {
-                        let _ = mtp.forward_step(gpu, gguf, h, token, false, &stream)?;
-                    } else {
-                        mtp.forward_kv_only(gguf, h, token, &stream)?;
-                    }
-                    mtp_prompt_entries += 1;
-                }
-            }
-        }
-        mtp_prompt_s = mtp_prompt_start.elapsed().as_secs_f64();
+        let tokens: Vec<u32> = prompt_tokens
+            .iter()
+            .map(|&t| u32::try_from(t).map_err(|_| "prompt token id overflows u32"))
+            .collect::<Result<_, _>>()?;
+        let mtp_prompt_entries = prompt_hidden.prefill(&mut model, &tokens, &stream)?;
+        let mtp_prompt_s = mtp_prompt_start.elapsed().as_secs_f64();
         if mtp_prompt_entries > 0 {
             println!(
                 "[mtp] prefilled {} recent prompt pairs into the draft KV in {:.3}s",
@@ -1382,13 +1104,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             );
         }
     }
-    if last_hidden.is_none() && !prompt_hidden_rows.is_empty() {
-        let e = model.cfg.n_embd;
-        let rows = prompt_hidden_rows.len() / e;
-        if rows > 0 {
-            last_hidden = Some(prompt_hidden_rows[(rows - 1) * e..rows * e].to_vec());
-        }
-    }
+    let last_hidden = last_hidden.or_else(|| prompt_hidden.last());
+    let frees_before = swik::gpu::free_stats();
     let decode_stats_before = if hit_timeline || show_warehouse {
         Some(model.moe.warehouse_stats())
     } else {
@@ -1397,430 +1114,40 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let decode_start = Instant::now();
     let mut decode_steps = 0usize;
     let mut gpu_profile_started = !gpu_profile;
-    let mut spec_stats = SpecStats::default();
-    spec_stats.disabled = mtp_suffix_only;
-    let mut auto_baseline_tok_s: Option<f64> = None;
-    let mut auto_suffix_disabled = false;
-    let mut suffix_baseline_tok_s = 0.0f64;
-    let mut suffix_trial_rounds = 0u64;
-    let mut suffix_trial_emitted = 0u64;
-    let mut suffix_trial_time_s = 0.0f64;
-    let mut auto_disabled_mtp_round: Option<u64> = None;
-    let mut auto_disable_mtp_rate_tok_s: Option<f64> = None;
-    let mut auto_suffix_disable_rate_tok_s: Option<f64> = None;
-    let mut auto_suffix_disable_baseline_tok_s: Option<f64> = None;
-    let mut h_pending = last_hidden;
-    let prompt_usize: Vec<usize> = prompt_tokens.iter().map(|&t| t as usize).collect();
-    let mut suffix_drafter = if model.mtp.is_some()
-        && mtp_width > 0
-        && !has_flag(args, "--no-mtp-suffix")
-    {
-        Some(SuffixDrafter::new(&prompt_usize))
-    } else {
-        None
-    };
-    if model.mtp.is_some() && mtp_width > 0 && h_pending.is_none() {
-        return Err("MTP drafting needs the final prompt hidden state".into());
-    }
+    let mut spec = None;
     if model.mtp.is_some() && mtp_width > 0 {
-        // --mtp-auto uses per-step GPU confidence margins (width 1..=3) from
-        // the very first round, and periodically runs a short ordinary probe
-        // to disable MTP only if sustained speculative throughput trails it.
-        let auto_width = 3usize;
-        let auto_margin_step0 = 1.5f32;
-        let auto_margin_step1 = 2.0f32;
-        let mut auto_slow_streak = 0u32;
+        let prompt: Vec<usize> = prompt_tokens.iter().map(|&t| t as usize).collect();
+        let hidden = last_hidden.ok_or("MTP drafting needs the final prompt hidden state")?;
+        let mut session = SpecSession::new(spec_config, &prompt, hidden)?
+            .with_files(FileCopies::default().prepare(&prompt, &tokenizer));
         while answer_tokens.len() < n_gen {
             if eos.is_some_and(|e| current == e) {
                 stopped_on_eog = true;
                 stop_reason = "eog";
                 break;
             }
-            if let Some(s) = suffix_drafter.as_mut() {
-                s.push(current, true);
+            let token =
+                u32::try_from(current).map_err(|_| "answer token id overflows u32")?;
+            let round =
+                session.step(&mut model, token, n_gen - answer_tokens.len(), None, &stream)?;
+            decode_steps += round.steps;
+            if let (true, Some(t)) = (timing, round.timings.as_ref()) {
+                decode_timings.add(t);
             }
-            let mut suffix_only = false;
-            if (mtp_auto || mtp_suffix_only) && spec_stats.disabled {
-                // Explicit suffix-only mode always uses the suffix drafter.
-                // Auto gates suffix rounds after MTP is off when a warm
-                // ordinary-decode baseline shows they are slower.
-                let suffix_allowed = mtp_suffix_only || !auto_suffix_disabled;
-                let suffix_width = mtp_width.max(1).min(3);
-                let min_len = if mtp_suffix_min == 0 {
-                    suffix_width
-                } else {
-                    mtp_suffix_min.min(suffix_width)
-                };
-                let has_suffix = suffix_allowed
-                    && suffix_drafter
-                        .as_ref()
-                        .and_then(|s| s.peek_long(suffix_width, min_len, mtp_suffix_key))
-                        .is_some();
-                if !has_suffix {
-                    answer_tokens.push(current);
-                    if answer_tokens.len() >= n_gen {
-                        break;
-                    }
-                    let token = u32::try_from(current)
-                        .map_err(|_| "answer token id overflows u32")?;
-                    let t0 = Instant::now();
-                    let step = model.forward_token(token, false, true, timing, &stream)?;
-                    let dt = t0.elapsed().as_secs_f64();
-                    if mtp_auto && dt > 0.0 {
-                        update_rate_ema(&mut suffix_baseline_tok_s, 1.0 / dt);
-                    }
-                    if timing {
-                        decode_timings.add(&step.timings);
-                    }
-                    decode_steps += 1;
-                    current = step
-                        .next_token
-                        .ok_or("generation produced no next token")?
-                        as usize;
-                    if let Some(h) = step.hidden {
-                        h_pending = Some(h);
-                    }
-                    continue;
-                }
-                // Suffix drafting does not need MTP.  It stays available
-                // until a suffix trial is slower than the warm ordinary rate.
-                suffix_only = true;
-            }
-            let target_width = if suffix_only {
-                mtp_width.max(1).min(3)
-            } else if mtp_auto {
-                auto_width
-            } else {
-                mtp_width
-            };
-            let round_start = Instant::now();
-            let start_cache = if suffix_only {
-                0
-            } else {
-                let mtp = model
-                    .mtp
-                    .as_mut()
-                    .ok_or("MTP model is missing")?;
-                mtp.trim_cache_for(target_width + 1, &stream)?;
-                mtp.cache_tokens()
-            };
-            let mut h_mtp = h_pending.clone().ok_or("MTP hidden state is missing")?;
-            let mut token_for_mtp = u32::try_from(current)
-                .map_err(|_| "answer token id overflows u32")?;
-            let mut drafts: Vec<u32> = Vec::with_capacity(target_width);
-            let mut draft_margins: Vec<f32> = Vec::with_capacity(target_width);
-            let draft_start = Instant::now();
-            let mut early_stop = false;
-            let mut suffix_used = false;
-            if let Some(s) = suffix_drafter.as_ref() {
-                let min_len = if mtp_suffix_min == 0 {
-                    target_width
-                } else {
-                    mtp_suffix_min.min(target_width)
-                };
-                if let Some(stoks) = s.peek_long(target_width, min_len, mtp_suffix_key) {
-                    // A long suffix continuation is already known from
-                    // history.  It costs no MTP compute; skip the draft block
-                    // for this round and catch the MTP KV up after verify.
-                    if let Ok(converted) =
-                        stoks.iter().map(|&t| u32::try_from(t)).collect::<Result<Vec<_>, _>>()
-                    {
-                        drafts.extend_from_slice(&converted);
-                        draft_margins.resize(drafts.len(), 0.0);
-                        suffix_used = true;
-                    }
-                }
-            }
-            if !suffix_used && !suffix_only {
-                let use_fast_gpu_chain = !mtp_debug && !mtp_calibration;
-                for step_idx in 0..target_width {
-                    let (draft, margin) = if use_fast_gpu_chain {
-                        let mtp = model
-                            .mtp
-                            .as_mut()
-                            .ok_or("MTP model is missing")?;
-                        let h_host = if step_idx == 0 {
-                            Some(h_mtp.as_slice())
-                        } else {
-                            None
-                        };
-                        mtp.forward_draft_step_gpu(
-                            &model.gpu,
-                            &model.cpu.gguf,
-                            h_host,
-                            token_for_mtp,
-                            mtp_auto,
-                            &stream,
-                        )?
-                    } else {
-                        let need_draft_logits = mtp_auto || mtp_debug;
-                        let step = {
-                            let mtp = model
-                                .mtp
-                                .as_mut()
-                                .ok_or("MTP model is missing")?;
-                            mtp.forward_step_with_options(
-                                &model.gpu,
-                                &model.cpu.gguf,
-                                &h_mtp,
-                                token_for_mtp,
-                                need_draft_logits,
-                                true,
-                                &stream,
-                            )?
-                        };
-                        let draft = step.next_token.ok_or("MTP produced no draft token")?;
-                        let margin = step
-                            .logits
-                            .as_ref()
-                            .map(|logits| top2_margin(logits).1)
-                            .unwrap_or(0.0);
-                        h_mtp = step.hidden;
-                        (draft, margin)
-                    };
-                    drafts.push(draft);
-                    draft_margins.push(margin);
-                    token_for_mtp = draft;
-                    if mtp_auto && step_idx + 1 < target_width {
-                        let threshold = if step_idx == 0 {
-                            auto_margin_step0
-                        } else {
-                            auto_margin_step1
-                        };
-                        if margin < threshold {
-                            early_stop = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            let draft_s = draft_start.elapsed().as_secs_f64();
-            let _ = early_stop;
-            let mut candidates = Vec::with_capacity(1 + drafts.len());
-            candidates.push(
-                u32::try_from(current).map_err(|_| "answer token id overflows u32")?,
-            );
-            candidates.extend_from_slice(&drafts);
-            let verify_start = Instant::now();
-            let mut plan = model.forward_verify_argmax_timed(&candidates, timing, &stream)?;
-            let verify_s = verify_start.elapsed().as_secs_f64();
-            if timing {
-                decode_timings.add(&plan.timings);
-            }
-            let target_preds: Vec<u32> = plan.argmax_ids[..drafts.len()].to_vec();
-            let mut accepted_drafts = 0usize;
-            for (i, &draft) in drafts.iter().enumerate() {
-                let pred = target_preds[i];
-                if pred == draft {
-                    accepted_drafts += 1;
-                } else {
-                    break;
-                }
-            }
-            let accepted_total = 1 + accepted_drafts;
-            let bonus = plan.argmax_ids[accepted_total - 1];
-            if mtp_debug {
-                println!(
-                    "[mtp-round] pos={} cache={} current={} drafts={:?} suffix={} margins={:?} target={:?} accepted={} bonus={}",
-                    plan.start_pos,
-                    start_cache,
-                    current,
-                    drafts,
-                    suffix_used,
-                    draft_margins,
-                    target_preds,
-                    accepted_drafts,
-                    bonus
-                );
-            }
-            let n_embd = model.cfg.n_embd;
-            let next_hidden = plan.hidden
-                [(accepted_total - 1) * n_embd..accepted_total * n_embd]
-                .to_vec();
-            model.commit_verify(&mut plan, accepted_total, &stream)?;
-            if !suffix_only {
-                // Without a suffix draft, the first draft step already
-                // appended the entry for the already-sampled current token
-                // using the target hidden.  Keep that entry and rebuild later
-                // accepted positions with the target hidden rows returned by
-                // verification.  A suffix round skipped the draft block, so
-                // it rebuilds every accepted token here.  This matches
-                // teacher-forced MTP KV and drops the rejected suffix.
-                let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-                if suffix_used {
-                    mtp.truncate_cache(start_cache)?;
-                    let h0 = h_pending.as_ref().ok_or("MTP hidden state is missing")?;
-                    mtp.forward_kv_only(&model.cpu.gguf, h0, candidates[0], &stream)?;
-                    for j in 1..accepted_total {
-                        let h = &plan.hidden[(j - 1) * n_embd..j * n_embd];
-                        let token = candidates[j];
-                        mtp.forward_kv_only(&model.cpu.gguf, h, token, &stream)?;
-                    }
-                } else {
-                    mtp.truncate_cache(start_cache + 1)?;
-                    for j in 1..accepted_total {
-                        let h = &plan.hidden[(j - 1) * n_embd..j * n_embd];
-                        let token = candidates[j];
-                        mtp.forward_kv_only(&model.cpu.gguf, h, token, &stream)?;
-                    }
-                }
-            }
-            let round_s = round_start.elapsed().as_secs_f64();
-            spec_stats.record(
-                drafts.len(),
-                accepted_drafts,
-                accepted_total as u64,
-                round_s,
-                verify_s,
-                draft_s,
-                suffix_used,
-            );
-            if suffix_used {
-                spec_stats.suffix_rounds += 1;
-                spec_stats.suffix_drafted += drafts.len() as u64;
-                spec_stats.suffix_accepted += accepted_drafts as u64;
-                spec_stats.suffix_emitted += accepted_total as u64;
-                spec_stats.suffix_time_s += round_s;
-            }
-            if suffix_used && mtp_auto && spec_stats.disabled {
-                suffix_trial_rounds += 1;
-                suffix_trial_emitted += accepted_total as u64;
-                suffix_trial_time_s += round_s;
-                if suffix_trial_rounds >= 8 && suffix_trial_time_s > 0.0 {
-                    let suffix_rate = suffix_trial_emitted as f64 / suffix_trial_time_s;
-                    if suffix_baseline_tok_s > 0.0
-                        && suffix_rate < suffix_baseline_tok_s * 0.98
-                    {
-                        auto_suffix_disabled = true;
-                        auto_suffix_disable_rate_tok_s = Some(suffix_rate);
-                        auto_suffix_disable_baseline_tok_s = Some(suffix_baseline_tok_s);
-                        println!(
-                            "[mtp] auto disabled suffix drafting after MTP off: last {} suffix rounds {:.3} tok/s < ordinary {:.3} tok/s",
-                            suffix_trial_rounds, suffix_rate, suffix_baseline_tok_s
-                        );
-                    }
-                    suffix_trial_rounds = 0;
-                    suffix_trial_emitted = 0;
-                    suffix_trial_time_s = 0.0;
-                }
-            }
-            decode_steps += accepted_total;
-            h_pending = Some(next_hidden);
-
-            let mut emit = Vec::with_capacity(accepted_total);
-            emit.push(
-                u32::try_from(current).map_err(|_| "answer token id overflows u32")?,
-            );
-            emit.extend_from_slice(&drafts[..accepted_drafts]);
-            let emitted_before = answer_tokens.len();
-            for tok in emit {
-                if answer_tokens.len() >= n_gen {
-                    break;
-                }
-                if eos.is_some_and(|e| tok as usize == e) {
+            for (i, &tok) in round.tokens.iter().enumerate() {
+                if i > 0 && eos.is_some_and(|e| tok as usize == e) {
                     stopped_on_eog = true;
                     stop_reason = "eog";
                     break;
                 }
                 answer_tokens.push(tok as usize);
             }
-            if let Some(s) = suffix_drafter.as_mut() {
-                // current was pushed at the top of the round; history only
-                // receives the accepted draft tokens that were emitted.
-                let start = (emitted_before + 1).min(answer_tokens.len());
-                for &tok in &answer_tokens[start..] {
-                    s.push(tok, true);
-                }
-            }
-            if stopped_on_eog || answer_tokens.len() >= n_gen {
-                break;
-            }
-            current = bonus as usize;
-
-            if mtp_auto && !suffix_only {
-                // Repeat a short ordinary probe every 128 rounds and smooth it
-                // with an EMA so a single lucky 4-token cache-hit burst never
-                // falsely disables a faster speculative loop.
-                let probe_due =
-                    spec_stats.mtp_rounds >= 64 && (spec_stats.mtp_rounds - 64) % 128 == 0;
-                if probe_due && !spec_stats.disabled {
-                    let mut probe_tokens = 0u64;
-                    let mut probe_time = 0.0f64;
-                    while probe_tokens < 4 && answer_tokens.len() < n_gen {
-                        if eos.is_some_and(|e| current == e) {
-                            break;
-                        }
-                        let token = u32::try_from(current)
-                            .map_err(|_| "answer token id overflows u32")?;
-                        let h_before = h_pending
-                            .clone()
-                            .ok_or("MTP hidden state is missing")?;
-                        if let Some(s) = suffix_drafter.as_mut() {
-                            s.push(current, true);
-                        }
-                        let t0 = Instant::now();
-                        let step = model.forward_token_hidden(
-                            token, false, true, timing, &stream,
-                        )?;
-                        probe_time += t0.elapsed().as_secs_f64();
-                        if timing {
-                            decode_timings.add(&step.timings);
-                        }
-                        decode_steps += 1;
-                        probe_tokens += 1;
-                        answer_tokens.push(current);
-                        let next = step
-                            .next_token
-                            .ok_or("generation produced no next token")?
-                            as usize;
-                        let next_hidden = step.hidden;
-                        // Keep the draft KV aligned for a possible resume.
-                        {
-                            let mtp = model.mtp.as_mut().ok_or("MTP model is missing")?;
-                            mtp.forward_kv_only(&model.cpu.gguf, &h_before, token, &stream)?;
-                        }
-                        current = next;
-                        h_pending = next_hidden;
-                    }
-                    spec_stats.auto_probe_tokens += probe_tokens;
-                    spec_stats.auto_probe_time_s += probe_time;
-                    if probe_tokens >= 2 && probe_time > 0.0 {
-                        let sample_rate = probe_tokens as f64 / probe_time;
-                        let probe_rate = match auto_baseline_tok_s {
-                            Some(prev) => 0.7 * prev + 0.3 * sample_rate,
-                            None => sample_rate,
-                        };
-                        auto_baseline_tok_s = Some(probe_rate);
-                        let spec_rate = if spec_stats.window_time_s > 0.0 {
-                            spec_stats.window_emitted as f64 / spec_stats.window_time_s
-                        } else {
-                            0.0
-                        };
-                        if spec_rate > 0.0 && spec_rate < probe_rate * 0.92 {
-                            auto_slow_streak += 1;
-                            if auto_slow_streak >= 2 {
-                                spec_stats.disabled = true;
-                                auto_suffix_disabled = false;
-                                auto_disabled_mtp_round = Some(spec_stats.mtp_rounds);
-                                auto_disable_mtp_rate_tok_s = Some(spec_rate);
-                                suffix_baseline_tok_s = probe_rate;
-                                suffix_trial_rounds = 0;
-                                suffix_trial_emitted = 0;
-                                suffix_trial_time_s = 0.0;
-                                println!(
-                                    "[mtp] auto disabled MTP after {} MTP rounds: recent width {} {:.3} tok/s < ordinary probe {:.3} tok/s",
-                                    spec_stats.mtp_rounds, auto_width, spec_rate, probe_rate
-                                );
-                            }
-                        } else {
-                            auto_slow_streak = 0;
-                        }
-                    }
-                    spec_stats.window_emitted = 0;
-                    spec_stats.window_time_s = 0.0;
-                }
+            match round.next {
+                Some(next) if !stopped_on_eog => current = next as usize,
+                _ => break,
             }
         }
+        spec = Some(session);
     } else {
         let mut need_forward_first =
             deferred_prompt && first_emit.is_some() && !stopped_on_eog && answer_tokens.len() < n_gen;
@@ -1948,15 +1275,21 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             let (rw, eh, mg, mi) = model.moe.verify_prof_stats();
             if mg > 0 || rw > 0.0 {
                 println!(
-                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={}",
-                    rw, eh, mg, mi
+                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
+                    rw, eh, mg, mi, model.moe.verify_cpu_computed()
                 );
             }
+            let frees = swik::gpu::free_stats();
+            println!(
+                "[decode-vram] blocking frees={} ({:.3}s)",
+                frees.0 - frees_before.0,
+                frees.1 - frees_before.1
+            );
         }
     }
     let mut mtp_report = serde_json::Value::Null;
-    if let Some(mtp) = model.mtp.as_ref().filter(|_| mtp_width > 0) {
-        let s = &spec_stats;
+    if let (Some(mtp), Some(session)) = (model.mtp.as_ref(), spec.as_ref()) {
+        let s = &session.stats;
         let acceptance = if s.drafted > 0 {
             s.accepted as f64 / s.drafted as f64
         } else {
@@ -1992,8 +1325,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             round_tok_s,
             s.disabled
         );
-        for w in 1..=3 {
-            let ws = &s.by_width[w];
+        for (w, ws) in s.by_width.iter().enumerate().skip(1) {
             if ws.rounds > 0 {
                 let wr = if ws.time_s > 0.0 {
                     ws.emitted as f64 / ws.time_s
@@ -2010,6 +1342,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     wr
                 );
             }
+        }
+        if let Some(line) = model.moe.warehouse.read_ahead_summary() {
+            println!("{line}");
         }
         let mtp_rounds = s.mtp_rounds;
         let mtp_drafted = s.drafted.saturating_sub(s.suffix_drafted);
@@ -2109,14 +1444,14 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "suffix_only": mtp_suffix_only,
             "auto_probe_tokens": s.auto_probe_tokens,
             "auto_probe_time_s": s.auto_probe_time_s,
-            "auto_baseline_tok_s": auto_baseline_tok_s,
-            "auto_disabled_mtp_round": auto_disabled_mtp_round,
-            "auto_disable_mtp_rate_tok_s": auto_disable_mtp_rate_tok_s,
-            "auto_suffix_disabled": auto_suffix_disabled,
-            "auto_suffix_disable_rate_tok_s": auto_suffix_disable_rate_tok_s,
-            "auto_suffix_disable_baseline_tok_s": auto_suffix_disable_baseline_tok_s,
-            "suffix_baseline_tok_s": suffix_baseline_tok_s,
-            "widths": (1..=3).map(|w| {
+            "auto_baseline_tok_s": s.auto_baseline_tok_s,
+            "auto_disabled_mtp_round": s.auto_disabled_mtp_round,
+            "auto_disable_mtp_rate_tok_s": s.auto_disable_mtp_rate_tok_s,
+            "auto_suffix_disabled": s.auto_suffix_disabled,
+            "auto_suffix_disable_rate_tok_s": s.auto_suffix_disable_rate_tok_s,
+            "auto_suffix_disable_baseline_tok_s": s.auto_suffix_disable_baseline_tok_s,
+            "suffix_baseline_tok_s": s.suffix_baseline_tok_s,
+            "widths": (1..s.by_width.len()).map(|w| {
                 let ws = &s.by_width[w];
                 serde_json::json!({
                     "width": w,
