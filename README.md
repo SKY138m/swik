@@ -3,6 +3,8 @@
 <h3 align="center">A 30B model on one Radeon. Fast.</h3>
 <p align="center">An LLM engine for RDNA 4, in Rust and HIP C++.</p>
 
+**In progress:** running Mistral 5 Nano (95B) on a 16 GB card. See the [latest commits on nightly](https://github.com/SKY138m/swik/commits/nightly).
+
 <p align="center">
   <a href="#speed">Speed</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
   <a href="#hardware">Hardware</a> · <a href="#options">Options</a> · <a href="#docs">Docs</a>
@@ -103,11 +105,11 @@ for the current status, known limits, and verification checklist.
 
 | Graphics card | Status |
 | --- | --- |
-| **RX 9070** | Tested |
-| **RX 9070 XT, other gfx1201 cards** | Not tested |
-| **RX 9060 XT 16 GB (gfx1200)** | Not tested |
+| **RX 9070** | Works (used for development) |
+| **RX 9070 XT, other gfx1201 cards** | Works |
+| **RX 9060 XT 16 GB (gfx1200)** | Builds, not run yet |
 
-Have one of the untested cards? [Tell me how it went](https://github.com/SKY138m/swik/issues).
+Using a card other than the RX 9070? [Tell me how it went](https://github.com/SKY138m/swik/issues).
 
 ## Options
 

@@ -3,6 +3,8 @@
 <h3 align="center">라데온 한 장으로 30B 모델을 빠르게.</h3>
 <p align="center">RDNA 4만 보고 Rust와 HIP C++로 만든 LLM 엔진입니다.</p>
 
+**진행 중:** Mistral 5 Nano(95B)를 16GB 그래픽카드에서 돌리는 작업. [nightly 최신 커밋 보기](https://github.com/SKY138m/swik/commits/nightly)
+
 <p align="center">
   <a href="#속도">속도</a> · <a href="#모델">모델</a> · <a href="#설치"><b>설치</b></a> ·
   <a href="#그래픽카드">그래픽카드</a> · <a href="#옵션">옵션</a> · <a href="#문서">문서</a>
@@ -103,11 +105,11 @@ Windows 지원은 이 저장소에 구현되어 있습니다. 현재 상태와 �
 
 | 그래픽카드 | 상태 |
 | --- | --- |
-| **RX 9070** | 확인함 |
-| **RX 9070 XT 등 다른 gfx1201** | 확인 못 함 |
-| **RX 9060 XT 16GB (gfx1200)** | 확인 못 함 |
+| **RX 9070** | 사용 가능 (개발에 사용) |
+| **RX 9070 XT 등 gfx1201 카드** | 사용 가능 |
+| **RX 9060 XT 16 GB (gfx1200)** | 빌드 확인, 실행 전 |
 
-확인 못 한 카드를 쓰신다면 [결과를 알려 주세요](https://github.com/SKY138m/swik/issues).
+RX 9070이 아닌 카드로 써 보셨다면 [어땠는지 알려 주세요](https://github.com/SKY138m/swik/issues).
 
 ## 옵션
 
