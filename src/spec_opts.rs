@@ -6,7 +6,8 @@
 pub const SPEC_USAGE: &str = "\
        --mtp-long-copy <N>         Copy up to N tokens (4..31) per round while text repeats\n\
        --mtp-batch-kv              Fill the draft KV for all kept tokens in one GPU pass\n\
-       --mtp-copy-resume           Continue a copied passage after a small edit in it";
+       --mtp-copy-resume           Continue a copied passage after a small edit in it\n\
+       --mtp-extend <N>            Lengthen an MTP draft with earlier text once N tokens match (3..16)";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpecOptions {
@@ -16,6 +17,9 @@ pub struct SpecOptions {
     pub batch_kv: bool,
     /// Look for the rest of a copied passage near the place where it diverged.
     pub copy_resume: bool,
+    /// Tokens, MTP drafts included, that must match earlier text before the
+    /// draft continues with that text; 0 is off.
+    pub extend: usize,
 }
 
 fn number(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -37,6 +41,7 @@ impl SpecOptions {
             "--mtp-long-copy" => self.long_copy = number(flag, &value()?, 4, 31)?,
             "--mtp-batch-kv" => self.batch_kv = true,
             "--mtp-copy-resume" => self.copy_resume = true,
+            "--mtp-extend" => self.extend = number(flag, &value()?, 3, 16)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -54,6 +59,34 @@ impl SpecOptions {
         }
         Ok(out)
     }
+}
+
+/// History tokens that followed the latest place where the last `key_len`
+/// tokens of `hist` + `drafts` stand.  At least two tokens are returned.
+pub fn copy_after_drafts(
+    hist: &[usize],
+    drafts: &[u32],
+    key_len: usize,
+    max: usize,
+) -> Option<Vec<u32>> {
+    const MIN: usize = 2;
+    if max < MIN || hist.len() + drafts.len() < key_len || hist.len() < key_len + MIN {
+        return None;
+    }
+    let from_hist = key_len.saturating_sub(drafts.len());
+    let mut key = hist[hist.len() - from_hist..].to_vec();
+    key.extend(
+        drafts[drafts.len() - (key_len - from_hist)..]
+            .iter()
+            .map(|&t| t as usize),
+    );
+    let next = (key_len..=hist.len() - MIN)
+        .rev()
+        .find(|&next| hist[next - key_len..next] == key[..])?;
+    hist[next..(next + max).min(hist.len())]
+        .iter()
+        .map(|&t| u32::try_from(t).ok())
+        .collect()
 }
 
 /// Draft length of long copies: doubles while whole drafts are accepted and
@@ -174,6 +207,16 @@ mod tests {
         hist.extend(std::iter::repeat_n(9, 100));
         hist.extend([111, 112, 113]);
         assert_eq!(r.find(&hist, 7, 3), None);
+    }
+
+    #[test]
+    fn drafts_continue_with_earlier_text() {
+        let hist = [1, 2, 3, 4, 5, 6, 7, 9, 9, 1, 2];
+        assert_eq!(copy_after_drafts(&hist, &[3, 4], 4, 3), Some(vec![5, 6, 7]));
+        assert_eq!(copy_after_drafts(&hist, &[3, 4, 5, 6], 3, 9), Some(vec![7, 9, 9, 1, 2]));
+        assert_eq!(copy_after_drafts(&hist, &[3, 5], 4, 3), None);
+        assert_eq!(copy_after_drafts(&hist, &[3, 4], 4, 1), None);
+        assert_eq!(copy_after_drafts(&[1, 2], &[3], 4, 3), None);
     }
 
     #[test]

@@ -22,13 +22,13 @@ use crate::gpu::{self, GpuStream};
 use crate::nano::config::KvFormat;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::layout::NanoLayout;
-use crate::nano_full::{FullTimings, NanoFullModel};
+use crate::nano_full::{FullTimings, NanoFullModel, VERIFY_MAX_TOKENS};
 use crate::nano_mtp::{
     choose_mtp_expert_tier, estimate_mtp_vram_bytes, mtp_expert_fallback_candidates,
     MtpLoadOptions, NanoMtpModel,
 };
 use crate::sampling::TokenSampler;
-use crate::spec_opts::{CopyLength, CopyResume, SpecOptions};
+use crate::spec_opts::{copy_after_drafts, CopyLength, CopyResume, SpecOptions};
 
 /// Calibration counts used when a reduced MTP expert set has no explicit list.
 pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json";
@@ -37,6 +37,10 @@ pub const MAX_SPEC_WIDTH: usize = 3;
 /// `--mtp-auto` stops a draft chain when the top-1/top-2 margin after step 0
 /// or step 1 is below these values.
 const AUTO_MARGINS: [f32; 2] = [1.5, 2.0];
+/// `--mtp-extend`: lowest margin of the draft token before the copied part, and
+/// the longest copied part without `--mtp-long-copy`.
+const EXTEND_MARGIN: f32 = 2.0;
+const EXTEND_MAX: usize = 7;
 /// First ordinary-decode probe, the interval between probes, and its length.
 const PROBE_FIRST_ROUND: u64 = 64;
 const PROBE_INTERVAL: u64 = 128;
@@ -632,14 +636,16 @@ impl SpecSession {
         // With MTP off, the suffix drafter stays available until a trial shows
         // that it is slower than the warm ordinary rate.
         let suffix_allowed = self.cfg.suffix_only || !self.stats.auto_suffix_disabled;
+        // Most draft tokens that copied text may bring a round to.
+        let limit = match self.copy_len {
+            Some(_) => model.prepare_wide_verify(self.cfg.opts.long_copy + 1, stream)? - 1,
+            None => VERIFY_MAX_TOKENS - 1,
+        }
+        .min(remaining - 1);
         let suffix_draft = if self.stats.disabled && !suffix_allowed {
             None
         } else {
-            let limit = match self.copy_len {
-                Some(_) => model.prepare_wide_verify(self.cfg.opts.long_copy + 1, stream)? - 1,
-                None => width,
-            };
-            self.suffix_draft(width, limit.min(remaining - 1))
+            self.suffix_draft(width, limit)
         };
         if self.stats.disabled && suffix_draft.is_none() {
             let t0 = Instant::now();
@@ -659,7 +665,7 @@ impl SpecSession {
                 timings: Some(timings),
             });
         }
-        self.spec_round(model, current, width, suffix_draft, sampler, stream)
+        self.spec_round(model, current, width, limit, suffix_draft, sampler, stream)
     }
 
     /// One token of the ordinary-decode probe that `auto` compares MTP with.
@@ -724,6 +730,20 @@ impl SpecSession {
         s.window_time_s = 0.0;
     }
 
+    /// Earlier text that continues `drafts`, up to `limit` draft tokens in all.
+    fn extension(&self, drafts: &[u32], limit: usize) -> Option<Vec<u32>> {
+        if self.cfg.opts.extend == 0 {
+            return None;
+        }
+        let longest = self.copy_len.as_ref().map_or(EXTEND_MAX, CopyLength::get);
+        copy_after_drafts(
+            self.suffix.as_ref()?.history(),
+            drafts,
+            self.cfg.opts.extend,
+            longest.min(limit.saturating_sub(drafts.len())),
+        )
+    }
+
     /// Draft with the MTP block; the first entry it appends to the draft KV is
     /// the pair for `current`.
     fn mtp_draft(
@@ -731,6 +751,7 @@ impl SpecSession {
         model: &mut NanoFullModel,
         current: u32,
         width: usize,
+        limit: usize,
         stream: &GpuStream,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let NanoFullModel { gpu, cpu, mtp, .. } = model;
@@ -749,7 +770,7 @@ impl SpecSession {
             } else {
                 // Later steps chain from the hidden state left on the GPU.
                 let h = h_host.take();
-                let want_margin = self.cfg.auto || self.cfg.debug;
+                let want_margin = self.cfg.auto || self.cfg.debug || self.cfg.opts.extend > 0;
                 mtp.forward_draft_step_gpu(
                     gpu,
                     &cpu.gguf,
@@ -762,6 +783,12 @@ impl SpecSession {
             drafts.push(draft);
             margins.push(margin);
             token = draft;
+            if margin >= EXTEND_MARGIN {
+                if let Some(more) = self.extension(&drafts, limit) {
+                    drafts.extend(more);
+                    break;
+                }
+            }
             if self.cfg.auto && AUTO_MARGINS.get(step).is_some_and(|&t| margin < t) {
                 break;
             }
@@ -774,6 +801,7 @@ impl SpecSession {
         model: &mut NanoFullModel,
         current: u32,
         width: usize,
+        limit: usize,
         suffix_draft: Option<SuffixDraft>,
         mut sampler: Option<&mut TokenSampler>,
         stream: &GpuStream,
@@ -793,7 +821,7 @@ impl SpecSession {
         let source = suffix_draft.as_ref().map(|d| d.source.clone());
         let (drafts, margins) = match suffix_draft {
             Some(d) => (d.tokens, Vec::new()),
-            None => self.mtp_draft(model, current, width, stream)?,
+            None => self.mtp_draft(model, current, width, limit, stream)?,
         };
         let draft_s = draft_start.elapsed().as_secs_f64();
 
