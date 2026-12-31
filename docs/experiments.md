@@ -1,6 +1,6 @@
 # Experiments
 
-Summary of the optimization attempts behind the current [performance notes](speed.md). Figures are copied from the original log.
+Summary of the optimization attempts behind the current speed. Figures are copied from the original log.
 
 Early rows used different model files, so compare within a row, not with the README.
 

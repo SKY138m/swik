@@ -1,4 +1,4 @@
-//! Lightweight decode profile for Task 17.
+//! Lightweight decode profile.
 //!
 //! The ROCm kernel profiler is not installed on this PC, so this module keeps
 //! two cheap observations instead: HIP event spans around the large decode
