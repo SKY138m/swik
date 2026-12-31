@@ -35,7 +35,9 @@
 
 use crate::gpu::{self, Beside, DeviceBuf, GpuStream};
 use crate::nano::config::NanoConfig;
-use crate::nano_full::{NanoFullState, after_attention, layer_reads, split_reads};
+use crate::nano_full::{
+    NanoFullState, after_attention_tap, capture_tap_attn, layer_reads_tap, split_reads,
+};
 use crate::nano_gdp::{GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{NanoGpuModel, NanoNormed, NanoWrite};
 use crate::nano_moe::NanoMoeModel;
@@ -54,6 +56,9 @@ pub(crate) struct Chain<'a> {
     /// Keep the GDP state and return a plan per layer.
     pub verify: bool,
     pub stream: &'a GpuStream,
+    /// Optional DFlash target-tap buffer and the target layer ids.
+    pub taps_buf: Option<&'a mut DeviceBuf<f32>>,
+    pub tap_layers: Option<&'a [usize]>,
 }
 
 impl Chain<'_> {
@@ -69,6 +74,15 @@ impl Chain<'_> {
         let stream = self.stream;
         let _beside = Beside::begin(stream);
         let (shortcut, attn_x) = split_reads(normed)?;
+        capture_tap_attn(
+            self.taps_buf.as_deref_mut(),
+            self.tap_layers,
+            il,
+            &attn_x,
+            tokens,
+            self.cfg.n_embd,
+            stream,
+        )?;
         let shortcut = shortcut.ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
         let gpu_pass = self.moe.gpu_pass_on();
         let mut run = self.moe.begin_run(il, &shortcut, tokens, self.verify, stream)?;
@@ -133,7 +147,10 @@ impl Chain<'_> {
 
         let update = plan.as_ref().map(|p| &p.updates).or(own.as_ref()).ok_or("no attention update")?;
         let write = Some(NanoWrite::attn(il, update));
-        let mut ffn = self.gpu.step(streams, write, &after_attention(self.cfg, il), tokens, stream)?;
+        let tap_layers = self.tap_layers.unwrap_or(&[]);
+        let mut ffn =
+            self.gpu
+                .step(streams, write, &after_attention_tap(self.cfg, il, tap_layers), tokens, stream)?;
         if gpu_pass {
             if self.cfg.is_gdp(il) {
                 gpu::beside_next(stream);
@@ -154,7 +171,13 @@ impl Chain<'_> {
             self.moe.finish_run(self.gpu, run, &ffn_x.q8, stream)?.0
         };
         let write = Some(NanoWrite::ffn(il, &update));
-        let next = self.gpu.step(streams, write, &layer_reads(self.cfg, il + 1), tokens, stream)?;
+        let next = self.gpu.step(
+            streams,
+            write,
+            &layer_reads_tap(self.cfg, il + 1, tap_layers),
+            tokens,
+            stream,
+        )?;
         Ok((next, plan))
     }
 }

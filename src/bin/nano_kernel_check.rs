@@ -1,13 +1,15 @@
 //! Runs every fused Nano kernel next to the kernels it replaced, on random data
 //! of the real sizes, and compares the outputs.  Needs a GPU but no model.
 //!
-//! Usage: nano_kernel_check [timing runs per kernel]
+//! Usage: nano_kernel_check [timing runs per kernel] [fused|kv]
 //!
 //! Everything must match bit for bit except `quant_gemv` and the router, which
 //! add the same products in a different order.
 
 use std::time::Instant;
 use swik::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf, nano_reference as old};
+use swik::nano::{KvFormat, fp8};
+use swik::nano_sparse::SparseKvLayerCache;
 
 type R<T> = Result<T, String>;
 
@@ -743,6 +745,188 @@ fn check_fused(c: &mut Check, rng: &mut Rng) -> R<()> {
     Ok(())
 }
 
+/// The FP8 cache of sparse attention: the stored bytes against the CPU codec,
+/// and every reader against an FP16 cache that holds the rounded values.
+fn check_kv(c: &mut Check, rng: &mut Rng) -> R<()> {
+    const N: usize = 4096 + 900;
+    const TOP: usize = 2048;
+    // Groups of 128 with scales far apart, and some all-zero ones.
+    let mut rows = |width: usize| -> Vec<f32> {
+        let mut v = rng.f32s(N * width, -1.0, 1.0);
+        for group in v.chunks_mut(128) {
+            let scale = match rng.u32() % 16 {
+                0 => 0.0,
+                e => f32::powi(2.0, e as i32 - 9),
+            };
+            group.iter_mut().for_each(|x| *x *= scale);
+        }
+        v
+    };
+    let (k, v, idx) = (rows(256), rows(256), rows(128));
+    let fill = |c: &Check, format, k: &[f32], v: &[f32], idx: &[f32]| {
+        let mut cache = SparseKvLayerCache::new(256, 256, 128, N, format, &c.stream)?;
+        // Two batches; the second one crosses into the next chunk.
+        for part in [0..4090, 4090..N] {
+            let cut = |x: &[f32], width: usize| {
+                c.dev(&x[part.start * width..part.end * width])
+            };
+            cache.append_device(&cut(k, 256)?, &cut(v, 256)?, &cut(idx, 128)?, &c.stream)?;
+        }
+        Ok::<_, String>(cache)
+    };
+    let mut new = fill(c, KvFormat::Fp8, &k, &v, &idx)?;
+    let encoded = |row: &[f32]| {
+        let groups: Vec<_> = row.chunks(128).map(fp8::encode_group).collect();
+        let mut bytes: Vec<u8> = groups.iter().flat_map(|g| g.0.clone()).collect();
+        bytes.extend(groups.iter().map(|g| g.1));
+        bytes
+    };
+    let row_of = |token: usize| {
+        let mut want = encoded(&k[token * 256..][..256]);
+        want.extend(encoded(&v[token * 256..][..256]));
+        want.extend(encoded(&idx[token * 128..][..128]));
+        want
+    };
+    let stored = |c: &Check, cache: &SparseKvLayerCache, token: usize| -> R<Vec<u8>> {
+        let mut got = cache.read_k_raw(token, &c.stream)?;
+        got.extend(cache.read_v_raw(token, &c.stream)?);
+        got.extend(cache.read_idx_raw(token, &c.stream)?);
+        Ok(got)
+    };
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    for token in (0..N).step_by(29).chain([4089, 4090, 4095, 4096, N - 1]) {
+        want.extend(row_of(token));
+        got.extend(stored(c, &new, token)?);
+    }
+    c.bits("fp8 kv store", &want, &got);
+
+    // A NaN or an infinity must not turn into a number.
+    let mut bad = vec![1.0f32; 2 * 256];
+    (bad[3], bad[256 + 200]) = (f32::NAN, f32::INFINITY);
+    let mut cache = SparseKvLayerCache::new(256, 256, 128, 2, KvFormat::Fp8, &c.stream)?;
+    let ones = c.dev(&vec![1.0f32; 2 * 128])?;
+    cache.append_device(&c.dev(&bad)?, &c.dev(&bad)?, &ones, &c.stream)?;
+    let read = [cache.read_k(0, &c.stream)?, cache.read_k(1, &c.stream)?].concat();
+    let finite: Vec<u8> = read.iter().map(|x| x.is_finite() as u8).collect();
+    let expected: Vec<u8> = (0..512).map(|i| (128..384).contains(&i) as u8).collect();
+    c.bits("fp8 kv store of nan and inf", &expected, &finite);
+
+    // The store that also normalizes the indexer key.
+    let (w, b) = (c.dev(&rng.f32s(128, 0.5, 1.5))?, c.dev(&rng.f32s(128, -0.1, 0.1))?);
+    let t = 40;
+    let (k_dev, v_dev) = (c.dev(&k[..t * 256])?, c.dev(&v[..t * 256])?);
+    let raw = c.dev(&rng.f32s(t * 128, -3.0, 3.0))?;
+    let mut normed = DeviceBuf::<f32>::alloc(t * 128)?;
+    let mut one = SparseKvLayerCache::new(256, 256, 128, t, KvFormat::Fp8, &c.stream)?;
+    one.append_device_raw(&k_dev, &v_dev, &raw, &w, &b, 1e-6, Some(&mut normed), &c.stream)?;
+    let mut two = SparseKvLayerCache::new(256, 256, 128, t, KvFormat::Fp8, &c.stream)?;
+    two.append_device(&k_dev, &v_dev, &normed, &c.stream)?;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for token in 0..t {
+        a.extend(stored(c, &two, token)?);
+        b.extend(stored(c, &one, token)?);
+    }
+    c.bits("fp8 kv norm + store", &a, &b);
+
+    // Readers.  `times` prints FP16 -> FP8.
+    let round = |x: &[f32]| fp8::round_trip(x);
+    let half = fill(c, KvFormat::F16, &round(&k), &round(&v), &round(&idx))?;
+    let caches = [&half, &new];
+    for t in [1usize, 4, 16] {
+        let q = c.dev(&rng.f32s(t * 4 * 128, -1.0, 1.0))?;
+        let w = c.dev(&rng.f32s(t * 4, -1.0, 1.0))?;
+        for wmma in [false, true] {
+            let mut out = Vec::new();
+            for cache in caches {
+                let mut y = DeviceBuf::<f32>::alloc(t * N)?;
+                let run = if wmma {
+                    gpu::nano_sparse_indexer_scores_prompt_wmma_f32
+                } else {
+                    gpu::nano_sparse_indexer_scores_f32
+                };
+                let time = c.time(|| {
+                    run(
+                        &q, &w, cache.idx_table(), &mut y, t, N, N, cache.chunk_size(),
+                        cache.format(), 0.044, Some(&c.stream),
+                    )
+                })?;
+                out.push((bytes(&y.to_vec(Some(&c.stream))?), time));
+            }
+            let kind = if wmma { "prompt indexer" } else { "indexer" };
+            c.bits(&format!("fp8 {kind} scores t={t}"), &out[0].0, &out[1].0);
+            c.times(out[0].1, out[1].1);
+        }
+    }
+    let every = |step: usize, n: usize| (0..n).map(move |i| (i * step) as u32);
+    let lists: [Vec<u32>; 4] = [
+        every(1, 1).collect(),
+        every(49, 100).collect(),
+        every(2, TOP).collect(),
+        // Neighbors around the chunk border.
+        (4000..4300).collect(),
+    ];
+    for t in [1usize, 4] {
+        let q = c.dev(&rng.f32s(t * 16 * 256, -1.0, 1.0))?;
+        for first in 0..if t == 1 { lists.len() } else { 1 } {
+            let lists = &lists[first..first + t];
+            let mut ids = vec![0u32; t * TOP];
+            for (to, list) in ids.chunks_mut(TOP).zip(lists) {
+                to[..list.len()].copy_from_slice(list);
+            }
+            let counts: Vec<i32> = lists.iter().map(|l| l.len() as i32).collect();
+            let (ids, n_sel) = (c.dev(&ids)?, c.dev(&counts)?);
+            let mut out = Vec::new();
+            for cache in caches {
+                let (ks, vs, cs) = (cache.k_table(), cache.v_table(), cache.chunk_size());
+                let mut y = DeviceBuf::<f32>::alloc(t * 16 * 256)?;
+                let mut p = DeviceBuf::<f32>::alloc(t * 16 * 256)?;
+                let s = Some(&c.stream);
+                let core = c.time(|| {
+                    gpu::nano_sparse_attention_f32(
+                        &q, &ids, Some(&n_sel), 0, ks, vs, &mut y, t, 16, TOP, cs,
+                        cache.format(), 0.0625, s,
+                    )
+                })?;
+                let prompt = c.time(|| {
+                    gpu::nano_sparse_prompt_attention_f32(
+                        &q, &ids, &n_sel, ks, vs, &mut p, t, 16, TOP, cs, cache.format(),
+                        0.09, s,
+                    )
+                })?;
+                out.push((bytes(&y.to_vec(s)?), core, bytes(&p.to_vec(s)?), prompt));
+            }
+            let cells = if t == 1 { counts[0].to_string() } else { "1..2048".into() };
+            c.bits(&format!("fp8 attention t={t} cells={cells}"), &out[0].0, &out[1].0);
+            c.times(out[0].1, out[1].1);
+            c.bits(&format!("fp8 prompt attention t={t} cells={cells}"), &out[0].2, &out[1].2);
+            c.times(out[0].3, out[1].3);
+        }
+    }
+    // Short contexts pass no list.
+    let q = c.dev(&rng.f32s(16 * 256, -1.0, 1.0))?;
+    let mut out = Vec::new();
+    for cache in caches {
+        let mut y = DeviceBuf::<f32>::alloc(16 * 256)?;
+        gpu::nano_sparse_attention_f32(
+            &q, None, None, 1500, cache.k_table(), cache.v_table(), &mut y, 1, 16, TOP,
+            cache.chunk_size(), cache.format(), 0.0625, Some(&c.stream),
+        )?;
+        out.push(bytes(&y.to_vec(Some(&c.stream))?));
+    }
+    c.bits("fp8 attention without a list", &out[0], &out[1]);
+
+    // Dropping the middle of the cache moves rows and their scales.
+    let (sink, keep) = (10, 4200);
+    new.keep_sink_and_last(sink, keep, &c.stream)?;
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    for token in (0..keep).step_by(61).chain([sink - 1, sink, 4095, 4096, keep - 1]) {
+        want.extend(row_of(if token < sink { token } else { token + N - keep }));
+        got.extend(stored(c, &new, token)?);
+    }
+    c.bits("fp8 kv after dropping the middle", &want, &got);
+    Ok(())
+}
+
 fn main() -> R<()> {
     let runs = match std::env::args().nth(1) {
         Some(v) => v.parse().map_err(|e| format!("timing runs: {e}"))?,
@@ -754,8 +938,12 @@ fn main() -> R<()> {
         failed: 0,
     };
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    if std::env::args().nth(2).as_deref() == Some("fused") {
-        check_fused(&mut c, &mut rng)?;
+    let only = std::env::args().nth(2);
+    if let Some(name @ ("fused" | "kv")) = only.as_deref() {
+        match name {
+            "fused" => check_fused(&mut c, &mut rng)?,
+            _ => check_kv(&mut c, &mut rng)?,
+        }
         return if c.failed > 0 { Err(format!("{} comparisons failed", c.failed)) } else { Ok(()) };
     }
     check_gemv(&mut c, &mut rng)?;
@@ -765,6 +953,7 @@ fn main() -> R<()> {
     check_gdp(&mut c, &mut rng)?;
     check_router(&mut c, &mut rng)?;
     check_ffn(&mut c, &mut rng)?;
+    check_kv(&mut c, &mut rng)?;
     if c.failed > 0 {
         return Err(format!("{} comparisons failed", c.failed));
     }

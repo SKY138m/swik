@@ -75,6 +75,11 @@ path = "src/bin/nano_kernel_check.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_dflash_check"
+path = "src/bin/nano_dflash_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_moe_check"
 path = "src/bin/nano_moe_check.rs"
 required-features = ["hip"]

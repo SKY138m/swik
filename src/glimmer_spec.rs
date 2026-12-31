@@ -9,7 +9,7 @@ use crate::dflash::{DFlashModel, DFlashState, SuffixDrafter};
 use crate::engine::{pick_one, DraftTree, Drafter, Model, Select, SpecStats, VerifyBatch};
 use crate::glimmer_gpu::GlimmerGpuSession;
 use crate::glimmer_model::GlimmerModel;
-use crate::gpu::{self, DeviceBuf};
+use crate::gpu::DeviceBuf;
 
 /// The DFlash model, its per-conversation state, and the target-tap buffer.
 pub struct DFlashRuntime {
@@ -80,9 +80,9 @@ impl GlimmerDrafter {
             .as_mut()
             .ok_or_else(|| "dflash runtime missing".to_string())?;
         if use_tree {
-            df.model.propose_tree(cur, pos, max_draft, target, &mut df.state, stream)
+            df.model.propose_tree(cur, pos, max_draft, target, &df.taps, &mut df.state, stream)
         } else {
-            let toks = df.model.propose(cur, pos, max_draft, target, &mut df.state, stream)?;
+            let toks = df.model.propose(cur, pos, max_draft, target, &df.taps, &mut df.state, stream)?;
             Ok(DraftTree::from_linear(cur, &toks))
         }
     }
@@ -194,12 +194,16 @@ impl<'m, 'g> Drafter<GlimmerModel<'m, 'g>> for GlimmerDrafter {
         let root_only = tree.tokens.len() <= 1;
         let result = if let Some(df) = self.dflash.as_mut() {
             let tap_layers = df.model.cfg.target_layers.clone();
+            df.model.flush_accepted(&mut df.taps, &mut df.state, model.stream)?;
             model.verify_tree_with_taps(session, tree, pos, &mut df.taps, &tap_layers)
         } else {
             let batch = VerifyBatch::from_tree(tree, pos);
             let outs = model.verify(session, &batch, Select::Greedy)?;
             outs.into_iter().map(pick_one).collect()
         };
+        if let (Some(df), Ok(answers)) = (self.dflash.as_mut(), &result) {
+            df.state.note_checked(tree, pos, answers);
+        }
         if self.profile && !root_only {
             model.stream.sync()?;
             self.t_ver_s += t0.elapsed().as_secs_f64();
@@ -218,13 +222,8 @@ impl<'m, 'g> Drafter<GlimmerModel<'m, 'g>> for GlimmerDrafter {
         let t0 = Instant::now();
         model.commit(session, pos, n_commit, path)?;
         if let Some(df) = self.dflash.as_mut() {
-            let is_contig = path.iter().enumerate().all(|(k, &s)| s == k as i32);
-            if !is_contig {
-                let tap_row_len = df.model.cfg.target_layers.len() * model.model.cfg.n_embd;
-                gpu::compact_rows_f32(&mut df.taps, path, tap_row_len, Some(model.stream))?;
-            }
-            df.model
-                .ingest_taps(&df.taps, n_commit, pos, &mut df.state, model.stream)?;
+            debug_assert_eq!(path.len(), n_commit);
+            df.state.note_accepted(pos, path);
         }
         if self.profile && !self.last_root_only {
             model.stream.sync()?;

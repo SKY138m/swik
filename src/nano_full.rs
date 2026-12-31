@@ -19,7 +19,7 @@
 use std::time::Instant;
 
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostMail, HostPinnedBuf};
-use crate::nano::config::{KvFormat, NanoConfig, GDP_HOUSEHOLDER_COUNT};
+use crate::nano::config::{NanoConfig, GDP_HOUSEHOLDER_COUNT};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano_gdp::{GdpLayerState, GdpVerifyPlan, NanoGdpModel};
 use crate::nano_gpu::{
@@ -249,9 +249,9 @@ impl NanoFullState {
             }
         }
         let kv = if external_kv {
-            SparseKvCache::new_external(cfg, max_tokens, KvFormat::F16, stream)?
+            SparseKvCache::new_external(cfg, max_tokens, cfg.kv_format, stream)?
         } else {
-            SparseKvCache::new(cfg, max_tokens, KvFormat::F16, stream)?
+            SparseKvCache::new(cfg, max_tokens, cfg.kv_format, stream)?
         };
         Ok(Self { gdp, kv, pos: 0 })
     }
@@ -298,13 +298,69 @@ pub(crate) fn layer_reads(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
     }
 }
 
-/// Reads that follow the attention write of layer `il`.
-pub(crate) fn after_attention(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
+/// Like [`layer_reads`], but keeps the unquantized attention input of a DFlash
+/// tap layer so the caller can copy it into the tap buffer.
+pub(crate) fn layer_reads_tap(
+    cfg: &NanoConfig,
+    il: usize,
+    tap_layers: &[usize],
+) -> Vec<NanoReadKind> {
+    let mut reads = layer_reads(cfg, il);
+    if tap_layers.contains(&il) {
+        if let Some(NanoReadKind::Attn { f32, .. }) = reads.last_mut() {
+            *f32 = true;
+        }
+    }
+    reads
+}
+
+/// Reads that follow the attention write of layer `il`, tap-aware.
+pub(crate) fn after_attention_tap(
+    cfg: &NanoConfig,
+    il: usize,
+    tap_layers: &[usize],
+) -> Vec<NanoReadKind> {
     if cfg.has_ffn(il) {
         vec![NanoReadKind::Ffn(il)]
     } else {
-        layer_reads(cfg, il + 1)
+        layer_reads_tap(cfg, il + 1, tap_layers)
     }
+}
+
+/// Copy `src` (`[rows, n_embd]`) into tap slot `il` of the DFlash tap buffer.
+pub(crate) fn capture_tap_src(
+    taps: Option<&mut DeviceBuf<f32>>,
+    tap_layers: Option<&[usize]>,
+    il: usize,
+    src: &DeviceBuf<f32>,
+    rows: usize,
+    n_embd: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    if let (Some(buf), Some(layers)) = (taps, tap_layers) {
+        if let Some(idx) = layers.iter().position(|&layer| layer == il) {
+            gpu::copy_tap_f32(src, buf, rows, n_embd, idx, layers.len(), Some(stream))?;
+        }
+    }
+    Ok(())
+}
+
+/// Like [`capture_tap_src`] for a normalized attention-input read.
+pub(crate) fn capture_tap_attn(
+    taps: Option<&mut DeviceBuf<f32>>,
+    tap_layers: Option<&[usize]>,
+    il: usize,
+    x: &NanoNormed,
+    rows: usize,
+    n_embd: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    if let (Some(buf), Some(layers)) = (taps, tap_layers) {
+        if let Some(idx) = layers.iter().position(|&layer| layer == il) {
+            gpu::copy_tap_f32(x.f32()?, buf, rows, n_embd, idx, layers.len(), Some(stream))?;
+        }
+    }
+    Ok(())
 }
 
 /// Split the result of [`layer_reads`] into shortcut and attention input.
@@ -314,13 +370,19 @@ pub(crate) fn split_reads(mut reads: Vec<NanoNormed>) -> Result<(Option<NanoNorm
 }
 
 impl NanoFullModel {
+    /// Allocated token capacity of this model's sparse KV cache.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
     /// Build the full model from an opened CPU model.
     ///
     /// `total_slots` is requested as an even split over the MoE layers; the
     /// MoE builder may lower it if free VRAM is short (leaving a 1 GiB
     /// workspace reserve).  `max_tokens` is the capacity of the KV cache (the
-    /// longest sequence this model will run).  `warehouse_config` controls
-    /// the RAM limit, pinned chunks and direct reads of the expert warehouse.
+    /// longest sequence this model will run); `cpu.cfg.kv_format` is its number
+    /// format.  `warehouse_config` controls the RAM limit, pinned chunks and
+    /// direct reads of the expert warehouse.
     pub fn from_cpu(
         cpu: NanoCpuModel,
         total_slots: usize,
@@ -418,6 +480,12 @@ impl NanoFullModel {
     /// Reset the GDP and KV state for a new sequence without reloading weights.
     pub fn reset_state(&mut self, stream: &GpuStream) -> Result<(), String> {
         self.moe.wait_promotions()?;
+        if self.moe.warehouse.config().slot_rebalance {
+            self.moe
+                .warehouse
+                .sync_copies(stream, "pre-restore GPU sync failed")?;
+            self.moe.restore_slot_rebalance()?;
+        }
         if self.kv_shared {
             let released = self.moe.warehouse.release_kv_chunks(Some(stream))?;
             self.moe.slot_total = self.moe.warehouse.slot_total();
@@ -511,7 +579,8 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        self.forward_token_impl(token, want_logits, want_next, false, timing, stream)
+        let result = self.forward_token_impl(token, want_logits, want_next, false, timing, None, stream);
+        self.finish_pass_result("token forward failed", result)
     }
 
     /// Like [`Self::forward_token`], but also returns the final normalized
@@ -524,7 +593,47 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        self.forward_token_impl(token, want_logits, want_next, true, timing, stream)
+        let result = self.forward_token_impl(token, want_logits, want_next, true, timing, None, stream);
+        self.finish_pass_result("token forward failed", result)
+    }
+
+    /// If a pass failed while copies were still pending, make the warehouse
+    /// fail closed so a later successful sync cannot hide the earlier error.
+    fn finish_pass_result<T>(
+        &mut self,
+        context: &str,
+        result: Result<T, String>,
+    ) -> Result<T, String> {
+        if result.is_err() {
+            self.moe.note_pass_error(context);
+        }
+        result
+    }
+
+    /// Like [`Self::forward_token_hidden`], also capturing the DFlash target
+    /// taps into `taps` (`[1, n_taps * n_embd]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token_with_taps(
+        &mut self,
+        token: u32,
+        want_logits: bool,
+        want_next: bool,
+        want_hidden: bool,
+        timing: bool,
+        taps: &mut DeviceBuf<f32>,
+        tap_layers: &[usize],
+        stream: &GpuStream,
+    ) -> Result<FullStep, String> {
+        let result = self.forward_token_impl(
+            token,
+            want_logits,
+            want_next,
+            want_hidden,
+            timing,
+            Some((taps, tap_layers)),
+            stream,
+        );
+        self.finish_pass_result("token forward failed", result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,6 +644,7 @@ impl NanoFullModel {
         want_next: bool,
         want_hidden: bool,
         timing: bool,
+        taps: Option<(&mut DeviceBuf<f32>, &[usize])>,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
         let cfg = self.cfg.clone();
@@ -574,6 +684,11 @@ impl NanoFullModel {
             token_io,
             ..
         } = self;
+        let (mut taps_buf, tap_layers) = match taps {
+            Some((buf, layers)) => (Some(buf), Some(layers)),
+            None => (None, None),
+        };
+        let tap_layers_slice: &[usize] = tap_layers.unwrap_or(&[]);
 
         if timing {
             stream.sync()?;
@@ -602,19 +717,40 @@ impl NanoFullModel {
         // Every launch that writes the streams also reads them for the next
         // step, so a layer costs two stream launches instead of seven.
         nano_profile::span_begin("stream_step", stream);
-        let mut normed = gpu.step(&mut streams, None, &layer_reads(&cfg, 0), 1, stream)?;
+        let mut normed =
+            gpu.step(&mut streams, None, &layer_reads_tap(&cfg, 0, tap_layers_slice), 1, stream)?;
         nano_profile::span_end(stream);
 
         for il in 0..s {
             if cfg.is_moe(il) && !timing && moe.runs_on_gpu_only(il) {
                 let mut chain =
-                    Chain { cfg: &cfg, gpu, gdp, sparse, moe, state, verify: false, stream };
+                    Chain {
+                        cfg: &cfg,
+                        gpu,
+                        gdp,
+                        sparse,
+                        moe,
+                        state,
+                        verify: false,
+                        stream,
+                        taps_buf: taps_buf.as_deref_mut(),
+                        tap_layers,
+                    };
                 (normed, _) = chain.moe_layer(il, normed, &mut streams, 1)?;
                 continue;
             }
-            let next = layer_reads(&cfg, il + 1);
+            let next = layer_reads_tap(&cfg, il + 1, tap_layers_slice);
             // The router and latent input use the streams before attention.
             let (shortcut, attn_x) = split_reads(normed)?;
+            capture_tap_attn(
+                taps_buf.as_deref_mut(),
+                tap_layers,
+                il,
+                &attn_x,
+                1,
+                n_embd,
+                stream,
+            )?;
             if let Some(shortcut) = shortcut.as_ref() {
                 let t0 = Instant::now();
                 if overlap {
@@ -659,7 +795,13 @@ impl NanoFullModel {
             nano_profile::span_end(stream);
             nano_profile::span_begin("stream_step", stream);
             let write = Some(NanoWrite::attn(il, &update));
-            normed = gpu.step(&mut streams, write, &after_attention(&cfg, il), 1, stream)?;
+            normed = gpu.step(
+                &mut streams,
+                write,
+                &after_attention_tap(&cfg, il, tap_layers_slice),
+                1,
+                stream,
+            )?;
             nano_profile::span_end(stream);
             if overlap && cfg.is_moe(il) {
                 moe.overlap_attention_end(stream)?;
@@ -718,9 +860,21 @@ impl NanoFullModel {
         let mut next_token = None;
         let mut logits = None;
         let mut hidden = None;
-        if want_next || want_logits || want_hidden {
+        let tap_final = tap_layers.is_some_and(|layers| layers.contains(&cfg.n_layer));
+        if want_next || want_logits || want_hidden || tap_final {
             let t0 = Instant::now();
             let head = normed.pop().ok_or("missing head input")?;
+            if let (Some(buf), Some(layers)) = (taps_buf.as_deref_mut(), tap_layers) {
+                capture_tap_src(
+                    Some(buf),
+                    Some(layers),
+                    cfg.n_layer,
+                    head.f32()?,
+                    1,
+                    n_embd,
+                    stream,
+                )?;
+            }
             let mut logits_dev = None;
             if want_next || want_logits {
                 nano_profile::span_begin("head_logits", stream);
@@ -807,6 +961,7 @@ impl NanoFullModel {
             moe.end_token();
         }
         nano_profile::end_token(stream);
+        moe.warehouse.note_answer_step();
         Ok(FullStep {
             next_token,
             logits,
@@ -829,14 +984,16 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        let (step, _) = self.forward_prompt_chunk_impl(
+        let result = self.forward_prompt_chunk_impl(
             tokens,
             want_logits,
             want_next,
             timing,
             0,
+            None,
             stream,
-        )?;
+        );
+        let (step, _, _) = self.finish_pass_result("prompt forward failed", result)?;
         Ok(step)
     }
 
@@ -853,14 +1010,43 @@ impl NanoFullModel {
         hidden_tail: usize,
         stream: &GpuStream,
     ) -> Result<(FullStep, Vec<f32>), String> {
-        self.forward_prompt_chunk_impl(
+        let result = self.forward_prompt_chunk_impl(
             tokens,
             want_logits,
             want_next,
             timing,
             hidden_tail,
+            None,
             stream,
-        )
+        );
+        let (step, hidden, _) = self.finish_pass_result("prompt forward failed", result)?;
+        Ok((step, hidden))
+    }
+
+    /// Batched prompt chunk plus the DFlash target taps of every token in the
+    /// chunk, stored per tap layer as F16 bits (`[n_taps][n_tokens * n_embd]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prompt_chunk_with_taps(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        want_next: bool,
+        timing: bool,
+        hidden_tail: usize,
+        tap_layers: &[usize],
+        stream: &GpuStream,
+    ) -> Result<(FullStep, Vec<f32>, Vec<Vec<u16>>), String> {
+        let result = self.forward_prompt_chunk_impl(
+            tokens,
+            want_logits,
+            want_next,
+            timing,
+            hidden_tail,
+            Some(tap_layers),
+            stream,
+        );
+        let (step, hidden, taps) = self.finish_pass_result("prompt forward failed", result)?;
+        Ok((step, hidden, taps.unwrap_or_default()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -871,8 +1057,9 @@ impl NanoFullModel {
         want_next: bool,
         timing: bool,
         hidden_tail: usize,
+        tap_layers: Option<&[usize]>,
         stream: &GpuStream,
-    ) -> Result<(FullStep, Vec<f32>), String> {
+    ) -> Result<(FullStep, Vec<f32>, Option<Vec<Vec<u16>>>), String> {
         let n_tokens = tokens.len();
         if n_tokens == 0 {
             return Err("forward_prompt_chunk: empty token chunk".into());
@@ -945,6 +1132,12 @@ impl NanoFullModel {
         } else {
             DeviceBuf::<u16>::alloc(0)?
         };
+        let mut tap_rows: Option<Vec<Vec<u16>>> = tap_layers.map(|layers| {
+            layers
+                .iter()
+                .map(|_| Vec::with_capacity(n_tokens * n_embd))
+                .collect()
+        });
         for il in 0..cfg.n_layer {
             let shortcut = if cfg.is_moe(il) {
                 Some(gpu.read_moe_shortcut(il, &streams, n_tokens, true, stream)?)
@@ -954,6 +1147,18 @@ impl NanoFullModel {
 
             let attn_start = Instant::now();
             let attn_x = gpu.read_attn(il, &streams, n_tokens, true, stream)?;
+            if let Some(layers) = tap_layers {
+                if let Some(ti) = layers.iter().position(|&layer| layer == il) {
+                    let host = attn_x.to_vec(Some(stream))?;
+                    if let Some(rows) = tap_rows.as_mut() {
+                        rows[ti].clear();
+                        rows[ti].extend(
+                            host.iter()
+                                .map(|&v| half::f16::from_f32(v).to_bits()),
+                        );
+                    }
+                }
+            }
             let update = if cfg.is_gdp(il) {
                 let gdp_state = state
                     .gdp
@@ -1073,6 +1278,20 @@ impl NanoFullModel {
             moe.end_token();
         }
 
+        if let Some(layers) = tap_layers {
+            if let Some(ti) = layers.iter().position(|&layer| layer == cfg.n_layer) {
+                let all_norm = gpu.read_head(&streams, n_tokens, false, stream)?;
+                let host = all_norm.to_vec(Some(stream))?;
+                if let Some(rows) = tap_rows.as_mut() {
+                    rows[ti].clear();
+                    rows[ti].extend(
+                        host.iter()
+                            .map(|&v| half::f16::from_f32(v).to_bits()),
+                    );
+                }
+            }
+        }
+
         let mut next_token = None;
         let mut logits = None;
         let mut hidden = None;
@@ -1158,6 +1377,7 @@ impl NanoFullModel {
                 timings,
             },
             hidden_tail_vec,
+            tap_rows,
         ))
     }
 
@@ -1169,13 +1389,16 @@ impl NanoFullModel {
         tokens: &[u32],
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, stream)?;
-        let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
-        for row in 0..tokens.len() {
-            logits.extend_from_slice(self.verify_logits(&plan, row)?);
-        }
-        plan.logits = logits;
-        Ok(plan)
+        let result = (|| -> Result<FullVerifyPlan, String> {
+            let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, None, stream)?;
+            let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
+            for row in 0..tokens.len() {
+                logits.extend_from_slice(self.verify_logits(&plan, row)?);
+            }
+            plan.logits = logits;
+            Ok(plan)
+        })();
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Speculative verification for sampled decoding.  `window` is
@@ -1189,7 +1412,8 @@ impl NanoFullModel {
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let keep = window.map_or(KeepLogits::All, KeepLogits::Window);
-        self.forward_verify_impl(tokens, keep, timing, stream)
+        let result = self.forward_verify_impl(tokens, keep, timing, None, stream);
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Draw the token that follows one row of the latest verification.
@@ -1254,7 +1478,29 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, KeepLogits::No, timing, stream)
+        let result = self.forward_verify_impl(tokens, KeepLogits::No, timing, None, stream);
+        self.finish_pass_result("verify forward failed", result)
+    }
+
+    /// Greedy verification that also captures the DFlash target taps of each
+    /// candidate row in `taps` (`[tokens, n_taps * n_embd]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_verify_argmax_taps(
+        &mut self,
+        tokens: &[u32],
+        timing: bool,
+        taps: &mut DeviceBuf<f32>,
+        tap_layers: &[usize],
+        stream: &GpuStream,
+    ) -> Result<FullVerifyPlan, String> {
+        let result = self.forward_verify_impl(
+            tokens,
+            KeepLogits::No,
+            timing,
+            Some((taps, tap_layers)),
+            stream,
+        );
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Allow verify batches of up to `tokens` tokens (at most
@@ -1284,6 +1530,7 @@ impl NanoFullModel {
         tokens: &[u32],
         keep: KeepLogits,
         timing: bool,
+        taps: Option<(&mut DeviceBuf<f32>, &[usize])>,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let n_tokens = tokens.len();
@@ -1354,6 +1601,11 @@ impl NanoFullModel {
                 ..
             } = self;
             let vrt = verify_rt.as_mut().unwrap();
+            let (mut taps_buf, tap_layers) = match taps {
+                Some((buf, layers)) => (Some(buf), Some(layers)),
+                None => (None, None),
+            };
+            let tap_layers_slice: &[usize] = tap_layers.unwrap_or(&[]);
             let verify_argmax_dev = &mut vrt.argmax_dev;
             if timing {
                 stream.sync()?;
@@ -1399,18 +1651,44 @@ impl NanoFullModel {
             let mut plans: Vec<Option<GdpVerifyPlan>> = (0..cfg.n_layer).map(|_| None).collect();
 
             let mut normed =
-                gpu.step(&mut streams, None, &layer_reads(&cfg, 0), n_tokens, stream)?;
+                gpu.step(
+                    &mut streams,
+                    None,
+                    &layer_reads_tap(&cfg, 0, tap_layers_slice),
+                    n_tokens,
+                    stream,
+                )?;
             for il in 0..cfg.n_layer {
                 if cfg.is_moe(il) && !timing {
                     let mut chain =
-                        Chain { cfg: &cfg, gpu, gdp, sparse, moe, state, verify: true, stream };
+                        Chain {
+                            cfg: &cfg,
+                            gpu,
+                            gdp,
+                            sparse,
+                            moe,
+                            state,
+                            verify: true,
+                            stream,
+                            taps_buf: taps_buf.as_deref_mut(),
+                            tap_layers,
+                        };
                     (normed, plans[il]) = chain.moe_layer(il, normed, &mut streams, n_tokens)?;
                     continue;
                 }
-                let next = layer_reads(&cfg, il + 1);
+                let next = layer_reads_tap(&cfg, il + 1, tap_layers_slice);
                 let (shortcut, attn_x) = split_reads(normed)?;
+                capture_tap_attn(
+                    taps_buf.as_deref_mut(),
+                    tap_layers,
+                    il,
+                    &attn_x,
+                    n_tokens,
+                    n_embd,
+                    stream,
+                )?;
                 let attn_start = Instant::now();
-                let after_attn = after_attention(&cfg, il);
+                let after_attn = after_attention_tap(&cfg, il, tap_layers_slice);
                 if cfg.is_gdp(il) {
                     let gdp_state = state
                         .gdp
@@ -1483,6 +1761,17 @@ impl NanoFullModel {
             let t_out = Instant::now();
             let head = normed.pop().ok_or("missing head input")?;
             let result_norm = head.f32()?;
+            if let (Some(buf), Some(layers)) = (taps_buf.as_deref_mut(), tap_layers) {
+                capture_tap_src(
+                    Some(buf),
+                    Some(layers),
+                    cfg.n_layer,
+                    result_norm,
+                    n_tokens,
+                    n_embd,
+                    stream,
+                )?;
+            }
             let logits_dev = gpu.output_logits_q8(&head.q8, n_tokens, stream)?;
             let hidden_elems = result_norm.len();
             {

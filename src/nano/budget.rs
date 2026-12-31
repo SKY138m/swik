@@ -535,7 +535,7 @@ fn build_advice(
         }
         if fp8_savings_bytes > 0 {
             out.push(format!(
-                "FP8 KV frees {:.2} GiB at this context (~{} more VRAM expert slots); FP8 is optional and not the default.",
+                "FP8 KV frees {:.2} GiB at this context (~{} more VRAM expert slots).",
                 fp8_savings_bytes as f64 / GIB as f64,
                 extra_slots(fp8_savings_bytes)
             ));
@@ -654,7 +654,7 @@ mod tests {
             expert_total_bytes: 29_909_581_824,
             expert_count: 14_336,
             kv_bytes_per_token_f16: 10_240,
-            kv_bytes_per_token_fp8: 5_120,
+            kv_bytes_per_token_fp8: 5_160,
             max_context_tokens: 1_048_576,
             gdp_state_bytes: 28_409_856,
             gdp_budget_mib: GDP_BUDGET_MIB,
@@ -725,8 +725,8 @@ mod tests {
         assert_eq!(b.placement.ssd_slots, 0);
         assert!(b.advice.iter().any(|s| s.contains("32K")));
         let c = BudgetPlan::new(release_model(), &request(16_304, 32, 262_144, KvFormat::Fp8)).unwrap();
-        assert_eq!(c.vram.kv_mib, 1280);
-        assert_eq!(c.vram.expert_capacity_mib, 10_840);
+        assert_eq!(c.vram.kv_mib, 1290);
+        assert_eq!(c.vram.expert_capacity_mib, 10_830);
         assert!(c.placement.vram_slots > b.placement.vram_slots);
         assert!(b.advice.iter().any(|s| s.contains("FP8")));
     }

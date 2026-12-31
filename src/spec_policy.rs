@@ -297,6 +297,8 @@ pub struct WidthPolicy {
     pooled: [[(f64, f64); Self::EDGES.len() + 1]; 2],
     /// Seconds per draft step.
     draft_s: f64,
+    /// Fixed drafting cost of one DFlash block round (zero for MTP).
+    block_s: f64,
     /// Decayed sums of 1, x, y, xx, xy, m, mm, xm, my for verify seconds y of
     /// x tokens with m expected misses.
     fit: [f64; 9],
@@ -318,6 +320,7 @@ impl Default for WidthPolicy {
             accept,
             pooled: [guessed; 2],
             draft_s: 0.0,
+            block_s: 0.0,
             fit: [0.0; 9],
             rounds: 0,
         }
@@ -387,12 +390,35 @@ impl WidthPolicy {
         } else {
             0.9 * self.draft_s + 0.1 * step_s
         };
+        self.block_s = 0.0;
         let (x, y, m) = (1.0 + margins.len() as f64, verify_s, misses);
         let add = [1.0, x, y, x * x, x * y, m, m * m, x * m, m * y];
         for (sum, add) in self.fit.iter_mut().zip(add) {
             *sum = *sum * Self::DECAY + add;
         }
         self.rounds += 1;
+    }
+
+    /// Record a DFlash round.  A DFlash block computes all 15 rows in one
+    /// fixed pass, so an extra verified token has no extra drafting cost:
+    /// the block time is a per-round constant, not a per-token cost.  The
+    /// length decision therefore uses only verify and miss costs.
+    pub fn record_dflash(
+        &mut self,
+        margins: &[f32],
+        accepted: usize,
+        block_s: f64,
+        verify_s: f64,
+        misses: f64,
+    ) {
+        let prev_block = self.block_s;
+        self.record(margins, accepted, 0.0, verify_s, misses, false);
+        self.draft_s = 0.0;
+        self.block_s = if prev_block == 0.0 {
+            block_s
+        } else {
+            0.9 * prev_block + 0.1 * block_s
+        };
     }
 
     /// Fitted verify cost in seconds: fixed, per token, per expected miss.
@@ -448,7 +474,11 @@ impl WidthPolicy {
         let (tokens, reach) = self.expect(margins, sampled);
         let (fixed, per_token, per_miss) = self.verify_cost();
         let k = margins.len() as f64;
-        let time = fixed + per_token * (1.0 + k) + per_miss * misses.iter().sum::<f64>() + self.draft_s * k;
+        let time = fixed
+            + self.block_s
+            + per_token * (1.0 + k)
+            + per_miss * misses.iter().sum::<f64>()
+            + self.draft_s * k;
         // The next token is taken to be about as certain as the last one and
         // to miss as many experts as the average token.
         let next_s = per_token + per_miss * self.mean_misses() + self.draft_s;
@@ -465,7 +495,11 @@ impl WidthPolicy {
         let drafting = self.draft_s * k as f64;
         while k > 1 {
             let (tokens, reach) = self.expect(&margins[..k], sampled);
-            let time = fixed + drafting + per_token * k as f64 + per_miss * misses[..k].iter().sum::<f64>();
+            let time = fixed
+                + self.block_s
+                + drafting
+                + per_token * k as f64
+                + per_miss * misses[..k].iter().sum::<f64>();
             let own = per_token + per_miss * misses.get(k).copied().unwrap_or(0.0);
             if reach * time >= (tokens - reach) * own {
                 break;

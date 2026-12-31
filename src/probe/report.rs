@@ -28,7 +28,7 @@ fn nano_plan(
         ram_available_bytes: ram.available_bytes,
         ram_experts_override_bytes: ram_override,
         context_tokens: crate::nano::budget::DEFAULT_CONTEXT_TOKENS,
-        kv_format: crate::nano::KvFormat::F16,
+        kv_format: crate::nano::KvFormat::default(),
     };
     let plan = crate::nano::BudgetPlan::new(crate::nano::BudgetModel::from_layout(&layout), &req).ok()?;
     Some((layout, plan))

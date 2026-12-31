@@ -19,7 +19,8 @@ with few expert slots, so that most picks come from RAM or the SSD (`ram`) or
 every pick from VRAM or pinned RAM (`reach`: the GPU fetches them itself),
 through `NanoFullModel`. It also runs one sparse layer past 2,048 cached tokens,
 and checks that every verify row has the bits of the same token decoded alone.
-Every logit and hidden value must be equal. Then
+Every logit and hidden value must be equal. The KV cache is FP16, which every
+revision has; `HIP_EMU_KV=fp8` compares two revisions with the FP8 cache. Then
 `nano_kernel_check` of the new revision compares single kernels with the ones
 they replaced. If the old revision has no `quant_gemv.hip`, it gets the new one,
 because that kernel rounds differently (see the note in `compare.sh`).

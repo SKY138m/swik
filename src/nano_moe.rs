@@ -1080,6 +1080,17 @@ impl NanoMoeModel {
         self.warehouse.reset_conversation_counts();
     }
 
+    pub fn set_answer_phase(&mut self, enabled: bool) {
+        self.warehouse.set_answer_phase(enabled);
+    }
+
+    /// Restore the load-time equal slot split for the next conversation.
+    pub fn restore_slot_rebalance(&mut self) -> Result<(), String> {
+        self.warehouse
+            .restore_slot_rebalance_layout(Some(&self.router_stream))?;
+        Ok(())
+    }
+
     pub fn set_force_resident(&mut self, enabled: bool) {
         self.force_resident = enabled;
     }
