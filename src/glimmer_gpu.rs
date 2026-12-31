@@ -706,17 +706,7 @@ impl<'a> GlimmerGpuModel<'a> {
             return Ok(());
         }
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
-        for il in 0..self.cfg.n_layer {
-            gpu::compact_kv_rows_f32(
-                &mut state.session.k_caches[il],
-                &mut state.session.v_caches[il],
-                pos_start,
-                src_idx,
-                kv_dim,
-                Some(stream),
-            )?;
-        }
-        Ok(())
+        gpu::compact_kv_rows_f32(&state.session.kv_table, pos_start, src_idx, kv_dim, Some(stream))
     }
 
     pub fn lookup_embeddings_host(&self, tokens: &[usize], out: &mut Vec<f32>) {
@@ -1986,6 +1976,7 @@ pub struct GlimmerGpuRun<'a> {
 pub struct GlimmerGpuSession {
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
+    kv_table: gpu::KvCacheTable,
     pub pos: usize,
     /// Unique per process; HIP graphs capture the KV cache pointers, so graph
     /// keys include this id when a workspace is shared by multiple sessions.
@@ -2003,6 +1994,7 @@ impl GlimmerGpuSession {
             v_caches.push(DeviceBuf::alloc(max_seq_len * kv_dim)?);
         }
         Ok(Self {
+            kv_table: gpu::KvCacheTable::new(&k_caches, &v_caches)?,
             k_caches,
             v_caches,
             pos: 0,

@@ -1570,24 +1570,20 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     }
 }
 
+// One row of the grid per cache.
 __global__ __launch_bounds__(256) void compact_kv_rows_f32_kernel(
-    float* __restrict__ k_cache,
-    float* __restrict__ v_cache,
-    int32_t             pos_start,
-    TreePath16          path,
-    int32_t             n_keep,
-    int32_t             kv_dim
+    float* const* __restrict__ caches,
+    int32_t                    pos_start,
+    TreePath16                 path,
+    int32_t                    n_keep,
+    int32_t                    kv_dim
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (i >= kv_dim) return;
+    float* c = caches[blockIdx.y] + static_cast<size_t>(pos_start) * kv_dim + i;
     for (int k = 1; k < n_keep; ++k) {
         const int src = path.idx[k];
-        if (src != k) {
-            const size_t dst_off = static_cast<size_t>(pos_start + k) * kv_dim + i;
-            const size_t src_off = static_cast<size_t>(pos_start + src) * kv_dim + i;
-            k_cache[dst_off] = k_cache[src_off];
-            v_cache[dst_off] = v_cache[src_off];
-        }
+        if (src != k) *reinterpret_cast<float4*>(c + k * kv_dim) = *reinterpret_cast<const float4*>(c + src * kv_dim);
     }
 }
 
@@ -1636,21 +1632,23 @@ int32_t my_hip_attention_tree_dev_f32(
 }
 
 int32_t my_hip_compact_kv_rows_f32(
-    float*         k_cache,
-    float*         v_cache,
+    float* const*  caches,
+    int32_t        n_caches,
     int32_t        pos_start,
     const int32_t* host_src_idx,
     int32_t        n_keep,
     int32_t        kv_dim,
     void*          stream
 ) {
-    if (!host_src_idx || n_keep <= 1 || n_keep > 16 || kv_dim <= 0) return static_cast<int32_t>(hipSuccess);
+    if (!host_src_idx || n_keep <= 1 || n_keep > 16 || kv_dim <= 0 || kv_dim % 4 != 0 || n_caches <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
     TreePath16 p = {};
     for (int k = 0; k < n_keep; ++k) p.idx[k] = host_src_idx[k];
     hipLaunchKernelGGL(
         compact_kv_rows_f32_kernel,
-        dim3((kv_dim + 255) / 256), dim3(256), 0, static_cast<hipStream_t>(stream),
-        k_cache, v_cache, pos_start, p, n_keep, kv_dim
+        dim3((kv_dim + 1023) / 1024, n_caches), dim3(256), 0, static_cast<hipStream_t>(stream),
+        caches, pos_start, p, n_keep, kv_dim
     );
     return static_cast<int32_t>(hipGetLastError());
 }

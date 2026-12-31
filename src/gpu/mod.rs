@@ -6323,9 +6323,21 @@ pub fn attention_tree_dev_f32(
     )
 }
 
+/// Addresses of the K and V caches of all layers, for kernels that work on all of them.
+pub struct KvCacheTable(DeviceBuf<u64>, usize);
+
+impl KvCacheTable {
+    pub fn new(k_caches: &[DeviceBuf<f32>], v_caches: &[DeviceBuf<f32>]) -> Result<Self, String> {
+        let all = || k_caches.iter().chain(v_caches);
+        let at: Vec<u64> = all().map(|c| c.as_ptr() as u64).collect();
+        Ok(Self(DeviceBuf::from_slice(&at, None)?, all().map(|c| c.len()).min().unwrap_or(0)))
+    }
+}
+
+/// Move the rows `pos_start + src_idx[k]` of every cache to `pos_start + k`.  `src_idx`
+/// ascends.  The caches of `table` must be alive.
 pub fn compact_kv_rows_f32(
-    k_cache: &mut DeviceBuf<f32>,
-    v_cache: &mut DeviceBuf<f32>,
+    table: &KvCacheTable,
     pos_start: usize,
     src_idx: &[i32],
     kv_dim: usize,
@@ -6334,11 +6346,14 @@ pub fn compact_kv_rows_f32(
     if src_idx.len() <= 1 {
         return Ok(());
     }
+    if !src_idx.iter().enumerate().all(|(k, &s)| s >= k as i32 && (pos_start + s as usize + 1) * kv_dim <= table.1) {
+        return Err("compact_kv_rows_f32 invalid rows".into());
+    }
     check_hip(
         unsafe {
             ffi::my_hip_compact_kv_rows_f32(
-                k_cache.as_mut_ptr(),
-                v_cache.as_mut_ptr(),
+                table.0.as_ptr() as *const *mut f32,
+                table.0.len() as i32,
                 i32::try_from(pos_start).map_err(|_| "pos overflow")?,
                 src_idx.as_ptr(),
                 i32::try_from(src_idx.len()).map_err(|_| "n_keep overflow")?,

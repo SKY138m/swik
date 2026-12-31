@@ -1534,8 +1534,8 @@ int32_t my_hip_attention_tree_dev_f32(
 
 /// In-place topological KV compaction for accepted tree path (`src_idx[k] >= k`, `k = 0..n_keep-1`).
 int32_t my_hip_compact_kv_rows_f32(
-    float*         k_cache,
-    float*         v_cache,
+    float* const*  caches, // on the device
+    int32_t        n_caches,
     int32_t        pos_start,
     const int32_t* host_src_idx,
     int32_t        n_keep,

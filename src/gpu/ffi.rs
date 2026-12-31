@@ -1568,8 +1568,8 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn my_hip_compact_kv_rows_f32(
-        k_cache: *mut f32,
-        v_cache: *mut f32,
+        caches: *const *mut f32,
+        n_caches: i32,
         pos_start: i32,
         host_src_idx: *const i32,
         n_keep: i32,
