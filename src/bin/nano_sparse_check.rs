@@ -1,14 +1,15 @@
 //! GPU checks for the sparse-attention components.
 //!
 //! Current modes:
-//!   cache  chunked FP16 KV/indexer store and chunk-table addressing
+//!   cache  chunked FP16 and FP8 KV/indexer store and chunk-table addressing
 //!   topk   exact top-2048 at the required context lengths, including ties
 //!   indexer  four-head lightning indexer scores against the CPU reference
 //!   attention  selected-cell attention against the CPU reference
 //!   model  full sparse layers against CPU captures (positions 2..5)
 //!   cross  CPU sparse path vs GPU sparse path with a synthetic prefix cache
 //!   long  exact top-k at contexts 2K through 262,144
-//!   timing, detail  sparse-layer and component timings
+//!   timing, detail  sparse-layer and component timings; a second argument
+//!          picks the KV format (fp8 by default, or f16)
 //!   batch  T=8 batch vs sequential single-token decode
 //!   prompt WMMA prompt attention/indexer against the scalar reference
 //!   all    cache, topk, indexer, attention and prompt WMMA checks
@@ -23,6 +24,7 @@ use half::f16;
 use swik::gpu::{self, DeviceBuf, GpuEvent, GpuStream};
 use swik::nano::cpu::{LayerParts, NanoCpuModel, NanoCpuState};
 use swik::nano::config::KvFormat;
+use swik::nano::fp8;
 use swik::nano::sparse;
 use swik::nano_sparse::{NanoSparseModel, SparseKvCache, SparseKvLayerCache};
 
@@ -291,6 +293,14 @@ fn random_values(n: usize, seed: u64) -> Vec<f32> {
     out
 }
 
+/// `values` as a cache in this format returns them.
+fn stored(values: &[f32], format: KvFormat) -> Vec<f32> {
+    match format {
+        KvFormat::F16 => values.iter().map(|&v| f16::from_f32(v).to_f32()).collect(),
+        KvFormat::Fp8 => fp8::round_trip(values),
+    }
+}
+
 fn rel_l2(got: &[f32], expected: &[f32]) -> f32 {
     let mut diff = 0.0f64;
     let mut norm = 0.0f64;
@@ -463,18 +473,15 @@ impl Stat {
     }
 }
 
-fn run_indexer() -> Result<(), String> {
+fn run_indexer(format: KvFormat) -> Result<(), String> {
     let stream = GpuStream::new()?;
     let n_total = 5000usize;
     let queries = 4usize;
     let mut cache =
-        SparseKvLayerCache::new(256, 256, 128, n_total, KvFormat::F16, &stream)?;
+        SparseKvLayerCache::new(256, 256, 128, n_total, format, &stream)?;
 
     let idx_keys = random_values(n_total * 128, 0x7001);
-    let idx_f16: Vec<f32> = idx_keys
-        .iter()
-        .map(|&v| f16::from_f32(v).to_f32())
-        .collect();
+    let idx_stored = stored(&idx_keys, format);
     let zeros_k = vec![0.0f32; n_total * 256];
     let zeros_v = zeros_k.clone();
     let k_dev = DeviceBuf::from_slice(&zeros_k, Some(&stream))?;
@@ -493,7 +500,7 @@ fn run_indexer() -> Result<(), String> {
             .collect();
         expected.push(sparse::lightning_indexer_scores(
             &q[qi * 512..(qi + 1) * 512],
-            &idx_f16,
+            &idx_stored,
             &scaled,
             4,
             128,
@@ -512,6 +519,7 @@ fn run_indexer() -> Result<(), String> {
         n_total,
         n_total,
         cache.chunk_size(),
+        cache.format(),
         weight_scale,
         Some(&stream),
     )?;
@@ -527,26 +535,20 @@ fn run_indexer() -> Result<(), String> {
             ));
         }
     }
-    println!("indexer n={n_total} queries={queries} max_rel_l2={worst:.3e}");
+    println!("indexer {format:?} n={n_total} queries={queries} max_rel_l2={worst:.3e}");
     Ok(())
 }
 
-fn run_attention() -> Result<(), String> {
+fn run_attention(format: KvFormat) -> Result<(), String> {
     let stream = GpuStream::new()?;
     let n_total = 9200usize;
     let queries = 4usize;
     let k_top = 2048usize;
     let mut cache =
-        SparseKvLayerCache::new(256, 256, 128, n_total, KvFormat::F16, &stream)?;
+        SparseKvLayerCache::new(256, 256, 128, n_total, format, &stream)?;
 
-    let k_f32: Vec<f32> = random_values(n_total * 256, 0x8001)
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_f32())
-        .collect();
-    let v_f32: Vec<f32> = random_values(n_total * 256, 0x8002)
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_f32())
-        .collect();
+    let k_f32 = stored(&random_values(n_total * 256, 0x8001), format);
+    let v_f32 = stored(&random_values(n_total * 256, 0x8002), format);
     let idx_zero = vec![0.0f32; n_total * 128];
     let k_dev = DeviceBuf::from_slice(&k_f32, Some(&stream))?;
     let v_dev = DeviceBuf::from_slice(&v_f32, Some(&stream))?;
@@ -597,6 +599,7 @@ fn run_attention() -> Result<(), String> {
         16,
         k_top,
         cache.chunk_size(),
+        cache.format(),
         scale,
         Some(&stream),
     )?;
@@ -627,6 +630,7 @@ fn run_attention() -> Result<(), String> {
         16,
         k_top,
         cache.chunk_size(),
+        cache.format(),
         scale,
         Some(&stream),
     )?;
@@ -638,7 +642,7 @@ fn run_attention() -> Result<(), String> {
         ));
     }
     println!(
-        "attention dense=100,dense=2048,dense=2000,selected=2048 max_rel_l2={worst:.3e}"
+        "attention {format:?} dense=100,dense=2048,dense=2000,selected=2048 max_rel_l2={worst:.3e}"
     );
     Ok(())
 }
@@ -646,29 +650,20 @@ fn run_attention() -> Result<(), String> {
 // Direct checks for the prompt-only WMMA kernels.  The cache is filled in two
 // appends (first_pos > 0), selected-cell counts are not multiples of the
 // 32-cell tile, and the query counts are not multiples of 16.  K/V/indexer
-// values are the FP16-rounded cache values so the scalar CPU reference and the
+// values are the rounded cache values so the scalar CPU reference and the
 // WMMA kernel see the same inputs.
-fn run_prompt_wmma() -> Result<(), String> {
+fn run_prompt_wmma(format: KvFormat) -> Result<(), String> {
     let stream = GpuStream::new()?;
     let n_total = 9200usize;
     let split = 4200usize;
     let k_top = 2048usize;
     let mut cache =
-        SparseKvLayerCache::new(256, 256, 128, n_total, KvFormat::F16, &stream)?;
+        SparseKvLayerCache::new(256, 256, 128, n_total, format, &stream)?;
 
-    let k_f32: Vec<f32> = random_values(n_total * 256, 0x9101)
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_f32())
-        .collect();
-    let v_f32: Vec<f32> = random_values(n_total * 256, 0x9102)
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_f32())
-        .collect();
-    let idx_f32: Vec<f32> = random_values(n_total * 128, 0x9103)
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_f32())
-        .collect();
+    let k_f32 = stored(&random_values(n_total * 256, 0x9101), format);
+    let v_f32 = stored(&random_values(n_total * 256, 0x9102), format);
     let idx_raw = random_values(n_total * 128, 0x9103);
+    let idx_f32 = stored(&idx_raw, format);
     for (a, b) in [(0usize, split), (split, n_total)] {
         let k_dev = DeviceBuf::from_slice(&k_f32[a * 256..b * 256], Some(&stream))?;
         let v_dev = DeviceBuf::from_slice(&v_f32[a * 256..b * 256], Some(&stream))?;
@@ -692,6 +687,7 @@ fn run_prompt_wmma() -> Result<(), String> {
         n_total,
         n_total,
         cache.chunk_size(),
+        cache.format(),
         weight_scale,
         Some(&stream),
     )?;
@@ -722,7 +718,7 @@ fn run_prompt_wmma() -> Result<(), String> {
         ));
     }
     println!(
-        "prompt WMMA indexer n={n_total} queries={iq_queries} chunks=3 max_rel_l2={indexer_rel:.3e} max_abs={indexer_abs:.3e}"
+        "prompt WMMA indexer {format:?} n={n_total} queries={iq_queries} chunks=3 max_rel_l2={indexer_rel:.3e} max_abs={indexer_abs:.3e}"
     );
 
     let queries = 7usize;
@@ -770,6 +766,7 @@ fn run_prompt_wmma() -> Result<(), String> {
         16,
         k_top,
         cache.chunk_size(),
+        cache.format(),
         scale * std::f32::consts::LOG2_E,
         Some(&stream),
     )?;
@@ -789,7 +786,7 @@ fn run_prompt_wmma() -> Result<(), String> {
         ));
     }
     println!(
-        "prompt WMMA attention queries={queries} cells=1,31,32,33,63,100,2048 chunks=3 max_rel_l2={attn_rel:.3e} max_abs={attn_abs:.3e}"
+        "prompt WMMA attention {format:?} queries={queries} cells=1,31,32,33,63,100,2048 chunks=3 max_rel_l2={attn_rel:.3e} max_abs={attn_abs:.3e}"
     );
     Ok(())
 }
@@ -1240,9 +1237,10 @@ fn round_all_layers(
 }
 
 fn run_timing(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 || args[0].starts_with("--") {
-        return Err("usage: nano_sparse_check timing <Nano.gguf>".into());
+    if !(1..=2).contains(&args.len()) || args[0].starts_with("--") {
+        return Err("usage: nano_sparse_check timing <Nano.gguf> [fp8|f16]".into());
     }
+    let format = args.get(1).map_or(Ok(KvFormat::default()), |v| KvFormat::parse(v))?;
     let model_path = PathBuf::from(&args[0]);
     let dev = gpu::init_device(0)?;
     let stream = GpuStream::new()?;
@@ -1261,11 +1259,11 @@ fn run_timing(args: &[String]) -> Result<(), String> {
     }
     let contexts = [2_000usize, 2_048, 2_049, 30_000, 260_000, 262_144];
     let max_ctx = *contexts.last().unwrap();
-    let mut cache = SparseKvCache::new(cfg, max_ctx, KvFormat::F16, &stream)?;
+    let mut cache = SparseKvCache::new(cfg, max_ctx, format, &stream)?;
     let x = random_values(cfg.n_embd, 0xC001);
     let x_dev = DeviceBuf::from_slice(&x, Some(&stream))?;
     println!(
-        "[nano_sparse_check] timing {} sparse layers, context length measured after the token is appended",
+        "[nano_sparse_check] timing {} sparse layers, {format:?} KV, context length measured after the token is appended",
         layers.len()
     );
     println!(
@@ -1368,9 +1366,10 @@ where
 }
 
 fn run_detail(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 || args[0].starts_with("--") {
-        return Err("usage: nano_sparse_check detail <Nano.gguf>".into());
+    if !(1..=2).contains(&args.len()) || args[0].starts_with("--") {
+        return Err("usage: nano_sparse_check detail <Nano.gguf> [fp8|f16]".into());
     }
+    let format = args.get(1).map_or(Ok(KvFormat::default()), |v| KvFormat::parse(v))?;
     let model_path = PathBuf::from(&args[0]);
     let dev = gpu::init_device(0)?;
     let stream = GpuStream::new()?;
@@ -1388,7 +1387,7 @@ fn run_detail(args: &[String]) -> Result<(), String> {
         return Err("model has no sparse-attention layers".into());
     }
     let max_ctx = 262_144usize;
-    let mut cache = SparseKvCache::new(cfg, max_ctx, KvFormat::F16, &stream)?;
+    let mut cache = SparseKvCache::new(cfg, max_ctx, format, &stream)?;
     prefill_random_all(&mut cache, 30_000, &stream)?;
 
     let q_idx = random_values(4 * 128, 0xD001);
@@ -1423,6 +1422,7 @@ fn run_detail(args: &[String]) -> Result<(), String> {
                     n_ctx,
                     n_ctx,
                     4096,
+                    format,
                     idx_scale,
                     Some(&stream),
                 )?;
@@ -1486,6 +1486,7 @@ fn run_detail(args: &[String]) -> Result<(), String> {
                     16,
                     2048,
                     4096,
+                    format,
                     attn_scale,
                     Some(&stream),
                 )?;
@@ -1920,13 +1921,14 @@ fn make_cache_batch(start: usize, t: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     (k, v, idx)
 }
 
-fn expected_f16(kind: usize, token: usize, dim: usize) -> u16 {
-    f16::from_f32(cache_row_values(kind, token, dim)).to_bits()
+fn expected_row(kind: usize, token: usize, width: usize, format: KvFormat) -> Vec<f32> {
+    let row: Vec<f32> = (0..width).map(|d| cache_row_values(kind, token, d)).collect();
+    stored(&row, format)
 }
 
-fn run_cache() -> Result<(), String> {
+fn run_cache(format: KvFormat) -> Result<(), String> {
     let stream = GpuStream::new()?;
-    let mut cache = SparseKvLayerCache::new(256, 256, 128, 8192, KvFormat::F16, &stream)?;
+    let mut cache = SparseKvLayerCache::new(256, 256, 128, 8192, format, &stream)?;
 
     let first = 4090usize;
     let (k0, v0, idx0) = make_cache_batch(0, first);
@@ -1937,7 +1939,7 @@ fn run_cache() -> Result<(), String> {
     if cache.tokens() != first || cache.chunk_count() != 1 {
         return Err("cache state after first batch is wrong".into());
     }
-    let before_append: Vec<(usize, Vec<u16>, Vec<u16>, Vec<u16>)> = [0usize, 2047, 4089]
+    let before_append: Vec<(usize, Vec<u8>, Vec<u8>, Vec<u8>)> = [0usize, 2047, 4089]
         .iter()
         .map(|&token| {
             Ok((
@@ -1970,27 +1972,21 @@ fn run_cache() -> Result<(), String> {
     }
 
     for &token in &[0usize, 2047, 4089, 4090, 4109] {
-        let k = cache.read_k_raw(token, &stream)?;
-        let v = cache.read_v_raw(token, &stream)?;
-        let idx = cache.read_idx_raw(token, &stream)?;
-        for d in 0..256 {
-            if k[d] != expected_f16(0, token, d) {
-                return Err(format!("cache K mismatch at token {token} dim {d}"));
-            }
-            if v[d] != expected_f16(1, token, d) {
-                return Err(format!("cache V mismatch at token {token} dim {d}"));
-            }
-        }
-        for d in 0..128 {
-            if idx[d] != expected_f16(2, token, d) {
-                return Err(format!("cache indexer mismatch at token {token} dim {d}"));
+        for (kind, name, row) in [
+            (0, "K", cache.read_k(token, &stream)?),
+            (1, "V", cache.read_v(token, &stream)?),
+            (2, "indexer", cache.read_idx(token, &stream)?),
+        ] {
+            let expected = expected_row(kind, token, row.len(), format);
+            if let Some(d) = row.iter().zip(&expected).position(|(a, b)| a != b) {
+                return Err(format!("cache {name} mismatch at token {token} dim {d}"));
             }
         }
     }
 
     // The same 4110 tokens appended in one call must produce identical cache
     // rows, including rows that straddle the 4096-token chunk boundary.
-    let mut one_shot = SparseKvLayerCache::new(256, 256, 128, 8192, KvFormat::F16, &stream)?;
+    let mut one_shot = SparseKvLayerCache::new(256, 256, 128, 8192, format, &stream)?;
     let (k_all, v_all, idx_all) = make_cache_batch(0, first + second);
     let k_all_dev = DeviceBuf::from_slice(&k_all, Some(&stream))?;
     let v_all_dev = DeviceBuf::from_slice(&v_all, Some(&stream))?;
@@ -2012,10 +2008,10 @@ fn run_cache() -> Result<(), String> {
 
     // Shared chunks: the same rows through externally installed storage.
     let mut external =
-        SparseKvLayerCache::new_external(256, 256, 128, 8192, KvFormat::F16, &stream)?;
-    let k_ext0 = DeviceBuf::<u16>::alloc(4096 * 256)?;
-    let v_ext0 = DeviceBuf::<u16>::alloc(4096 * 256)?;
-    let i_ext0 = DeviceBuf::<u16>::alloc(4096 * 128)?;
+        SparseKvLayerCache::new_external(256, 256, 128, 8192, format, &stream)?;
+    let k_ext0 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(256))?;
+    let v_ext0 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(256))?;
+    let i_ext0 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(128))?;
     external.install_chunk(
         0,
         k_ext0.device_ptr() as u64,
@@ -2027,9 +2023,9 @@ fn run_cache() -> Result<(), String> {
     if external.tokens() != first || external.chunk_count() != 1 {
         return Err("external cache state after first batch is wrong".into());
     }
-    let k_ext1 = DeviceBuf::<u16>::alloc(4096 * 256)?;
-    let v_ext1 = DeviceBuf::<u16>::alloc(4096 * 256)?;
-    let i_ext1 = DeviceBuf::<u16>::alloc(4096 * 128)?;
+    let k_ext1 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(256))?;
+    let v_ext1 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(256))?;
+    let i_ext1 = DeviceBuf::<u8>::alloc(4096 * format.row_bytes(128))?;
     external.install_chunk(
         1,
         k_ext1.device_ptr() as u64,
@@ -2051,8 +2047,13 @@ fn run_cache() -> Result<(), String> {
             ));
         }
     }
-    println!("cache 4090+20 vs one-shot 4110, 2 chunks, FP16 exact; external shared chunks match");
+    println!("cache {format:?} 4090+20 vs one-shot 4110, 2 chunks, exact; external shared chunks match");
     Ok(())
+}
+
+fn both_formats(check: fn(KvFormat) -> Result<(), String>) -> Result<(), String> {
+    check(KvFormat::F16)?;
+    check(KvFormat::Fp8)
 }
 
 fn run() -> Result<(), String> {
@@ -2060,21 +2061,21 @@ fn run() -> Result<(), String> {
     let mode = args.first().map(String::as_str);
     match mode {
         None | Some("all") => {
-            run_cache()?;
+            both_formats(run_cache)?;
             run_topk()?;
             run_batch_topk()?;
-            run_indexer()?;
-            run_attention()?;
-            run_prompt_wmma()?;
+            both_formats(run_indexer)?;
+            both_formats(run_attention)?;
+            both_formats(run_prompt_wmma)?;
         }
-        Some("cache") => run_cache()?,
+        Some("cache") => both_formats(run_cache)?,
         Some("topk") => {
             run_topk()?;
             run_batch_topk()?;
         }
-        Some("indexer") => run_indexer()?,
-        Some("attention") => run_attention()?,
-        Some("prompt") => run_prompt_wmma()?,
+        Some("indexer") => both_formats(run_indexer)?,
+        Some("attention") => both_formats(run_attention)?,
+        Some("prompt") => both_formats(run_prompt_wmma)?,
         Some("model") => run_model(&args[1..])?,
         Some("long") => run_long(&args[1..])?,
         Some("timing") => run_timing(&args[1..])?,

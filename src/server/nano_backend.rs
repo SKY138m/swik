@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::file_copy::FileCopies;
+use crate::nano_dflash::NanoDFlash;
 use crate::gpu::{self, GpuStream};
+use crate::nano::KvFormat;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::expert::CpuKernel;
 use crate::nano::layout::NanoLayout;
 use crate::nano_full::NanoFullModel;
+use crate::nano_full::VERIFY_LIMIT;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_spec::{MtpSource, PromptHidden, SpecConfig, SpecSession};
 use crate::spec_policy::WidthPolicy;
@@ -36,6 +39,7 @@ pub struct NanoBackendConfig {
     pub served_model_name: Option<String>,
     pub device: i32,
     pub ctx_size: usize,
+    pub kv_format: KvFormat,
     pub expert_slots: usize,
     pub prefill_chunk: usize,
     pub no_prefill_batch: bool,
@@ -51,6 +55,7 @@ pub struct NanoBackendConfig {
     pub preload_ram: bool,
     pub replace: ReplacePolicy,
     pub freeze_placement: bool,
+    pub slot_rebalance: bool,
     pub counts_file: Option<PathBuf>,
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
@@ -66,6 +71,8 @@ pub struct NanoBackendConfig {
     pub mtp_own_head: bool,
     /// Compute some missed experts on the CPU; answers can change.
     pub mtp_cpu_share: bool,
+    /// Nano DFlash-2 drafter path when `spec.dflash` is set.
+    pub dflash_model: Option<PathBuf>,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
 }
@@ -83,6 +90,7 @@ pub struct NanoChatBackend {
     /// Draft acceptance and costs measured in earlier answers.
     widths: Option<WidthPolicy>,
     mtp_prefill: usize,
+    dflash: Option<NanoDFlash>,
 }
 
 impl NanoChatBackend {
@@ -93,11 +101,29 @@ impl NanoChatBackend {
         if cfg.prefill_chunk == 0 {
             return Err("--prefill-chunk must be >= 1".into());
         }
+        if cfg.slot_rebalance {
+            if cfg.cpu_experts {
+                return Err(
+                    "--slot-rebalance needs the GPU-only expert path; disable --cpu-experts"
+                        .into(),
+                );
+            }
+            if cfg.freeze_placement {
+                return Err("--slot-rebalance cannot be combined with --freeze-placement".into());
+            }
+            if cfg.mtp_model.is_some() {
+                return Err("--slot-rebalance cannot be combined with --mtp-model".into());
+            }
+            if cfg.dflash_model.is_some() {
+                return Err("--slot-rebalance cannot be combined with --dflash-model".into());
+            }
+        }
 
         let dev = gpu::init_device(cfg.device)?;
         let stream = GpuStream::new()?;
         let t_load = Instant::now();
-        let cpu = NanoCpuModel::open(&cfg.model_path)?;
+        let mut cpu = NanoCpuModel::open(&cfg.model_path)?;
+        cpu.cfg.kv_format = cfg.kv_format;
         let tokenizer = Tokenizer::from_gguf(&cpu.gguf)?;
         let ctx_size = cfg.ctx_size.min(cpu.cfg.context_length);
         if ctx_size < 64 {
@@ -139,6 +165,31 @@ impl NanoChatBackend {
                 model.moe.enable_verify_cpu(&stream)?;
             }
         }
+        let dflash = if cfg.spec.dflash {
+            let path = cfg
+                .dflash_model
+                .as_ref()
+                .ok_or("DFlash drafting requires --dflash-model")?;
+            let t_df = Instant::now();
+            let df = NanoDFlash::load(path, &model, ctx_size, VERIFY_LIMIT, &stream)?;
+            eprintln!(
+                "[swik serve] [dflash] loaded {} in {:.2}s (layers={}, conv={}, group={}, window={}, top_k={}, target_layers={:?})",
+                path.display(),
+                t_df.elapsed().as_secs_f64(),
+                df.model.cfg.n_layer,
+                df.model.cfg.conv_kernel,
+                df.model.cfg.conv_group,
+                df.model.cfg.swa_window,
+                df.model.cfg.selector_top_k,
+                df.model.cfg.target_layers,
+            );
+            Some(df)
+        } else {
+            None
+        };
+        if dflash.is_some() {
+            model.moe.warehouse.enable_read_ahead()?;
+        }
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);
         let free_gib = gpu::free_mem_bytes(cfg.device).unwrap_or(0) as f64 / (GIB as f64);
@@ -173,6 +224,7 @@ impl NanoChatBackend {
             files: FileCopies::default(),
             widths: None,
             mtp_prefill: cfg.mtp_prefill,
+            dflash,
         })
     }
 }
@@ -219,6 +271,13 @@ impl ChatBackend for NanoChatBackend {
         let greedy = req.sampling.is_greedy();
         let mut sampler = TokenSampler::new(req.sampling)?;
         let use_mtp = self.model.mtp.is_some();
+        let use_dflash = self.dflash.is_some() && greedy;
+        let use_spec = use_mtp || use_dflash;
+        let dflash_tap_layers = self
+            .dflash
+            .as_ref()
+            .map(|d| d.model.cfg.target_layers.clone())
+            .unwrap_or_default();
         let mtp_prefill = if use_mtp { self.mtp_prefill } else { 0 };
         let mut prompt_hidden = PromptHidden::new(self.model.cfg.n_embd, mtp_prefill);
         let prompt_u32: Vec<u32> = req
@@ -254,14 +313,32 @@ impl ChatBackend for NanoChatBackend {
                     part.len(),
                     prompt_u32.len(),
                 );
-                let (step, tail) = self.model.forward_prompt_chunk_with_hidden_tail(
-                    part,
-                    want_logits,
-                    want_next,
-                    false,
-                    tail_rows,
-                    &self.stream,
-                )?;
+                let pos0 = self.model.state.pos;
+                let (step, tail, taps) = if use_dflash {
+                    let (step, tail, taps) = self.model.forward_prompt_chunk_with_taps(
+                        part,
+                        want_logits,
+                        want_next,
+                        false,
+                        tail_rows,
+                        &dflash_tap_layers,
+                        &self.stream,
+                    )?;
+                    (step, tail, Some(taps))
+                } else {
+                    let (step, tail) = self.model.forward_prompt_chunk_with_hidden_tail(
+                        part,
+                        want_logits,
+                        want_next,
+                        false,
+                        tail_rows,
+                        &self.stream,
+                    )?;
+                    (step, tail, None)
+                };
+                if let (Some(df), Some(taps)) = (self.dflash.as_mut(), taps.as_ref()) {
+                    df.ingest_host(taps, part.len(), pos0, &self.stream)?;
+                }
                 prompt_hidden.push(&tail);
                 if last {
                     first_token = if greedy {
@@ -287,7 +364,22 @@ impl ChatBackend for NanoChatBackend {
                 let want_logits = last && !greedy;
                 let want_next = last && greedy;
                 let want_hidden = use_mtp && (last || mtp_prefill > 0);
-                let step = if want_hidden {
+                let pos0 = self.model.state.pos;
+                let step = if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+                    let step = self.model.forward_token_with_taps(
+                        tok_u32,
+                        want_logits,
+                        want_next,
+                        want_hidden,
+                        false,
+                        &mut df.taps,
+                        &dflash_tap_layers,
+                        &self.stream,
+                    )?;
+                    df.model
+                        .ingest_taps(&df.taps, 1, pos0, &mut df.state, &self.stream)?;
+                    step
+                } else if want_hidden {
                     self.model.forward_token_hidden(
                         tok_u32,
                         want_logits,
@@ -324,6 +416,7 @@ impl ChatBackend for NanoChatBackend {
         let _ = self.model.moe.prompt_boundary(&self.stream)?;
 
         prompt_hidden.prefill(&mut self.model, &prompt_u32, &self.stream)?;
+        self.model.moe.set_answer_phase(true);
 
         let prompt_secs = t_pre.elapsed().as_secs_f64();
         let mut current = first_token.ok_or("prompt produced no next token")? as usize;
@@ -334,10 +427,13 @@ impl ChatBackend for NanoChatBackend {
         let mut stopped_on_cancel = false;
         let mut stopped_on_callback = false;
 
-        if use_mtp {
-            let hidden = last_hidden
-                .or_else(|| prompt_hidden.last())
-                .ok_or("MTP drafting needs prompt hidden state")?;
+        if use_spec {
+            let hidden = last_hidden.or_else(|| prompt_hidden.last());
+            let hidden = if use_dflash {
+                hidden.unwrap_or_else(|| vec![0.0; self.model.cfg.n_embd])
+            } else {
+                hidden.ok_or("MTP drafting needs prompt hidden state")?
+            };
             let mut spec = SpecSession::new(self.spec.clone(), &req.prompt_tokens, hidden)?
                 .with_widths(self.widths.take())
                 .with_files(self.files.prepare(&req.prompt_tokens, &self.tokenizer));
@@ -350,13 +446,25 @@ impl ChatBackend for NanoChatBackend {
                     stopped_on_eos = true;
                     break;
                 }
-                let round = spec.step(
-                    &mut self.model,
-                    u32::try_from(current).map_err(|_| "token id overflows u32")?,
-                    req.max_tokens - completion_tokens,
-                    (!greedy).then_some(&mut sampler),
-                    &self.stream,
-                )?;
+                let round = if use_dflash {
+                    spec.step_dflash_greedy(
+                        &mut self.model,
+                        self.dflash.as_mut().ok_or("DFlash model is missing")?,
+                        u32::try_from(current)
+                            .map_err(|_| "token id overflows u32")?,
+                        req.max_tokens - completion_tokens,
+                        &self.stream,
+                    )?
+                } else {
+                    spec.step(
+                        &mut self.model,
+                        u32::try_from(current)
+                            .map_err(|_| "token id overflows u32")?,
+                        req.max_tokens - completion_tokens,
+                        (!greedy).then_some(&mut sampler),
+                        &self.stream,
+                    )?
+                };
                 for (i, &tok) in round.tokens.iter().enumerate() {
                     let tok = tok as usize;
                     if i > 0 && !req.ignore_eos && self.tokenizer.is_stop_token(tok) {
@@ -443,8 +551,7 @@ fn build_warehouse_config(
     let cache = load_cache(&default_cache_path()).0;
     let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
     let ram_info = crate::probe::system::ram_info();
-    let (ram_low_water_bytes, ram_target_bytes) =
-        default_ram_pressure_thresholds(ram_info.total_bytes);
+    let (ram_low_water_bytes, ram_target_bytes) = default_ram_pressure_thresholds();
 
     let pinned_ram = cfg
         .pinned_ram
@@ -457,17 +564,10 @@ fn build_warehouse_config(
         Some(gib) => (gib * GIB as f64).round() as u64,
         None => {
             let layout = NanoLayout::from_gguf(&cpu.gguf)?;
-            let mut limit = default_ram_expert_limit(
-                ram_info.total_bytes,
+            default_ram_expert_limit(
                 ram_info.available_bytes,
                 layout.expert_total_bytes,
-            );
-            if let Some(s) = startup {
-                if s.ram_experts_bytes > 0 {
-                    limit = limit.min(s.ram_experts_bytes);
-                }
-            }
-            limit
+            )
         }
     };
 
@@ -492,6 +592,7 @@ fn build_warehouse_config(
         psi_some_limit_pct: 10.0,
         replace: cfg.replace,
         freeze_placement: cfg.freeze_placement,
+        slot_rebalance: cfg.slot_rebalance,
         counts,
         kv_share: None,
     })

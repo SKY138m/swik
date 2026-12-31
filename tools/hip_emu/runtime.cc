@@ -1,7 +1,8 @@
 #include <mutex>
+#include <thread>
 #include <hip/hip_runtime.h>
 #include <sys/mman.h>
-namespace emu{Fiber*cur;dim3 g_block,g_grid,g_dim;std::vector<Fiber>fb;void*main_sp;static std::function<void()>*fn;
+namespace emu{thread_local Fiber*cur;thread_local dim3 g_block,g_grid,g_dim;thread_local std::vector<Fiber>fb;thread_local void*main_sp;static thread_local std::function<void()>*fn;
 static const size_t SS=65536;
 extern "C" void emu_entry(){(*fn)();cur->st=DONE;emu_switch(&cur->sp,main_sp);abort();}
 asm(".text\n.globl emu_switch\nemu_switch:\n push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n mov %rsp,(%rdi)\n mov %rsi,%rsp\n pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n");
@@ -26,11 +27,20 @@ void run(dim3 grid,dim3 block,std::function<void()>*f){
  std::lock_guard<std::recursive_mutex> lk(qmu);counts[LAUNCH]++;
  if(!beside){counts[ORDERED]++;ordered++;flush();}
  queued.push_back(Queued{grid,block,*f});}
+static void run_body(dim3 grid,dim3 block,std::function<void()>*f);
 static void run_now(dim3 grid,dim3 block,std::function<void()>*f){
- std::lock_guard<std::mutex> lk(mu);launches++;groups+=grid.x*grid.y;fn=f;size_t n=block.x;g_grid=grid;g_dim=block;static std::vector<char*>st;
+ std::lock_guard<std::mutex> lk(mu);launches++;groups+=grid.x*grid.y;run_body(grid,block,f);}
+// A launch of a second stream: every workgroup has a host thread, so that the
+// groups can wait for each other and for the launches of the main stream.
+static std::vector<std::thread>&apart=*new std::vector<std::thread>;static void*apart_stream;static thread_local int only=-1;
+static thread_local std::vector<char*>st;
+static void join_apart(){for(auto&t:apart)t.join();apart.clear();}
+void run_apart(dim3 grid,dim3 block,void*s,std::function<void()>f){join_apart();apart_stream=s;counts[LAUNCH]++;
+ for(unsigned x=0;x<grid.x;x++)apart.emplace_back([=]()mutable{only=x;run_body(grid,block,&f);for(char*p:st)munmap(p,SS);});}
+static void run_body(dim3 grid,dim3 block,std::function<void()>*f){fn=f;size_t n=block.x;g_grid=grid;g_dim=block;
  while(st.size()<n)st.push_back((char*)mmap(0,SS,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
  fb.assign(n,Fiber{});
- for(unsigned y=grid.y;y-->0;)for(unsigned x=grid.x;x-->0;){g_block=dim3(x,y,0);
+ for(unsigned y=grid.y;y-->0;)for(unsigned x=grid.x;x-->0;){if(only>=0&&(int)x!=only)continue;g_block=dim3(x,y,0);
   for(size_t i=0;i<n;i++){Fiber&q=fb[i];q.stk=st[i];void**s=(void**)(st[i]+SS-64);*--s=0;*--s=(void*)emu_entry;for(int r=0;r<6;r++)*--s=0;q.sp=s;q.st=RUN;q.t=dim3(i,0,0);q.seq=0;}
   for(;;){bool any=false,alld=true;
    for(size_t w=0;w<n;w+=32){for(;;){bool wv=false;size_t e=std::min(n,w+32);for(size_t i=w;i<e;i++){Fiber&q=fb[i];if(q.st==RUN||q.st==WAVE){q.st=RUN;cur=&q;emu_switch(&main_sp,q.sp);}}
@@ -65,8 +75,9 @@ int32_t my_hip_memcpy_h2d(void*d,const void*s,size_t b,void*){return copy(d,s,b)
 int32_t my_hip_memcpy_d2h(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
 int32_t my_hip_memcpy_d2d(void*d,const void*s,size_t b,void*){return copy(d,s,b);}
 int32_t my_hip_stream_create(void**s){*s=malloc(8);return 0;}
+int32_t my_hip_stream_create_apart(void**s){*s=malloc(8);return 0;}
 int32_t my_hip_stream_destroy(void*s){free(s);return 0;}
-int32_t my_hip_stream_sync(void*){emu::counts[emu::HOST_WAIT]++;emu::flush();return 0;}
+int32_t my_hip_stream_sync(void*s){emu::counts[emu::HOST_WAIT]++;emu::flush();if(s==emu::apart_stream)emu::join_apart();return 0;}
 int32_t my_hip_event_create(void**e){*e=malloc(8);return 0;}
 int32_t my_hip_event_destroy(void*e){free(e);return 0;}
 int32_t my_hip_event_record(void*,void*){emu::counts[emu::EVENT]++;return 0;}

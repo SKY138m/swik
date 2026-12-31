@@ -22,12 +22,12 @@ Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**:
 
 | | tokens/s |
 | --- | ---: |
-| **Writes code** | **94** |
-| **Writes English** | **78** |
-| **Writes Korean** | **55** |
+| **Writes code** | **173** |
+| **Writes English** | **142** |
+| **Writes Korean** | **141** |
 | **Reads your prompt** | **2,150** |
 
-<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off. [Performance notes](docs/speed.md).</sub>
+<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off.</sub>
 
 ## Models
 
@@ -40,7 +40,7 @@ Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**:
 
 ## Install
 
-On Linux you need ROCm (with `hipcc`) and Rust 1.85 or newer. Windows 11 x64
+On Linux you need ROCm (with `hipcc`) and Rust 1.89 or newer. Windows 11 x64
 uses the AMD HIP SDK; see [Windows](docs/windows.md) for the current status and
 the full build notes.
 
@@ -101,6 +101,8 @@ for the current status, known limits, and verification checklist.
 
 ## Hardware
 
+swik runs on RDNA 4 cards only for now. RDNA 3 is planned for later.
+
 | Graphics card | Status |
 | --- | --- |
 | **RX 9070** | Works (used for development) |
@@ -123,7 +125,7 @@ Using a card other than the RX 9070? [Tell me how it went](https://github.com/SK
 
 ## Docs
 
-[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
+[How a token is made](docs/flow.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
 
 ## Credits
 

@@ -47,6 +47,8 @@ int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void
 int32_t my_hip_wmma_gfx12_supported();
 
 int32_t my_hip_stream_create(void** stream_out);
+/// A stream that never shares a hardware queue with the ones above.
+int32_t my_hip_stream_create_apart(void** stream_out);
 int32_t my_hip_stream_destroy(void* stream);
 int32_t my_hip_stream_sync(void* stream);
 /// 0 when `stream` is idle, 1 when it still works, negative on an error.
@@ -299,28 +301,115 @@ int32_t my_hip_matmul_quant_q8_1_kv_q8_0_f32(
     void*          stream
 );
 
-/// Single-launch fused Q + K + V + Gate GEMV (mixed quant types).
-int32_t my_hip_glimmer_gemv_qkvg_q8_1_f32(
-    const uint8_t* x_q8_1,
-    const uint8_t* wq, int32_t qt_q, int32_t n_q, float* yq,
-    const uint8_t* wk, int32_t qt_k, int32_t n_k, float* yk,
-    const uint8_t* wv, int32_t qt_v, int32_t n_v, float* yv,
-    const uint8_t* wg, int32_t qt_g, int32_t n_g, float* yg,
-    int32_t        k,
-    void*          stream
+/// One matrix of my_hip_glimmer_gemv_q8_1_f32: y[n] = w[n, k] * x[k].
+typedef struct {
+    const uint8_t* w;
+    float*         y;
+    int32_t        qt;
+    int32_t        n;
+    uint64_t       at; // weight bytes that decode reads before this matrix
+} SwikGemvPart;
+
+/// The matrices of one launch, for my_hip_glimmer_warm.
+typedef struct {
+    uint64_t       at;       // weight bytes that decode reads before this launch
+    uint64_t       bytes;    // of all its matrices
+    const uint8_t* w[4];
+    uint64_t       size[4];
+} SwikWarmLaunch;
+
+/// Up to four matrices times the same Q8_1 activations, in one launch.
+/// lanes8 picks the lane layout of Q4_K and IQ4_XS, which decides the last bits.
+int32_t my_hip_glimmer_gemv_q8_1_f32(
+    const uint8_t*      x_q8_1,
+    const SwikGemvPart* parts,
+    int32_t             count,
+    int32_t             lanes8,
+    int32_t             k,
+    uint64_t*           progress, // receives how far decode has read; may be null
+    void*               stream
 );
 
-/// Single-launch (homo) or 2-launch (mixed) specialized FFN Gate + Up + SwiGLU -> Q8_1.
-int32_t my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
-    const uint8_t* x_q8_1,
-    const uint8_t* w_gate, int32_t qt_gate,
-    const uint8_t* w_up,   int32_t qt_up,
-    float*         gate_tmp_f32,
-    uint8_t*       out_q8_1,
-    int32_t        n_ff,
-    int32_t        k,
-    void*          stream
+/// Up to four interleaved matrices times the same 16 activation vectors (X16
+/// blocks of hip/glimmer_gemm_rows.h).  `slices` waves share the columns of a row.
+int32_t my_hip_glimmer_gemm_x16(
+    const void* x, const SwikGemvPart* parts, int32_t count, int32_t k, int32_t slices, uint64_t* progress, void* stream
 );
+
+/// The high two bits of the codes of an interleaved IQ4_XS matrix (n rows, k
+/// columns): 72 bytes for 136.
+int32_t my_hip_glimmer_high_bits(const uint8_t* w, uint8_t* high, int32_t n, int32_t k, void* stream);
+
+/// The best rows of an interleaved IQ4_XS matrix for each of the first `rows` of
+/// 16 vectors.  `high` (see above) finds tiles of 16 rows, at most 1024 in all;
+/// those are multiplied in full.  best: 16 * n / 16 floats.  list: 1025 + n / 16
+/// words.  host_list: 1024 words, the tiles.  y: 16 rows of 1024 * 16 floats, in
+/// the order of the tiles, and -FLT_MAX after the last one.
+int32_t my_hip_glimmer_short_head(
+    const void* x, const uint8_t* w, const uint8_t* high, int32_t n, int32_t k, int32_t rows, float* best, int32_t* list,
+    int32_t* host_list, float* y, uint64_t* progress, uint64_t at, void* stream
+);
+
+/// Between the weight products of attention, for 16 tokens of a draft tree: norms,
+/// RoPE, KV cache rows, attention and gate, into X16 blocks.  window 0: attend to
+/// everything, without RoPE.  head_dim is 128.  Null gate: none.  Null depths and
+/// mask: consecutive tokens that all see each other, and RoPE on columns 64 apart.
+int32_t my_hip_glimmer_tree_attention(
+    const float* q, const float* k, const float* v, const float* q_norm, const float* k_norm, float* k_cache, float* v_cache,
+    const float* gate, void* out, const int32_t* d_pos, const int32_t* d_depths, const int32_t* d_mask, int32_t n_heads,
+    int32_t n_kv_heads, int32_t window, float freq_base, float eps, void* stream
+);
+
+/// Between the weight products of the drafter, for 16 tokens of 6656 floats: the
+/// convolution before a branch, and the one after it with the add and the norm.
+int32_t my_hip_glimmer_draft_conv(
+    const float* x, const float* delta, const float* base, void* out, int32_t dim, void* stream
+);
+int32_t my_hip_glimmer_draft_post(
+    float* x, const float* branch, const float* delta, const float* base, const float* weight, float* out_f32, void* out,
+    int32_t dim, float eps, int32_t skip, void* stream
+);
+
+/// Norm, RoPE (columns 64 apart, from position *d_pos) and KV cache rows of 16 keys
+/// and values.  head_dim is 128.
+int32_t my_hip_glimmer_context_kv(
+    const float* k, const float* v, const float* k_norm, float* k_cache, float* v_cache, const int32_t* d_pos,
+    int32_t n_kv_heads, float freq_base, float eps, void* stream
+);
+
+/// The kernels that make X16 blocks of 16 vectors of k floats: a copy (of the 16
+/// given rows, or with null rows of the first 16), silu(a) * b
+/// (mode 0) or a * sigmoid(b) (mode 1), and the norms after a branch.
+int32_t my_hip_glimmer_to_x16(const float* src, const int32_t* rows, void* x, int32_t k, void* stream);
+int32_t my_hip_glimmer_mul_to_x16(const float* a, const float* b, void* x, int32_t k, int32_t mode, void* stream);
+int32_t my_hip_glimmer_post_norm_x16(
+    float* x, const float* delta, const float* post_weight, const float* next_weight, void* out, int32_t dim, float post_eps,
+    float next_eps, void* stream
+);
+
+/// Input of a Glimmer step from mapped host memory: the position, then (unless
+/// d_depths is null) 16 depths and 16 masks, and embedding rows (n floats, a
+/// multiple of 4).
+int32_t my_hip_glimmer_step_input(
+    const int32_t* host_ints, const float* host_x, int32_t* d_pos, int32_t* d_depths, int32_t* d_masks, float* x, int32_t n,
+    void* stream
+);
+
+/// Reads the start of the next launch's matrices into the last-level cache while
+/// decode is between weight products.  Runs on its own stream next to one token.
+/// state: 8 + count 64-bit words; the first is `progress` of the products.
+/// groups: how many workgroups read.
+int32_t my_hip_glimmer_warm(
+    const SwikWarmLaunch* plan,
+    int32_t               count,
+    uint64_t*             state,
+    int32_t               groups,
+    void*                 stream
+);
+
+/// *yes = 1 when each of the two streams can run a kernel while the other one
+/// runs one.  Takes about 10 ms.  scratch: two 64-bit words on the GPU.
+int32_t my_hip_streams_side_by_side(void* first, void* second, uint64_t* scratch, int32_t* yes);
 
 /// Fused M==1 post_norm(post_eps) + residual_add + next_rms_norm(next_eps) + Q8_1 quantize.
 int32_t my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
@@ -734,11 +823,16 @@ int32_t my_hip_attention_step_dev_f32(
     void*          stream
 );
 
-/// Fused Glimmer M==1 attention + elementwise sigmoid gate -> Q8_1 (head_dim == 128).
-int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+/// Glimmer M==1 between two weight products (head_dim == 128): QK norm, RoPE when
+/// swa_window > 0, the KV cache row, attention, elementwise sigmoid gate -> Q8_1.
+int32_t my_hip_glimmer_attention_decode_q8_1_f32(
     const float*   q,
-    const float*   k_cache,
-    const float*   v_cache,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
     const float*   elem_gate,
     uint8_t*       out_q8_1,
     const int32_t* d_pos,
@@ -746,6 +840,8 @@ int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
     int32_t        n_kv_heads,
     int32_t        head_dim,
     int32_t        swa_window,
+    float          freq_base,
+    float          eps,
     void*          stream
 );
 
@@ -962,9 +1058,9 @@ int32_t my_hip_nano_sparse_layernorm_q8_f32(
     void*        stream
 );
 
-/// LayerNorm of the raw indexer keys and `my_hip_nano_sparse_store_kv_f16` in
+/// LayerNorm of the raw indexer keys and `my_hip_nano_sparse_store_kv` in
 /// one launch.  `idx_out` receives the F32 normalized keys and may be NULL.
-int32_t my_hip_nano_sparse_norm_store_kv_f16(
+int32_t my_hip_nano_sparse_norm_store_kv(
     const float* k,
     const float* v,
     const float* idx_k_raw,
@@ -977,13 +1073,15 @@ int32_t my_hip_nano_sparse_norm_store_kv_f16(
     int32_t      token_start,
     int32_t      T,
     int32_t      chunk_size,
+    int32_t      kv_fp8,
     float        eps,
     void*        stream
 );
 
-/// Convert K/V/indexer-key rows to FP16 and store them at absolute token
-/// positions through the supplied chunk-pointer tables.
-int32_t my_hip_nano_sparse_store_kv_f16(
+/// Convert K/V/indexer-key rows to FP16, or to FP8 with `kv_fp8` = 1, and store
+/// them at absolute token positions through the supplied chunk-pointer tables.
+/// The readers below take the same `kv_fp8`.
+int32_t my_hip_nano_sparse_store_kv(
     const float* k,
     const float* v,
     const float* idx_k,
@@ -993,6 +1091,7 @@ int32_t my_hip_nano_sparse_store_kv_f16(
     int32_t      token_start,
     int32_t      T,
     int32_t      chunk_size,
+    int32_t      kv_fp8,
     void*        stream
 );
 
@@ -1040,6 +1139,7 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float weight_scale,
     void* stream
 );
@@ -1070,6 +1170,7 @@ int32_t my_hip_nano_sparse_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale,
     void* stream
 );
@@ -1088,12 +1189,13 @@ int32_t my_hip_nano_sparse_prompt_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale_log2,
     void* stream
 );
 
 /// Read-only WMMA indexer scores for one 16-query tile.  `scores` is
-/// [queries][score_stride]; `idx_table` is the FP16 indexer-key chunk table.
+/// [queries][score_stride]; `idx_table` is the indexer-key chunk table.
 int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     const float* iq,
     const float* iw,
@@ -1103,6 +1205,7 @@ int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float indexer_scale,
     void* stream
 );
@@ -1214,6 +1317,20 @@ int32_t my_hip_topk16_logits_f32(
     void*        stream
 );
 
+/// Per-row Top-`top_k` (<= 32) over [m, n_vocab] logits with logit_scale +
+/// softcap applied to winners.
+int32_t my_hip_topk_logits_f32(
+    const float* logits,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    int32_t      top_k,
+    float        scale,
+    float        softcap,
+    void*        stream
+);
+
 /// Copy hidden state [m, dim] into tap buffer [m, n_taps * dim] at slice `tap_idx`.
 int32_t my_hip_copy_tap_f32(
     const float* src,
@@ -1234,6 +1351,8 @@ int32_t my_hip_dflash_conv_f32(
     int32_t      rows,
     int32_t      H,
     int32_t      side,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 );
 
@@ -1250,6 +1369,8 @@ int32_t my_hip_dflash_conv_add_rms_norm_f32(
     int32_t      side,
     float        eps,
     int32_t      norm_start,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 );
 
@@ -1440,8 +1561,8 @@ int32_t my_hip_attention_tree_dev_f32(
 
 /// In-place topological KV compaction for accepted tree path (`src_idx[k] >= k`, `k = 0..n_keep-1`).
 int32_t my_hip_compact_kv_rows_f32(
-    float*         k_cache,
-    float*         v_cache,
+    float* const*  caches, // on the device
+    int32_t        n_caches,
     int32_t        pos_start,
     const int32_t* host_src_idx,
     int32_t        n_keep,
@@ -1681,6 +1802,8 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    host_ids,
     uint32_t*    host_flag,
     uint32_t     flag_value,
+    uint32_t*    picked,
+    uint32_t     pass,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
@@ -1720,6 +1843,49 @@ int32_t my_hip_nano_expert_batch(
     int32_t         up_act,
     void*           stream
 );
+
+/// Group the router's picks by expert into `plan` (8 KB) and compute the
+/// combine weights.  `table` has the address of every expert of the layer, with
+/// bit 0 set for host memory.
+int32_t my_hip_nano_expert_plan(
+    const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
+    uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
+    void* stream
+);
+
+/// Copy one matrix of the plan's host-resident experts into its scratch slots: the
+/// `bytes` at `host_offset` of an expert go to `offset` of its slot.
+int32_t my_hip_nano_expert_fetch(
+    const void* plan, uint32_t bytes, uint32_t offset, uint32_t host_offset, void* stream
+);
+
+/// my_hip_nano_expert_batch for the experts of a plan.  `up_act` 1 writes the
+/// activations of item i to slot i, 0 reads them there.  With `copied`, missed
+/// experts are there once that word has reached `want`; `late` gets 1 if never.
+int32_t my_hip_nano_expert_planned(
+    const uint8_t* q8_blocks, void* out, const void* plan, int32_t max_groups, int32_t rows,
+    int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act,
+    const uint32_t* copied, uint32_t* lost, uint32_t* late, uint32_t want, uint32_t host_offset,
+    void* stream
+);
+
+/// Copy the missed experts of all layers of a pass, on a stream of its own.  A
+/// layer starts when the router has raised its word of `board` to `pass`; `late`
+/// gets 1 if that takes too long.
+/// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
+/// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
+/// `scratch_bases[l]` and `scratch_slots[l]` give the scratch region of layer l.
+int32_t my_hip_nano_pass_fetch(
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
+    int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes,
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
+);
+
+/// With `seen`: wait for the first word of `board`, then set `seen`.  Without:
+/// write that word.
+int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream);
 
 /// Copy `n` floats into host-visible memory, then store `flag_value` there.
 int32_t my_hip_nano_publish_f32(

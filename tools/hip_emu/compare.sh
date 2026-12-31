@@ -19,6 +19,9 @@ tree() { # name revision
     fi
     rm -rf "$work/$1" && mv "$work/$1.new" "$work/$1"
     cp "$here/drive.rs" "$work/$1/src/bin/hip_emu_drive.rs"
+    # Revisions before the FP8 KV cache have no format to set.
+    grep -q "pub kv_format" "$work/$1/src/nano/config.rs" ||
+        sed -i '/cpu.cfg.kv_format/d' "$work/$1/src/bin/hip_emu_drive.rs"
 }
 build() {
     (cd "$work/$1" && HIPCC="$here/hipcc" HIP_ARCHS=gfx1201 CARGO_TARGET_DIR="$work/target_$1" \
@@ -43,14 +46,14 @@ wait $a; wait $b
 
 export LD_LIBRARY_PATH=$work/lib
 pids=
-for t in old new; do for mode in decode ram prompt graph overlap sparse verify; do
+for t in old new; do for mode in decode ram reach prompt graph overlap sparse verify; do
     "$work/target_$t/release/hip_emu_drive" "$work/model.gguf" "$work/$t.$mode.out" $mode > "$work/$t.$mode.txt" 2>&1 &
     pids="$pids $!"
 done; done
 for p in $pids; do wait $p; done
 status=0
 [ -z "$check" ] || "$work/target_new/release/$check" 0 > "$work/kernels.txt" 2>&1 || status=1
-for mode in decode ram prompt graph overlap sparse verify; do
+for mode in decode ram reach prompt graph overlap sparse verify; do
     paste "$work/old.$mode.txt" "$work/new.$mode.txt"
     if cmp "$work/old.$mode.out" "$work/new.$mode.out"; then echo "$mode: every bit equal"; else
         status=1

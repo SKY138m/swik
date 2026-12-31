@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use crate::nano::KvFormat;
 use crate::sampling::SamplingParams;
 use crate::server::engine::ServerEngine;
 use crate::server::fake::FakeChatBackend;
@@ -22,6 +23,7 @@ pub struct ServeArgs {
     pub port: u16,
     pub served_model_name: Option<String>,
     pub ctx_size: usize,
+    pub kv_format: KvFormat,
     pub reasoning_effort: ReasoningEffort,
     pub sampling: SamplingParams,
     pub device: i32,
@@ -40,6 +42,7 @@ pub struct ServeArgs {
     pub preload_ram: bool,
     pub replace: String,
     pub freeze_placement: bool,
+    pub slot_rebalance: bool,
     pub counts_file: Option<PathBuf>,
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
@@ -54,6 +57,9 @@ pub struct ServeArgs {
     pub mtp_own_head: bool,
     pub mtp_cpu_share: bool,
     pub mtp_suffix: bool,
+    pub dflash_model: Option<PathBuf>,
+    /// DFlash draft width 1..=15, 0 for no drafting, or `None` to choose per round.
+    pub dflash_draft: Option<usize>,
 }
 
 impl Default for ServeArgs {
@@ -65,6 +71,7 @@ impl Default for ServeArgs {
             port: 8080,
             served_model_name: None,
             ctx_size: 32768,
+            kv_format: KvFormat::default(),
             reasoning_effort: ReasoningEffort::High,
             sampling: SamplingParams::nano_default(),
             device: 0,
@@ -83,6 +90,7 @@ impl Default for ServeArgs {
             preload_ram: false,
             replace: "score".into(),
             freeze_placement: false,
+            slot_rebalance: false,
             counts_file: None,
             default_counts: None,
             warm_start: true,
@@ -96,6 +104,8 @@ impl Default for ServeArgs {
             mtp_own_head: false,
             mtp_cpu_share: false,
             mtp_suffix: true,
+            dflash_model: None,
+            dflash_draft: None,
         }
     }
 }
@@ -120,6 +130,7 @@ pub fn usage() -> String {
      \n\
      Nano engine options:\n\
        --device <id>               HIP GPU device index (default: 0)\n\
+       --kv <fp8|f16>              KV cache number format (default: fp8)\n\
        --expert-slots <N>          Requested VRAM expert slots (default: auto-capped to free VRAM)\n\
        --prefill-chunk <N>         Batched prefill chunk size (default: 8192)\n\
        --no-prefill-batch          Force token-by-token prefill\n\
@@ -134,6 +145,7 @@ pub fn usage() -> String {
        --no-cpu-copies / --preload-ram\n\
        --replace <score|lru>       VRAM replacement policy (default: score)\n\
        --freeze-placement          Freeze VRAM placement (requires --cpu-experts)\n\
+       --slot-rebalance            Move expert slots between same-stride layers from answer use; off by default\n\
        --counts-file <path>        Persist expert usage counts\n\
        --default-counts <path>     Warm-start counts fallback\n\
        --no-warm-start             Ignore persisted counts on startup\n\
@@ -149,7 +161,12 @@ pub fn usage() -> String {
        --mtp-prefill <N>           Prompt pairs prefilled into MTP KV (default: 2048)\n\
        --mtp-own-head              Use MTP file's own embedding/output head\n\
        --mtp-cpu-share             Compute some missed experts on the CPU; answers can change\n\
-       --no-mtp-suffix             Disable CPU suffix drafter shortcut"
+       --no-mtp-suffix             Disable CPU suffix drafter shortcut\n\
+       --dflash-model <path.gguf>  Nano DFlash-2 draft GGUF; greedy speculative decoding\n\
+       --dflash-auto               Choose the single-line draft width per round (default)\n\
+       --dflash-draft <0..15|auto> Fixed DFlash width; 0 disables drafting\n\
+       When both draft models are given, the measured faster one (MTP) is used by default;\n\
+       pass only --dflash-model to run DFlash."
         .into()
 }
 
@@ -219,6 +236,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<i32>()
                     .map_err(|_| format!("invalid --device: {raw}"))?;
             }
+            "--kv" => cfg.kv_format = KvFormat::parse(&next(&mut i, arg)?)?,
             "--expert-slots" => {
                 let raw = next(&mut i, arg)?;
                 cfg.expert_slots = raw
@@ -270,6 +288,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--preload-ram" => cfg.preload_ram = true,
             "--replace" => cfg.replace = next(&mut i, arg)?,
             "--freeze-placement" => cfg.freeze_placement = true,
+            "--slot-rebalance" => cfg.slot_rebalance = true,
             "--counts-file" => cfg.counts_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--default-counts" => cfg.default_counts = Some(PathBuf::from(next(&mut i, arg)?)),
             "--no-warm-start" => cfg.warm_start = false,
@@ -324,6 +343,22 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
             "--mtp-own-head" => cfg.mtp_own_head = true,
             "--mtp-cpu-share" => cfg.mtp_cpu_share = true,
             "--no-mtp-suffix" => cfg.mtp_suffix = false,
+            "--dflash-model" => cfg.dflash_model = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--dflash-auto" => cfg.dflash_draft = None,
+            "--dflash-draft" => {
+                let raw = next(&mut i, arg)?;
+                cfg.dflash_draft = match raw.as_str() {
+                    "auto" => None,
+                    _ => Some(
+                        raw.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n <= 15)
+                            .ok_or_else(|| {
+                                format!("invalid --dflash-draft: {raw} (use 0..15 or auto)")
+                            })?,
+                    ),
+                };
+            }
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
@@ -364,17 +399,49 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     } else {
         #[cfg(feature = "hip")]
         {
-            use crate::nano_spec::{SpecConfig, MAX_SPEC_WIDTH};
+            use crate::nano_spec::{
+                SpecConfig, AUTO_SPEC_WIDTH, MAX_SPEC_WIDTH, PREFER_DFLASH_WHEN_BOTH,
+            };
             use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
             use crate::warehouse::ReplacePolicy;
 
             let replace = ReplacePolicy::parse(&cfg.replace)
                 .ok_or_else(|| format!("unknown --replace {:?} (use score or lru)", cfg.replace))?;
+            let mtp_requested = cfg.mtp_model.is_some() && cfg.mtp_draft != Some(0);
+            let dflash_requested =
+                cfg.dflash_model.is_some() && cfg.dflash_draft != Some(0);
+            let use_dflash =
+                dflash_requested && (!mtp_requested || PREFER_DFLASH_WHEN_BOTH);
+            if dflash_requested && mtp_requested && !use_dflash {
+                eprintln!(
+                    "[swik serve] both drafters were given; using the measured faster MTP default (pass only --dflash-model to run DFlash)"
+                );
+            }
+            let spec = if use_dflash {
+                SpecConfig {
+                    auto: cfg.dflash_draft.is_none(),
+                    width: cfg
+                        .dflash_draft
+                        .filter(|&n| n > 0)
+                        .unwrap_or(AUTO_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    dflash: true,
+                    ..Default::default()
+                }
+            } else {
+                SpecConfig {
+                    auto: cfg.mtp_draft.is_none(),
+                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
+                    suffix: cfg.mtp_suffix,
+                    ..Default::default()
+                }
+            };
             let nano_cfg = NanoBackendConfig {
                 model_path: cfg.model.clone().expect("validated above"),
                 served_model_name: cfg.served_model_name.clone(),
                 device: cfg.device,
                 ctx_size: cfg.ctx_size,
+                kv_format: cfg.kv_format,
                 expert_slots: cfg.expert_slots,
                 prefill_chunk: cfg.prefill_chunk,
                 no_prefill_batch: cfg.no_prefill_batch,
@@ -390,17 +457,22 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 preload_ram: cfg.preload_ram,
                 replace,
                 freeze_placement: cfg.freeze_placement,
+                slot_rebalance: cfg.slot_rebalance,
                 counts_file: cfg.counts_file.clone(),
                 default_counts: cfg.default_counts.clone(),
                 warm_start: cfg.warm_start,
-                mtp_model: cfg.mtp_model.clone(),
-                mtp_enabled: cfg.mtp_draft != Some(0),
-                spec: SpecConfig {
-                    auto: cfg.mtp_draft.is_none(),
-                    width: cfg.mtp_draft.filter(|&n| n > 0).unwrap_or(MAX_SPEC_WIDTH),
-                    suffix: cfg.mtp_suffix,
-                    ..Default::default()
+                mtp_model: if use_dflash {
+                    None
+                } else {
+                    cfg.mtp_model.clone()
                 },
+                mtp_enabled: !use_dflash && cfg.mtp_draft != Some(0),
+                dflash_model: if use_dflash {
+                    cfg.dflash_model.clone()
+                } else {
+                    None
+                },
+                spec,
                 mtp_experts: cfg.mtp_experts,
                 mtp_counts: cfg.mtp_counts.clone(),
                 mtp_expert_ids: cfg.mtp_expert_ids.clone(),
@@ -499,6 +571,14 @@ mod tests {
     }
 
     #[test]
+    fn kv_cache_is_fp8_unless_asked() {
+        let kv = |args: &[&str]| parse(args).map(|c| c.kv_format);
+        assert_eq!(kv(&["--fake"]), Ok(KvFormat::Fp8));
+        assert_eq!(kv(&["--fake", "--kv", "f16"]), Ok(KvFormat::F16));
+        assert!(kv(&["--fake", "--kv", "q4"]).is_err());
+    }
+
+    #[test]
     fn parses_mtp_draft_widths() {
         let draft = |v: &str| parse(&["--fake", "--mtp-draft", v]).map(|c| c.mtp_draft);
         assert_eq!(draft("auto"), Ok(None));
@@ -506,6 +586,20 @@ mod tests {
         assert_eq!(draft("3"), Ok(Some(3)));
         assert!(draft("4").is_err());
         assert!(draft("x").is_err());
+    }
+
+    #[test]
+    fn parses_dflash_model_and_widths() {
+        let auto = parse(&["--fake", "--dflash-model", "d.gguf"]).unwrap();
+        assert_eq!(
+            auto.dflash_model.as_deref(),
+            Some(std::path::Path::new("d.gguf"))
+        );
+        assert_eq!(auto.dflash_draft, None);
+        let fixed = parse(&["--fake", "--dflash-draft", "7"]).unwrap();
+        assert_eq!(fixed.dflash_draft, Some(7));
+        assert!(parse(&["--fake", "--dflash-draft", "16"]).is_err());
+        assert!(parse(&["--fake", "--dflash-model"]).is_err());
     }
 
     #[test]

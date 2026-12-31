@@ -9,6 +9,7 @@ pub mod cli;
 pub mod config;
 pub mod cpu;
 pub mod expert;
+pub mod fp8;
 pub mod layout;
 pub mod quant;
 pub mod report;

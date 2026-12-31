@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glimmer_gpu::GpuQuantMatrix;
-use crate::sampling::TokenSampler;
+use crate::sampling::{SampledDist, TokenSampler};
 use crate::shortlist::Shortlist;
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig};
@@ -44,6 +44,9 @@ const MTP_BYTES_PER_EXPERT: u64 = 3_342_336;
 const MTP_ROUTER_BYTES_PER_EXPERT: u64 = 3072 * 4 + 4;
 const MTP_KV_CHUNK_TOKENS: usize = 4096;
 const MTP_KV_BYTES_PER_TOKEN: u64 = (256 + 256 + 128) * 2;
+/// The draft block was trained without an FP8 K/V cache (`mtp.dsa.fp8_kv_cache`
+/// is false in the model's `params.json`), and its window is one small chunk.
+const MTP_KV_FORMAT: KvFormat = KvFormat::F16;
 const MTP_OWN_OUTPUT_VRAM_BYTES: u64 = 855_638_016;
 
 /// Estimate total MTP VRAM in bytes for `n_experts` resident experts with
@@ -662,7 +665,7 @@ impl NanoMtpModel {
             vd,
             idx_dim,
             options.kv_tokens,
-            KvFormat::F16,
+            MTP_KV_FORMAT,
             stream,
         )?;
         let attention_scale = 1.0 / (kd as f32).sqrt();
@@ -846,7 +849,7 @@ impl NanoMtpModel {
             self.cfg.value_length,
             self.cfg.indexer_head_size,
             self.kv_window,
-            KvFormat::F16,
+            MTP_KV_FORMAT,
             stream,
         )?;
         Ok(())
@@ -1003,6 +1006,7 @@ impl NanoMtpModel {
                 n_total,
                 n_total,
                 self.cache.chunk_size(),
+                self.cache.format(),
                 self.indexer_scale,
                 Some(stream),
             )?;
@@ -1032,6 +1036,7 @@ impl NanoMtpModel {
             cfg.n_head,
             top_k,
             self.cache.chunk_size(),
+            self.cache.format(),
             self.attention_scale,
             Some(stream),
         )?;
@@ -1200,7 +1205,7 @@ impl NanoMtpModel {
         head_rows: usize,
         sampler: Option<&mut TokenSampler>,
         stream: &GpuStream,
-    ) -> Result<(u32, f32), String> {
+    ) -> Result<(u32, f32, Option<SampledDist>), String> {
         if self.calibration {
             return Err("calibration runs whole MTP steps".into());
         }
@@ -1365,9 +1370,18 @@ impl NanoMtpModel {
         self.calls += 1;
 
         let short = window.and_then(|_| self.shortlist.as_ref()?.row(0));
-        let next_id = match (sampler, short) {
-            (None, _) => unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
-            (Some(sampler), Some(candidates)) => sampler.sample_candidates(candidates)?,
+        let (next_id, distribution) = match (sampler, short) {
+            (None, _) => (
+                unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
+                None,
+            ),
+            (Some(sampler), Some(candidates)) => {
+                let distribution = sampler
+                    .distribution_candidates(candidates)
+                    .unwrap_or_else(|| SampledDist::delta(0));
+                let next = sampler.sample_distribution(&distribution);
+                (next, Some(distribution))
+            }
             (Some(sampler), None) => {
                 let host = match self.logits_pinned.as_mut() {
                     Some(host) => host,
@@ -1384,13 +1398,19 @@ impl NanoMtpModel {
                 stream.sync()?;
                 // SAFETY: the buffer holds `n_vocab >= rows` floats and the
                 // copy has ended.
-                sampler.sample_logits(unsafe {
-                    std::slice::from_raw_parts(host.as_ptr() as *const f32, rows)
-                })?
+                let logits =
+                    unsafe { std::slice::from_raw_parts(host.as_ptr() as *const f32, rows) };
+                if sampler.params().is_greedy() {
+                    (sampler.sample_logits(logits)?, None)
+                } else {
+                    let distribution = sampler.distribution_logits(logits)?;
+                    let next = sampler.sample_distribution(&distribution);
+                    (next, Some(distribution))
+                }
             }
         };
         let margin = unsafe { *(self.margin_pinned.as_ptr() as *const f32) };
-        Ok((next_id, margin))
+        Ok((next_id, margin, distribution))
     }
 
     /// Like [`Self::forward_step`], allowing greedy `next_token` via GPU

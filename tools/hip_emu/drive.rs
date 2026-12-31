@@ -14,6 +14,11 @@ unsafe extern "C" {
     fn emu_counts(out: *mut i64);
 }
 
+/// `HIP_EMU_KV`, f16 unless set: revisions without FP8 know nothing else.
+fn kv_format() -> Result<KvFormat, String> {
+    KvFormat::parse(&std::env::var("HIP_EMU_KV").unwrap_or("f16".into()))
+}
+
 fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed;
     (0..n)
@@ -34,7 +39,7 @@ fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
     let (e, il) = (m.cfg.n_embd, 0);
     let mut out = Vec::new();
     let filled = |tokens: usize| -> Result<SparseKvCache, String> {
-        let mut kv = SparseKvCache::new(&m.cfg, 8192, KvFormat::F16, stream)?;
+        let mut kv = SparseKvCache::new(&m.cfg, 8192, kv_format()?, stream)?;
         let cache = kv.layer_mut(il).ok_or("layer 0 is not sparse")?;
         let rows = |width: usize, seed: u64| {
             DeviceBuf::from_slice(&noise(tokens * width, seed), Some(stream))
@@ -73,19 +78,23 @@ fn sparse(m: &NanoFullModel, stream: &GpuStream) -> Result<Vec<f32>, String> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, out_path, mode] = &args[..] else {
-        return Err("usage: hip_emu_drive MODEL OUT decode|ram|prompt|graph|overlap|sparse|verify".into());
+        return Err("usage: hip_emu_drive MODEL OUT decode|ram|reach|prompt|graph|overlap|sparse|verify".into());
     };
     let stream = GpuStream::new()?;
-    let cpu = NanoCpuModel::open(std::path::Path::new(model))?;
+    let mut cpu = NanoCpuModel::open(std::path::Path::new(model))?;
+    cpu.cfg.kv_format = kv_format()?;
     let mut warehouse = WarehouseConfig::vram_only();
     if mode == "overlap" {
         warehouse.ram_limit_bytes = 2 << 30;
         warehouse.cpu_copies = true;
     }
     // "ram" has 12 slots per layer for 32 experts, so most picks are misses.
-    let slots = if mode == "ram" { 48 } else { 80 };
-    if mode == "ram" {
+    // "reach" adds all other experts in pinned RAM, where the GPU finds them.
+    let few = mode == "ram" || mode == "reach";
+    let slots = if few { 48 } else { 80 };
+    if few {
         warehouse.ram_limit_bytes = 2 << 30;
+        warehouse.pinned_ram = mode == "reach";
     }
     let mut m = NanoFullModel::from_cpu(cpu, slots, 4200, warehouse, &stream)?;
     match mode.as_str() {
@@ -94,6 +103,9 @@ fn main() -> Result<(), String> {
             m.moe.configure_cpu_experts(CpuKernel::Avx2, 1, 40, true, false)?;
         }
         "graph" => m.enable_expert_graphs(&stream)?,
+        "reach" => {
+            m.moe.prompt_boundary(&stream)?;
+        }
         _ => {}
     }
     let mut out: Vec<f32> = Vec::new();
@@ -146,7 +158,7 @@ fn main() -> Result<(), String> {
         // Verify batches that keep a part, all and half of their tokens.
         let batches: [(&[u32], usize); 3] =
             [(&[9, 8, 7, 6], 2), (&[1, 2], 2), (&[100, 101, 102, 103, 104, 105], 3)];
-        let batches = if mode == "decode" || mode == "ram" { &batches[..] } else { &[] };
+        let batches = if mode == "decode" || few { &batches[..] } else { &[] };
         for &(tokens, keep) in batches {
             let mut plan = m.forward_verify(tokens, &stream)?;
             show("verify", &plan.logits);

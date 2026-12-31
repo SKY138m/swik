@@ -11,8 +11,6 @@ pub const MIB: u64 = 1 << 20;
 /// Average Mistral 5 Nano expert size used by the probe (2.09 MB, rounded up
 /// to a 4 KiB multiple so the same chunk works for direct I/O and PCIe copies).
 pub const EXPERT_AVG_BYTES: u64 = 2_093_056;
-/// Sum of all 14,336 expert tensors in the 34.05 GB IQ2_S file.
-pub const NANO_EXPERT_TOTAL_BYTES: u64 = 29_909_581_824;
 pub const NANO_EXPERT_COUNT: u64 = 14_336;
 pub const NANO_EXPERT_USED_PER_TOKEN: u64 = 10;
 
@@ -160,8 +158,8 @@ pub fn choose_cpu_config(configs: &[CpuConfig]) -> Option<CpuChoice> {
     })
 }
 
-/// RAM-expert budget: half of total RAM, capped by (available RAM - 4 GiB)
-/// and by the model's expert bytes.
+/// RAM-expert budget: available RAM minus 4 GiB, capped by the model's expert
+/// bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RamExpertsChoice {
     pub bytes: u64,
@@ -170,7 +168,6 @@ pub struct RamExpertsChoice {
 }
 
 pub fn choose_ram_experts(
-    total_ram_bytes: u64,
     available_ram_bytes: u64,
     expert_total_bytes: u64,
 ) -> RamExpertsChoice {
@@ -181,22 +178,18 @@ pub fn choose_ram_experts(
             reason: "model has no MoE experts".to_string(),
         };
     }
-    let half = total_ram_bytes / 2;
     let free_minus_4g = available_ram_bytes.saturating_sub(4 * GIB);
-    let bytes = half.min(free_minus_4g).min(expert_total_bytes);
-    let who = if bytes == expert_total_bytes && expert_total_bytes <= half {
+    let bytes = free_minus_4g.min(expert_total_bytes);
+    let who = if bytes == expert_total_bytes {
         "all experts"
-    } else if bytes == free_minus_4g && free_minus_4g < half {
-        "available RAM - 4 GiB"
     } else {
-        "half of total RAM"
+        "available RAM - 4 GiB"
     };
     RamExpertsChoice {
         bytes,
         gib: bytes as f64 / GIB as f64,
         reason: format!(
-            "min(half RAM {:.1} GiB, available-4GiB {:.1} GiB, experts {:.1} GiB) = {:.1} GiB ({who})",
-            half as f64 / GIB as f64,
+            "min(available-4GiB {:.1} GiB, experts {:.1} GiB) = {:.1} GiB ({who})",
             free_minus_4g as f64 / GIB as f64,
             expert_total_bytes as f64 / GIB as f64,
             bytes as f64 / GIB as f64
@@ -321,17 +314,16 @@ mod tests {
 
     #[test]
     fn ram_experts_uses_smallest_cap() {
-        let total = 30 * GIB;
         let available = 24 * GIB;
         let experts = 28 * GIB;
-        let c = choose_ram_experts(total, available, experts);
-        assert_eq!(c.bytes, 15 * GIB);
-        approx(c.gib, 15.0);
-        let c = choose_ram_experts(total, 12 * GIB, experts);
+        let c = choose_ram_experts(available, experts);
+        assert_eq!(c.bytes, 20 * GIB);
+        approx(c.gib, 20.0);
+        let c = choose_ram_experts(12 * GIB, experts);
         assert_eq!(c.bytes, 8 * GIB);
-        let c = choose_ram_experts(total, available, 4 * GIB);
+        let c = choose_ram_experts(available, 4 * GIB);
         assert_eq!(c.bytes, 4 * GIB);
-        let c = choose_ram_experts(total, available, 0);
+        let c = choose_ram_experts(available, 0);
         assert_eq!(c.bytes, 0);
     }
 
