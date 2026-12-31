@@ -247,18 +247,19 @@ pub fn compute_startup(
             )
         }
         None => {
-            let c = choose_ram_experts(
-                ram_available_bytes,
-                model.expert_total_bytes,
-            );
-            let suffix = if model.used_nano_default && model.path.is_none() {
-                " (Nano default expert total; no model file given)"
-            } else if !model.known {
-                " (model unreadable; Nano default expert total)"
+            if model.known {
+                let c = choose_ram_experts(ram_available_bytes, model.expert_total_bytes);
+                (c.bytes, c.reason)
             } else {
-                ""
-            };
-            (c.bytes, format!("{}{suffix}", c.reason))
+                let bytes = ram_available_bytes.saturating_sub(4 * GIB);
+                (
+                    bytes,
+                    format!(
+                        "model expert total unknown; available RAM - 4 GiB = {:.1} GiB",
+                        bytes as f64 / GIB as f64
+                    ),
+                )
+            }
         }
     };
 

@@ -81,6 +81,53 @@ smoke prompt used by the examples above.
 Generated files under `runs/` and `smoke/` are local and ignored by git. See
 [THIRD_PARTY.md](../../THIRD_PARTY.md) for llama.cpp and model notices.
 
+## Official Nano quant formats
+
+The runtime reads routed-expert geometry from the GGUF tensor table.  The
+probe no longer substitutes a fixed IQ2_S expert total when the model is
+absent or unreadable; the runtime's placement budget and expert map always use
+the file's expert tensor sizes.  The routed-expert GPU and CPU kernels support
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+
+The three official NemoChonk preview files in IQ2_S, IQ3_XXS and IQ3_S run
+through the normal `nano_run generate` and `eval-tokens` paths without a
+format switch.  `swik budget` read their GGUF expert totals directly (for
+example 29,909,581,824, 32,740,737,024 and 35,609,640,960 bytes) and all
+placement checks passed.  A minimal
+`nano_run generate --model PATH --prompt Hello --n-gen 2` completed for each
+file.
+
+When the RAM budget plus VRAM slot capacity cannot hold every expert, startup
+prints one line and continues, reading the missing experts from the model file
+on demand:
+
+```
+[warehouse] RAM+VRAM capacity 23.648 of 33.164 GiB of experts; 9.516 GiB will be read from SSD on demand
+```
+
+The example is the default 1,000-slot IQ3_S run; the exact values depend on
+the free RAM and slot count.
+
+### Logits against the CPU reference
+
+`nano_cpu` and `nano_run eval-tokens` evaluated the same 32-token sequence.
+The per-format routed-expert kernels and down-copy path are bitwise equal to
+the CPU implementation: `nano_cpu_expert_check random` reported 0 GPU or
+kernel mismatches over 967,680 f32 values for all six formats.  The full-model
+logits below still differ; the routed-expert kernels themselves are bitwise,
+and the remaining difference is consistent with the existing GPU arithmetic
+order and FP16 paths:
+
+| Format | Argmax equal | Max abs | Mean abs | Mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_S | 30/32 | 3.736 | 0.121 | 0.0291 |
+| IQ3_XXS | 32/32 | 3.781 | 0.098 | 0.0199 |
+| IQ3_S | 30/32 | 1.832 | 0.082 | 0.0119 |
+
+The IQ2_S baseline has the same kind of GPU/CPU spread (30/32 argmax equal;
+max abs 3.736), so the IQ3_XXS/IQ3_S results are not a new quant-kernel
+regression.  The full-model comparison is not a bitwise-answer claim.
+
 ## Task 17: Kernel fusion and HIP graphs
 
 Task 17's first cut found that the router was the largest GPU group, not the

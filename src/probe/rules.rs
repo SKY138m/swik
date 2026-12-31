@@ -11,8 +11,6 @@ pub const MIB: u64 = 1 << 20;
 /// Average Mistral 5 Nano expert size used by the probe (2.09 MB, rounded up
 /// to a 4 KiB multiple so the same chunk works for direct I/O and PCIe copies).
 pub const EXPERT_AVG_BYTES: u64 = 2_093_056;
-/// Sum of all 14,336 expert tensors in the 34.05 GB IQ2_S file.
-pub const NANO_EXPERT_TOTAL_BYTES: u64 = 29_909_581_824;
 pub const NANO_EXPERT_COUNT: u64 = 14_336;
 pub const NANO_EXPERT_USED_PER_TOKEN: u64 = 10;
 
