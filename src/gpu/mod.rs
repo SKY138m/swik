@@ -1550,6 +1550,90 @@ pub fn glimmer_gemm_x16(
     )
 }
 
+/// Weight type of [`glimmer_high_bits`], for the plan of a warmer.
+const IQ4_HIGH: u32 = 51;
+/// Tiles of 16 rows that [`GlimmerShortHead`] multiplies in full at most.
+const SHORT_TILES: usize = 1024;
+
+/// The high two bits of the codes of an interleaved IQ4_XS matrix of `n` rows and `k` columns.
+pub fn glimmer_high_bits(w: &DeviceBuf<u8>, n: usize, k: usize, stream: Option<&GpuStream>) -> Result<DeviceBuf<u8>, String> {
+    if n % 16 != 0 || k % 256 != 0 || w.len() != n * k / 256 * 136 {
+        return Err("glimmer_high_bits invalid matrix".into());
+    }
+    let mut high = DeviceBuf::<u8>::alloc(n * k / 256 * 72)?;
+    check_hip(
+        unsafe { ffi::my_hip_glimmer_high_bits(w.as_ptr(), high.as_mut_ptr(), n as i32, k as i32, stream_ptr(stream)) },
+        "glimmer_high_bits",
+    )?;
+    Ok(high)
+}
+
+/// Finds the best tokens of 16 vectors with the high bits of an output matrix, and
+/// multiplies only their rows in full.
+pub struct GlimmerShortHead {
+    best: DeviceBuf<f32>,
+    list: DeviceBuf<i32>,
+    y: DeviceBuf<f32>,
+}
+
+impl GlimmerShortHead {
+    /// Words that [`GlimmerStepIo`] needs for the list of tiles.
+    pub const WORDS: usize = SHORT_TILES;
+
+    pub fn new(n_vocab: usize) -> Result<Self, String> {
+        Ok(Self {
+            best: DeviceBuf::alloc(n_vocab)?,
+            list: DeviceBuf::alloc(1 + SHORT_TILES + n_vocab.div_ceil(16))?,
+            y: DeviceBuf::alloc(16 * SHORT_TILES * 16)?,
+        })
+    }
+
+    /// Logits of the best rows of the interleaved IQ4_XS matrix `w` (`n` rows, `k`
+    /// columns) for the first `rows` vectors.  The list of tiles goes to word `at`
+    /// of the results of `io`.  Returns 16 rows of [`Self::row_len`] logits;
+    /// [`GlimmerStepIo::short_token`] turns their columns into tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        x: &DeviceBuf<u8>,
+        w: &DeviceBuf<u8>,
+        high: &DeviceBuf<u8>,
+        [n, k]: [usize; 2],
+        rows: usize,
+        io: &GlimmerStepIo,
+        at: usize,
+        warmer: &mut GlimmerWarmer,
+        stream: Option<&GpuStream>,
+    ) -> Result<&DeviceBuf<f32>, String> {
+        if x.len() < k / 256 * X16_BYTES
+            || w.len() != n * k / 256 * 136
+            || high.len() != n * k / 256 * 72
+            || self.best.len() < n
+            || self.list.len() < 1 + SHORT_TILES + n / 16
+            || io.host.len() / 4 < io.out + at + SHORT_TILES
+        {
+            return Err("glimmer_short_head buffer size mismatch".into());
+        }
+        let plan = warmer.plan_launch(&mut [GemvPart { w: high, y: &mut self.best, ggml_type: IQ4_HIGH, n }])?;
+        let host_list = unsafe { (io.host.device_ptr()? as *mut i32).add(io.out + at) };
+        check_hip(
+            unsafe {
+                ffi::my_hip_glimmer_short_head(
+                    x.as_ptr() as *const _, w.as_ptr(), high.as_ptr(), n as i32, k as i32, rows as i32, self.best.as_mut_ptr(),
+                    self.list.as_mut_ptr(), host_list, self.y.as_mut_ptr(), warmer.state.as_mut_ptr() as *mut u64, plan[0].at,
+                    stream_ptr(stream),
+                )
+            },
+            "glimmer_short_head",
+        )?;
+        Ok(&self.y)
+    }
+
+    pub const fn row_len() -> usize {
+        SHORT_TILES * 16
+    }
+}
+
 /// All of attention between its weight products, for 16 tokens of a draft tree.
 /// `tree`: depths and masks; `None` for consecutive tokens that all see each other.
 /// `window`: `None` attends to everything, without RoPE.
@@ -1948,6 +2032,12 @@ impl GlimmerStepIo {
     pub fn tokens(&self, stream: &GpuStream) -> Result<[i32; 16], String> {
         stream.sync()?;
         Ok(unsafe { std::ptr::read_volatile(self.host.as_ptr() as *const [i32; 16]) })
+    }
+
+    /// The token of column `i` of the logits of [`GlimmerShortHead::record`], with
+    /// the list of tiles at the start of `list`.
+    pub fn short_token(list: &[u32], i: usize) -> usize {
+        list[i / 16] as usize * 16 + i % 16
     }
 
     /// Wait for the step on `stream` and return its results besides tokens.

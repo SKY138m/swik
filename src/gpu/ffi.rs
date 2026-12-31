@@ -335,6 +335,22 @@ unsafe extern "C" {
         progress: *mut u64,
         stream: *mut c_void,
     ) -> i32;
+    pub fn my_hip_glimmer_high_bits(w: *const u8, high: *mut u8, n: i32, k: i32, stream: *mut c_void) -> i32;
+    pub fn my_hip_glimmer_short_head(
+        x: *const c_void,
+        w: *const u8,
+        high: *const u8,
+        n: i32,
+        k: i32,
+        rows: i32,
+        best: *mut f32,
+        list: *mut i32,
+        host_list: *mut i32,
+        y: *mut f32,
+        progress: *mut u64,
+        at: u64,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn my_hip_glimmer_tree_attention(
         q: *const f32,
         k: *const f32,

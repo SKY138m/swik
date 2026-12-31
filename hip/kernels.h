@@ -334,6 +334,20 @@ int32_t my_hip_glimmer_gemm_x16(
     const void* x, const SwikGemvPart* parts, int32_t count, int32_t k, int32_t slices, uint64_t* progress, void* stream
 );
 
+/// The high two bits of the codes of an interleaved IQ4_XS matrix (n rows, k
+/// columns): 72 bytes for 136.
+int32_t my_hip_glimmer_high_bits(const uint8_t* w, uint8_t* high, int32_t n, int32_t k, void* stream);
+
+/// The best rows of an interleaved IQ4_XS matrix for each of the first `rows` of
+/// 16 vectors.  `high` (see above) finds tiles of 16 rows, at most 1024 in all;
+/// those are multiplied in full.  best: 16 * n / 16 floats.  list: 1025 + n / 16
+/// words.  host_list: 1024 words, the tiles.  y: 16 rows of 1024 * 16 floats, in
+/// the order of the tiles, and -FLT_MAX after the last one.
+int32_t my_hip_glimmer_short_head(
+    const void* x, const uint8_t* w, const uint8_t* high, int32_t n, int32_t k, int32_t rows, float* best, int32_t* list,
+    int32_t* host_list, float* y, uint64_t* progress, uint64_t at, void* stream
+);
+
 /// Between the weight products of attention, for 16 tokens of a draft tree: norms,
 /// RoPE, KV cache rows, attention and gate, into X16 blocks.  window 0: attend to
 /// everything, without RoPE.  head_dim is 128.  Null gate: none.  Null depths and

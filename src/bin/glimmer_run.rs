@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t_df = Instant::now();
         let df_gguf = GgufFile::open(dp)?;
         let df_model = DFlashModel::load(&df_gguf, &model, &stream)?;
-        let df_state = DFlashState::new(&df_model.cfg, model.cfg.n_vocab, max_seq)?;
+        let df_state = DFlashState::new(&df_model.cfg, max_seq)?;
         let tap_cap = chunk.max(16) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
         let taps = DeviceBuf::<f32>::alloc(tap_cap)?;
         eprintln!(

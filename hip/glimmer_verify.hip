@@ -28,7 +28,12 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-constexpr int row_bytes(int qt) { return il_row_bytes(qt); }
+template <typename F>
+__device__ __forceinline__ float over16(float v, F f) { // of the 16 lanes of a half wave
+    #pragma unroll
+    for (int d = 8; d > 0; d >>= 1) v = f(v, __shfl_xor(v, d));
+    return v;
+}
 
 // Blocks sb0 .. sb1 of the 16 rows at `w`.
 template <int QT>
@@ -128,6 +133,125 @@ __global__ __launch_bounds__(256) void glimmer_gemm_kernel(
     if (!used) return;
     #pragma unroll
     for (int e = 0; e < 8; ++e) p.y[static_cast<size_t>((lane >> 4) * 8 + e) * p.n + row] = acc[e];
+}
+
+// The best tokens of 16 vectors without reading all of an IQ4_XS output matrix:
+// the high two bits of its codes find the tiles of 16 tokens that matter, and
+// only those are multiplied in full.
+constexpr int kShortTiles = 1024;   // most tiles to multiply in full
+constexpr int kShortKeep  = 64;     // most tiles that one vector asks for
+
+// `list`: the number of tiles, the tiles, and for every tile whether it is there.
+__global__ __launch_bounds__(256) void glimmer_head_scan_kernel(
+    const X16* __restrict__ x, const uint8_t* __restrict__ high, float* __restrict__ best, int32_t* __restrict__ list,
+    int32_t tiles, int32_t k, uint64_t* progress, uint64_t at
+) {
+    __shared__ Luts none;
+    swik_prefetch::code<16>();
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, blocks = k >> 8;
+    if (t >= tiles) return;
+    const size_t tile_bytes = static_cast<size_t>(blocks) * 16 * il_row_bytes(SQ_IQ4_HIGH);
+    fp32x8_t acc = tile<SQ_IQ4_HIGH>(x, high + t * tile_bytes, 0, blocks, none);
+    if (threadIdx.x == 0) {
+        __hip_atomic_fetch_max(progress, at + (t + 8) * tile_bytes, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float v = over16(acc[e], [](float a, float b) { return fmaxf(a, b); });
+        if ((lane & 15) == 0) best[((lane >> 4) * 8 + e) * tiles + t] = v;
+    }
+    if (lane == 0) list[1 + kShortTiles + t] = 0;
+    if (lane == 0 && t == 0) list[0] = 0;
+}
+
+// One workgroup per vector: its kShortKeep best tiles join the list.
+__global__ __launch_bounds__(256) void glimmer_head_pick_kernel(
+    const float* __restrict__ best, int32_t* __restrict__ list, int32_t* __restrict__ host_list, int32_t tiles
+) {
+    constexpr int kBins = 1024;
+    __shared__ uint32_t s_bins[kBins];
+    __shared__ float s_max[8], s_sum[8];
+    swik_prefetch::code<16>();
+    const float* v = best + static_cast<size_t>(blockIdx.x) * tiles;
+    const int tid = threadIdx.x, wave = tid >> 5;
+    const auto scan = [&](auto f) __attribute__((always_inline)) {
+        for (int i = tid; i < tiles; i += 256 * 8) {
+            float a[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) a[j] = v[i + j * 256 < tiles ? i + j * 256 : tid];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) if (i + j * 256 < tiles) f(i + j * 256, a[j]);
+        }
+    };
+    float most = -FLT_MAX, sum = 0.0f;
+    scan([&](int, float a) __attribute__((always_inline)) { most = fmaxf(most, a); sum += a; });
+    most = wave_max(most);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor(sum, d);
+    for (int i = tid; i < kBins; i += 256) s_bins[i] = 0u;
+    if ((tid & 31) == 0) { s_max[wave] = most; s_sum[wave] = sum; }
+    lds_barrier();
+    sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) { most = fmaxf(most, s_max[w]); sum += s_sum[w]; }
+    // Bins from the mean to the best.
+    const float low = sum / static_cast<float>(tiles), step = kBins / fmaxf(most - low, 1e-6f);
+    const auto bin = [&](float a) __attribute__((always_inline)) { return min(kBins - 1, static_cast<int>((a - low) * step)); };
+    scan([&](int, float a) __attribute__((always_inline)) { if (a > low) atomicAdd(&s_bins[bin(a)], 1u); });
+    lds_barrier();
+    if (tid == 0) {
+        int b = kBins - 1;
+        uint32_t n = s_bins[b];
+        while (b > 0 && n + s_bins[b - 1] <= kShortKeep) n += s_bins[--b];
+        s_bins[0] = b;
+    }
+    lds_barrier();
+    const int from = static_cast<int>(s_bins[0]);
+    int32_t* listed = list + 1 + kShortTiles;
+    scan([&](int t, float a) __attribute__((always_inline)) {
+        if (a > low && bin(a) >= from && atomicExch(&listed[t], 1) == 0) {
+            const int i = atomicAdd(&list[0], 1);
+            if (i < kShortTiles) {
+                list[1 + i] = t;
+                host_list[i] = t;
+            }
+        }
+    });
+}
+
+// The listed tiles times the 16 vectors; `y` holds 16 rows of kShortTiles * 16.
+__global__ __launch_bounds__(256) void glimmer_head_rows_kernel(
+    const X16* __restrict__ x, const uint8_t* __restrict__ w, const int32_t* __restrict__ list, float* __restrict__ y, int32_t k
+) {
+    __shared__ Luts none;
+    swik_prefetch::code<16>();
+    const int i = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, blocks = k >> 8;
+    fp32x8_t acc;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = -FLT_MAX;
+    if (i < list[0]) {
+        const size_t tile_bytes = static_cast<size_t>(blocks) * 16 * il_row_bytes(SQ_IQ4_XS);
+        acc = tile<SQ_IQ4_XS>(x, w + list[1 + i] * tile_bytes, 0, blocks, none);
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) y[((lane >> 4) * 8 + e) * kShortTiles * 16 + i * 16 + (lane & 15)] = acc[e];
+}
+
+// The high two bits of the codes of interleaved IQ4_XS tiles of 16 rows and 256 columns.
+__global__ __launch_bounds__(256) void glimmer_high_bits_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ high, int32_t blocks) {
+    const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= blocks) return;
+    const uint8_t* src = w + static_cast<size_t>(b) * 16 * il_row_bytes(SQ_IQ4_XS);
+    uint8_t* dst = high + static_cast<size_t>(b) * 16 * il_row_bytes(SQ_IQ4_HIGH);
+    const auto pack = [](uint32_t a, uint32_t b) { return ((a >> 2) & 0x33333333u) | (b & 0xCCCCCCCCu); };
+    #pragma unroll
+    for (int v = 0; v < 2; ++v) {
+        const uint4 p = *reinterpret_cast<const uint4*>(src + 2 * v * 512 + lane * 16);
+        const uint4 q = *reinterpret_cast<const uint4*>(src + (2 * v + 1) * 512 + lane * 16);
+        *reinterpret_cast<uint4*>(dst + v * 512 + lane * 16) =
+            make_uint4(pack(p.x, p.y), pack(p.z, p.w), pack(q.x, q.y), pack(q.z, q.w));
+    }
+    reinterpret_cast<uint32_t*>(dst + 2 * 512)[lane] = reinterpret_cast<const uint32_t*>(src + 4 * 512)[lane];
 }
 
 // One wave per vector and block for each of the kernels below.
@@ -240,13 +364,6 @@ __device__ __forceinline__ void norm_rope(Row128& r, const float* weight, float 
             turn(r.v[i].z, r.v[i].w, col + 2);
         }
     }
-}
-
-template <typename F>
-__device__ __forceinline__ float over16(float v, F f) { // of the 16 lanes of a half wave
-    #pragma unroll
-    for (int d = 8; d > 0; d >>= 1) v = f(v, __shfl_xor(v, d));
-    return v;
 }
 
 constexpr int kSlices = 4;
@@ -629,6 +746,29 @@ extern "C" int32_t my_hip_glimmer_gemm_x16(
         glimmer_gemm_kernel, dim3(groups), dim3(256), 0, static_cast<hipStream_t>(stream),
         static_cast<const X16*>(x), a, k, slices, progress
     );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+extern "C" int32_t my_hip_glimmer_high_bits(const uint8_t* w, uint8_t* high, int32_t n, int32_t k, void* stream) {
+    if (n <= 0 || n % 16 != 0 || k <= 0 || k % 256 != 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    const int blocks = n / 16 * (k / 256);
+    hipLaunchKernelGGL(
+        glimmer_high_bits_kernel, dim3((blocks + 7) / 8), dim3(256), 0, static_cast<hipStream_t>(stream), w, high, blocks
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+extern "C" int32_t my_hip_glimmer_short_head(
+    const void* x, const uint8_t* w, const uint8_t* high, int32_t n, int32_t k, int32_t rows, float* best, int32_t* list,
+    int32_t* host_list, float* y, uint64_t* progress, uint64_t at, void* stream
+) {
+    if (n <= 0 || n % 16 != 0 || k <= 0 || k % 256 != 0 || rows < 1 || rows > 16) return static_cast<int32_t>(hipErrorInvalidValue);
+    const X16* v = static_cast<const X16*>(x);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int tiles = n / 16;
+    hipLaunchKernelGGL(glimmer_head_scan_kernel, dim3((tiles + 7) / 8), dim3(256), 0, s, v, high, best, list, tiles, k, progress, at);
+    hipLaunchKernelGGL(glimmer_head_pick_kernel, dim3(rows), dim3(256), 0, s, best, list, host_list, tiles);
+    hipLaunchKernelGGL(glimmer_head_rows_kernel, dim3(kShortTiles / 8), dim3(256), 0, s, v, w, list, y, k);
     return static_cast<int32_t>(hipGetLastError());
 }
 

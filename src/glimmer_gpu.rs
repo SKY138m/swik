@@ -7,6 +7,7 @@
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::gpu::{self, DeviceBuf, GpuGraphExec, GpuStream};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone)]
@@ -546,6 +547,8 @@ pub struct GlimmerGpuModel<'a> {
     pub tok_embd_dtype: GgmlType,
     pub output_norm: DeviceBuf<f32>,
     pub output_weight: GpuQuantMatrix,
+    /// The high bits of `output_weight`, for drafts.  They cost 0.35 GiB.
+    output_high: OnceLock<DeviceBuf<u8>>,
     pub layers: Vec<GlimmerLayerGpu>,
     pub has_interleaved: bool,
 }
@@ -648,9 +651,46 @@ impl<'a> GlimmerGpuModel<'a> {
             tok_embd_dtype,
             output_norm,
             output_weight,
+            output_high: OnceLock::new(),
             layers,
             has_interleaved: n_il > 0,
         })
+    }
+
+    /// Get ready to find the best tokens of draft trees without reading all of the
+    /// output matrix.  Only IQ4_XS has the bits for it; other types are read whole.
+    pub fn prepare_short_head(&self, stream: &GpuStream) -> Result<(), String> {
+        let o = &self.output_weight;
+        if o.is_interleaved && o.exec_type == GgmlType::IQ4XS.to_u32() && self.output_high.get().is_none() {
+            let high = gpu::glimmer_high_bits(&o.data, o.rows, o.cols, Some(stream))?;
+            stream.sync()?;
+            let _ = self.output_high.set(high);
+        }
+        Ok(())
+    }
+
+    /// The buffers of [`Self::record_short_head`], `None` without
+    /// [`Self::prepare_short_head`].  Not while a graph is recorded.
+    pub(crate) fn new_short_head(&self) -> Result<Option<gpu::GlimmerShortHead>, String> {
+        self.output_high.get().map(|_| gpu::GlimmerShortHead::new(self.output_weight.rows)).transpose()
+    }
+
+    /// Record the best rows of the output matrix for the first `rows` vectors of
+    /// `x`.  `None` without the buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_short_head<'b>(
+        &self,
+        x: &DeviceBuf<u8>,
+        rows: usize,
+        head: &'b mut Option<gpu::GlimmerShortHead>,
+        io: &gpu::GlimmerStepIo,
+        at: usize,
+        warmer: &mut gpu::GlimmerWarmer,
+        stream: &GpuStream,
+    ) -> Result<Option<&'b DeviceBuf<f32>>, String> {
+        let (Some(high), Some(head)) = (self.output_high.get(), head.as_mut()) else { return Ok(None) };
+        let o = &self.output_weight;
+        head.record(x, &o.data, high, [o.rows, o.cols], rows, io, at, warmer, Some(stream)).map(Some)
     }
 
     /// Compact accepted tree path KV slots `[pos_start + src_idx[k]] -> [pos_start + k]` across all layers.
@@ -1006,6 +1046,7 @@ impl<'a> GlimmerGpuModel<'a> {
         state: &mut GlimmerGpuRun<'_>,
         warmer: &mut gpu::GlimmerWarmer,
         mut taps_out: Option<(&mut DeviceBuf<f32>, &[usize])>,
+        all_logits: bool,
         stream: &GpuStream,
         run: &mut RunStep<'_, 's>,
     ) -> Result<(), String> {
@@ -1079,6 +1120,9 @@ impl<'a> GlimmerGpuModel<'a> {
                 }
             }
         }
+        if !all_logits {
+            return Ok(());
+        }
         run("lm_head", &[&self.output_weight], &mut || {
             gpu::glimmer_gemm_x16(&w.verify_x16, &mut [self.output_weight.part(&mut w.verify_logits)], n_embd, warmer, s)
         })
@@ -1105,7 +1149,7 @@ impl<'a> GlimmerGpuModel<'a> {
         let mut warmer = gpu::GlimmerWarmer::new(4 * self.cfg.n_layer + 1, 4)?;
         let mut by_step: BTreeMap<&str, (f64, usize, usize)> = BTreeMap::new();
         let mut by_type: BTreeMap<String, (f64, usize, usize)> = BTreeMap::new();
-        self.verify_steps(state, &mut warmer, None, stream, &mut |name, mats, step| {
+        self.verify_steps(state, &mut warmer, None, true, stream, &mut |name, mats, step| {
             stream.sync()?;
             e0.record(s)?;
             step()?;
@@ -1663,8 +1707,10 @@ impl<'a> GlimmerGpuModel<'a> {
         warmer.clear(stream)?;
         let io = match state.work.verify_io.take() {
             Some(io) => io,
-            None => gpu::GlimmerStepIo::new(16 * self.cfg.n_embd, 0)?,
+            None => gpu::GlimmerStepIo::new(16 * self.cfg.n_embd, gpu::GlimmerShortHead::WORDS)?,
         };
+        // Only checks of drafts come with taps, and they need no more than the best token.
+        state.work.short_head = if taps_out.is_some() { self.new_short_head()? } else { None };
         stream.begin_capture()?;
         let w = &mut *state.work;
         io.record_input(
@@ -1673,9 +1719,16 @@ impl<'a> GlimmerGpuModel<'a> {
             &mut w.x,
             Some(stream),
         )?;
-        self.verify_steps(state, &mut warmer, taps_out, stream, &mut |_, _, step| step())?;
+        let short = state.work.short_head.is_some();
+        self.verify_steps(state, &mut warmer, taps_out, !short, stream, &mut |_, _, step| step())?;
         let w = &mut *state.work;
-        io.record_argmax(&w.verify_logits, 16, self.cfg.n_vocab, Some(stream))?;
+        if short {
+            let y = self.record_short_head(&w.verify_x16, 16, &mut w.short_head, &io, 0, &mut warmer, stream)?;
+            io.record_argmax(y.ok_or("no high bits")?, 16, gpu::GlimmerShortHead::row_len(), Some(stream))?;
+        } else {
+            io.record_argmax(&w.verify_logits, 16, self.cfg.n_vocab, Some(stream))?;
+        }
+        w.verify_short = short;
         w.verify_graph = Some(stream.end_capture_instantiate()?);
         w.verify_warmer = Some(warmer);
         w.verify_io = Some(io);
@@ -1732,7 +1785,10 @@ impl<'a> GlimmerGpuModel<'a> {
             io.set_input(pos_start as i32, Some([&d, &masks]), &w.host_embd_tmp)?;
             graph.launch(stream)?;
             warmer.launch()?;
-            return Ok(io.tokens(stream)?[..m].iter().map(|&v| v as usize).collect());
+            let best = io.tokens(stream)?;
+            let list = io.results(stream)?;
+            let token = |v: i32| if w.verify_short { gpu::GlimmerStepIo::short_token(list, v as usize) } else { v as usize };
+            return Ok(best[..m].iter().map(|&v| token(v)).collect());
         }
 
         // Upload tree metadata for non-graph m < 16 path too
@@ -1981,6 +2037,8 @@ pub struct GlimmerGpuWorkspace {
     pub verify_x_sum16: DeviceBuf<f32>,
     pub verify_splitk: DeviceBuf<f32>,
     pub verify_logits: DeviceBuf<f32>,
+    short_head: Option<gpu::GlimmerShortHead>,
+    verify_short: bool,
     pub verify_ids: DeviceBuf<i32>,
     pub w_f16_scratch: DeviceBuf<u16>,
     pub x_f16_scratch: DeviceBuf<u16>,
@@ -2056,6 +2114,8 @@ impl GlimmerGpuWorkspace {
             verify_x_sum16: DeviceBuf::alloc(16 * (cfg.n_ff.max(cfg.n_embd) / 16).max(1))?,
             verify_splitk: DeviceBuf::alloc(8 * 16 * 8192)?,
             verify_logits: DeviceBuf::alloc(16 * cfg.n_vocab)?,
+            short_head: None,
+            verify_short: false,
             verify_ids: DeviceBuf::alloc(16)?,
             w_f16_scratch: DeviceBuf::alloc(if mb >= 2 { cfg.n_ff * cfg.n_embd } else { 1 })?,
             x_f16_scratch: DeviceBuf::alloc(if mb >= 2 { mb * cfg.n_ff } else { 1 })?,

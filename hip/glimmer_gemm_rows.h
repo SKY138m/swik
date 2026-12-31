@@ -17,6 +17,7 @@ typedef float   fp32x8_t __attribute__((ext_vector_type(8)));
 enum : int32_t {
     SQ_Q8_0 = 8, SQ_Q2_K = 10, SQ_Q3_K = 11, SQ_Q4_K = 12, SQ_IQ2_XXS = 16, SQ_IQ2_XS = 17, SQ_IQ3_XXS = 18,
     SQ_IQ3_S = 21, SQ_IQ2_S = 22, SQ_IQ4_XS = 23, SQ_Q2_0 = 42, SQ_RP2_IQ1 = 50,
+    SQ_IQ4_HIGH = 51, // IQ4_XS without the low two bits of every code
 };
 
 // 256 columns of 16 activation vectors, laid out as the lanes of a wave read
@@ -67,7 +68,7 @@ __host__ __device__ constexpr bool il_supports(int qt) {
     return qt == SQ_Q8_0 || qt == SQ_Q2_0 || qt == SQ_Q2_K || qt == SQ_Q3_K ||
            qt == SQ_Q4_K || qt == SQ_IQ2_XS || qt == SQ_IQ2_S ||
            qt == SQ_IQ3_XXS || qt == SQ_IQ3_S || qt == SQ_IQ4_XS ||
-           qt == SQ_IQ2_XXS || qt == SQ_RP2_IQ1;
+           qt == SQ_IQ2_XXS || qt == SQ_RP2_IQ1 || qt == SQ_IQ4_HIGH;
 }
 
 // 16-byte chunks per lane in one 16-row x 256-column tile.
@@ -85,6 +86,7 @@ __host__ __device__ constexpr int il_nv(int qt) {
         case SQ_IQ4_XS:  return 4;
         case SQ_IQ2_XXS: return 2;
         case SQ_RP2_IQ1: return 2;
+        case SQ_IQ4_HIGH: return 2;
         default:         return 0;
     }
 }
@@ -104,6 +106,7 @@ __host__ __device__ constexpr int il_side_words(int qt) {
         case SQ_IQ4_XS:  return 4;
         case SQ_IQ2_XXS: return 1;
         case SQ_RP2_IQ1: return 18;
+        case SQ_IQ4_HIGH: return 4;
         default:         return 0;
     }
 }
@@ -123,6 +126,7 @@ __host__ __device__ constexpr int il_row_bytes(int qt) {
         case SQ_IQ4_XS:  return 136;
         case SQ_IQ2_XXS: return 66;
         case SQ_RP2_IQ1: return 100;
+        case SQ_IQ4_HIGH: return 72;
         default:         return 0;
     }
 }
@@ -444,6 +448,25 @@ __device__ __forceinline__ void eval_block(const Block<QT>& b, const Luts& lut, 
             const uint32_t a = L[ib * 2], b = L[ib * 2 + 1];
             i32x8_t iacc = step_s(ib * 2, pair_u32_to_i8x8(iq4_values(a), iq4_values(b)), izero);
             iacc = step_s(ib * 2 + 1, pair_u32_to_i8x8(iq4_values(a >> 4), iq4_values(b >> 4)), iacc);
+            add_scaled(sum, iacc, ls);
+        }
+        finish(SF(0));
+    } else if constexpr (QT == SQ_IQ4_HIGH) {
+        // The mean value of the four codes that share their high bits.
+        constexpr uint32_t kValues = 0x4712E4B1u;
+        const uint32_t sh = S(1);
+        const uint32_t sl32 = SU(2);
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>(((sl32 >> (4 * ib)) & 15u) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+            const uint32_t v = L[ib];
+            i32x8_t iacc = izero;
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                iacc = step_s(ib * 2 + p, pair_u32_to_i8x8(
+                    __builtin_amdgcn_perm(0u, kValues, (v >> (4 * p)) & 0x03030303u),
+                    __builtin_amdgcn_perm(0u, kValues, (v >> (4 * p + 2)) & 0x03030303u)), iacc);
+            }
             add_scaled(sum, iacc, ls);
         }
         finish(SF(0));

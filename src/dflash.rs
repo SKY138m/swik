@@ -141,6 +141,7 @@ impl DFlashModel {
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let cfg = DFlashConfig::from_gguf(gguf)?;
+        target.prepare_short_head(stream)?;
         // The extra IQ-repack budget belongs to the target model. The draft keeps
         // its existing lossless RP2_IQ1 layout so its VRAM stays predictable.
         let mut no_extra_budget = 0usize;
@@ -271,6 +272,10 @@ impl DFlashModel {
         stream.sync()?;
         state.propose_graph = None;
         state.warmer.clear(stream)?;
+        state.short_head = target.new_short_head()?;
+        if state.short_head.is_none() && state.logits.is_none() {
+            state.logits = Some(DeviceBuf::alloc(m * self.n_vocab)?);
+        }
         stream.begin_capture()?;
         let st = &mut *state;
 
@@ -320,11 +325,19 @@ impl DFlashModel {
                 usize::from(next.is_none()), s,
             )?;
         }
-        let mut last = [target.output_weight.part(&mut st.logits), self.sel_hidden.part(&mut st.sel_gates)];
-        gpu::glimmer_gemm_x16(&st.x16, &mut last, h, &mut st.warmer, s)?;
         let (rows, rank) = (m - 1, self.cfg.selector_rank);
-        st.io.record_top16(&st.logits, rows, self.n_vocab, s)?;
+        gpu::glimmer_gemm_x16(&st.x16, &mut [self.sel_hidden.part(&mut st.sel_gates)], h, &mut st.warmer, s)?;
         st.io.record_copy(&st.sel_gates, rows * rank, rows * 32, s)?;
+        let list_at = rows * (32 + rank);
+        let short = target.record_short_head(&st.x16, rows, &mut st.short_head, &st.io, list_at, &mut st.warmer, stream)?;
+        st.short = short.is_some();
+        if let Some(y) = short {
+            st.io.record_top16(y, rows, gpu::GlimmerShortHead::row_len(), s)?;
+        } else {
+            let logits = st.logits.as_mut().ok_or("no logits")?;
+            gpu::glimmer_gemm_x16(&st.x16, &mut [target.output_weight.part(logits)], h, &mut st.warmer, s)?;
+            st.io.record_top16(logits, rows, self.n_vocab, s)?;
+        }
         state.propose_graph = Some(stream.end_capture_instantiate()?);
         state.propose_graph_key = key;
         Ok(())
@@ -348,8 +361,11 @@ impl DFlashModel {
         state.warmer.launch()?;
         let out = state.io.results(stream)?;
         let n = (self.cfg.block_size - 1) * 16;
+        let list_at = 2 * n + (self.cfg.block_size - 1) * self.cfg.selector_rank;
+        let list = &out[list_at..];
+        let token = |v: u32| if state.short { gpu::GlimmerStepIo::short_token(list, v as usize) as i32 } else { v as i32 };
         let floats = |r: &[u32]| r.iter().map(|&v| f32::from_bits(v)).collect::<Vec<_>>();
-        Ok((out[..n].iter().map(|&v| v as i32).collect(), floats(&out[n..2 * n]), floats(&out[2 * n..])))
+        Ok((out[..n].iter().map(|&v| token(v)).collect(), floats(&out[n..2 * n]), floats(&out[2 * n..list_at])))
     }
 
     pub fn propose(
@@ -539,7 +555,10 @@ pub struct DFlashState {
     pub ffn_up: DeviceBuf<f32>,
     /// The input of the next weight product.
     pub x16: DeviceBuf<u8>,
-    pub logits: DeviceBuf<f32>,
+    /// Without the high bits of the output matrix, its whole product.
+    logits: Option<DeviceBuf<f32>>,
+    short_head: Option<gpu::GlimmerShortHead>,
+    short: bool,
     pub sel_gates: DeviceBuf<f32>,
     pub propose_pos: DeviceBuf<i32>,
     pub propose_graph: Option<GpuGraphExec>,
@@ -552,7 +571,7 @@ pub struct DFlashState {
 }
 
 impl DFlashState {
-    pub fn new(cfg: &DFlashConfig, n_vocab: usize, max_seq_len: usize) -> Result<Self, String> {
+    pub fn new(cfg: &DFlashConfig, max_seq_len: usize) -> Result<Self, String> {
         let m = cfg.block_size; // 16
         let h = cfg.n_embd;
         let q_dim = cfg.n_head * cfg.head_dim;
@@ -582,12 +601,14 @@ impl DFlashState {
             ffn_gate: DeviceBuf::alloc(m * cfg.n_ff)?,
             ffn_up: DeviceBuf::alloc(m * cfg.n_ff)?,
             x16: DeviceBuf::alloc(tap_dim.max(cfg.n_ff).max(q_dim) / 256 * gpu::X16_BYTES)?,
-            logits: DeviceBuf::alloc(m * n_vocab)?,
+            logits: None,
+            short_head: None,
+            short: false,
             sel_gates: DeviceBuf::alloc(m * cfg.selector_rank)?,
             propose_pos: DeviceBuf::alloc(1)?,
             propose_graph: None,
-            warmer: gpu::GlimmerWarmer::new(6 * cfg.n_layer + 1, 4)?,
-            io: gpu::GlimmerStepIo::new(h, (m - 1) * (32 + cfg.selector_rank))?,
+            warmer: gpu::GlimmerWarmer::new(6 * cfg.n_layer + 2, 4)?,
+            io: gpu::GlimmerStepIo::new(h, (m - 1) * (32 + cfg.selector_rank) + gpu::GlimmerShortHead::WORDS)?,
             unplanned: gpu::GlimmerWarmer::new(cfg.n_layer + 1, 1)?,
             propose_graph_key: (0, 0),
             k_caches,
