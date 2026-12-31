@@ -1657,14 +1657,14 @@ unsafe extern "C" {
         board: *mut c_void,
         late: *mut u32,
         ids: *const u32,
-        scratch: u64,
         scratch_stride: u64,
-        scratch_slots: i32,
         items: i32,
         pass: u32,
         n_layers: i32,
         tables: *const *const u64,
         shapes: *const u32,
+        scratch_bases: *const u64,
+        scratch_slots: *const i32,
         stream: *mut c_void,
     ) -> i32;
 

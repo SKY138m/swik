@@ -179,7 +179,6 @@ pub fn run(opts: &RunOptions) -> Result<ProbeOutcome, String> {
         skipped.push("model has no MoE experts: expert measurements skipped".to_string());
     }
     let ram_budget_pre = rules::choose_ram_experts(
-        ram_info.total_bytes,
         ram_info.available_bytes,
         model_info.expert_total_bytes,
     );
@@ -534,7 +533,6 @@ pub fn run(opts: &RunOptions) -> Result<ProbeOutcome, String> {
         pcie_group.as_ref(),
         &model_info,
         &cpu_info,
-        ram_info.total_bytes,
         ram_info.available_bytes,
         &opts.overrides,
         all_in_vram,

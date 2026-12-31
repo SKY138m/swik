@@ -334,6 +334,19 @@ pub fn memcpy_d2d<T: GpuScalar>(
     )
 }
 
+/// Copy raw device memory on `stream` (or synchronously when it is `None`).
+pub fn memcpy_d2d_async(
+    dst_dev: *mut c_void,
+    src_dev: *const c_void,
+    bytes: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_memcpy_d2d(dst_dev, src_dev, bytes, stream_ptr(stream)) },
+        "memcpy_d2d",
+    )
+}
+
 pub fn memcpy_d2h_async(
     dst_host: *mut c_void,
     src_dev: *const c_void,
@@ -446,6 +459,11 @@ impl GpuStream {
 
     pub fn sync(&self) -> Result<(), String> {
         check_hip(unsafe { ffi::my_hip_stream_sync(self.raw) }, "stream_sync")
+    }
+
+    /// Wait for all streams on the current device.
+    pub fn sync_all() -> Result<(), String> {
+        check_hip(unsafe { ffi::my_hip_stream_sync(ptr::null_mut()) }, "device_sync")
     }
 
     pub fn begin_capture(&self) -> Result<(), String> {

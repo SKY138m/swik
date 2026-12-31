@@ -1,7 +1,8 @@
 //! Routed experts that the GPU groups and fetches itself, without the host.
 
 use super::{
-    DeviceBuf, ExpertMatrix, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip, ffi,
+    DeviceBuf, ExpertMatrix, GpuEvent, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip,
+    ffi,
 };
 use std::ffi::c_void;
 use std::ptr;
@@ -58,6 +59,8 @@ pub struct PassFetch {
     /// the copies did not run.
     passes: u32,
     lost: u32,
+    /// Whether the last pass set `late`, leaving its scratch incomplete.
+    last_lost: bool,
 }
 
 /// How the kernels of one layer talk to [`PassFetch`].
@@ -90,6 +93,7 @@ impl PassFetch {
             pass: 0,
             passes: 0,
             lost: 0,
+            last_lost: false,
         };
         new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
         let board = new.board.device_ptr_mut();
@@ -112,16 +116,43 @@ impl PassFetch {
     }
 
     /// Launch the copies of the next pass, before the pass itself.  `ids` is
-    /// where the router leaves the picks of the layer that runs.  False if the
-    /// pass does not fit.
+    /// where the router leaves the picks of the layer that runs.  They start
+    /// after `after`.  False if the pass does not fit.
     pub fn launch(
         &mut self,
         ids: &DeviceBuf<u32>,
         items: usize,
         homes: &[Option<ExpertHomes>],
-        scratch: ScratchSlots,
+        scratch: &[ScratchSlots],
+        after: Option<&GpuEvent>,
     ) -> Result<bool, String> {
-        if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.count == 0 {
+        if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.len() != homes.len() {
+            return Ok(false);
+        }
+        let mut stride = 0usize;
+        let mut bases = Vec::with_capacity(homes.len());
+        let mut counts = Vec::with_capacity(homes.len());
+        for (home, slots) in homes.iter().zip(scratch) {
+            if home.is_some() {
+                if slots.count == 0 || slots.base == 0 {
+                    return Ok(false);
+                }
+                if slots.count > PLAN_COPIES {
+                    return Err("expert fetch: too many scratch slots".into());
+                }
+                if stride == 0 {
+                    stride = slots.stride;
+                } else if slots.stride != stride {
+                    return Err("expert fetch: scratch strides differ between layers".into());
+                }
+                bases.push(slots.base);
+                counts.push(small(slots.count, "scratch slots")?);
+            } else {
+                bases.push(0);
+                counts.push(0);
+            }
+        }
+        if stride == 0 {
             return Ok(false);
         }
         let late = self.late.device_ptr()? as *mut u32;
@@ -134,20 +165,23 @@ impl PassFetch {
                 *to = small(from, "expert bytes")? as u32;
             }
         }
+        if let Some(event) = after {
+            event.wait_on_stream(&self.stream)?;
+        }
         check_hip(
             unsafe {
                 ffi::my_hip_nano_pass_fetch(
                     self.board.device_ptr_mut(),
                     late,
                     ids.as_ptr(),
-                    scratch.base,
-                    scratch.stride as u64,
-                    small(scratch.count.min(PLAN_COPIES), "scratch slots")?,
+                    stride as u64,
                     small(items, "items")?,
                     self.pass,
                     small(homes.len(), "layers")?,
                     tables.as_ptr(),
                     shapes.as_ptr(),
+                    bases.as_ptr(),
+                    counts.as_ptr(),
                     self.stream.as_ptr(),
                 )
             },
@@ -174,6 +208,7 @@ impl PassFetch {
     pub fn end_pass(&mut self) -> Result<bool, String> {
         self.passes += 1;
         let lost = self.take_late();
+        self.last_lost = lost;
         if lost || self.pass % FETCH_SYNC == 0 {
             self.stream.sync()?;
         }
@@ -185,6 +220,11 @@ impl PassFetch {
             self.lost += 1;
         }
         Ok(self.lost < 8 || self.lost * 16 < self.passes)
+    }
+
+    /// Did the last pass set `late`, leaving its scratch incomplete?
+    pub fn lost_this_pass(&self) -> bool {
+        self.last_lost
     }
 }
 

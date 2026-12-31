@@ -1731,7 +1731,8 @@ int32_t my_hip_nano_expert_batch(
 int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
-    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale, void* stream
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
+    void* stream
 );
 
 /// Copy one matrix of the plan's host-resident experts into its scratch slots: the
@@ -1755,10 +1756,12 @@ int32_t my_hip_nano_expert_planned(
 /// gets 1 if that takes too long.
 /// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
 /// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
+/// `scratch_bases[l]` and `scratch_slots[l]` give the scratch region of layer l.
 int32_t my_hip_nano_pass_fetch(
-    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
-    int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
-    const uint64_t* const* tables, const uint32_t* shapes, void* stream
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
+    int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes,
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
 );
 
 /// With `seen`: wait for the first word of `board`, then set `seen`.  Without:

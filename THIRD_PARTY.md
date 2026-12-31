@@ -86,6 +86,10 @@ SOFTWARE.
   → `matmul_quant_wmma16_i8_il_fused_kernel` in `hip/quant_wmma16.hip` and the
   QKVG / gate+up dispatch in `src/glimmer_gpu.rs`. Independently implemented;
   no Strata source was copied.
+- Design of ordering promotion copies before the next decode round with an event
+  (`ev_promo`, `promo_pending` in `engine/src/nemochonk/ncx/ncx_main.cu`) →
+  `promoted` in `src/nano_moe/run.rs`. Independently implemented; no Strata
+  source was copied.
 
 ```text
 MIT License

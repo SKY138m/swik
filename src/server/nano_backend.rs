@@ -443,8 +443,7 @@ fn build_warehouse_config(
     let cache = load_cache(&default_cache_path()).0;
     let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
     let ram_info = crate::probe::system::ram_info();
-    let (ram_low_water_bytes, ram_target_bytes) =
-        default_ram_pressure_thresholds(ram_info.total_bytes);
+    let (ram_low_water_bytes, ram_target_bytes) = default_ram_pressure_thresholds();
 
     let pinned_ram = cfg
         .pinned_ram
@@ -457,17 +456,10 @@ fn build_warehouse_config(
         Some(gib) => (gib * GIB as f64).round() as u64,
         None => {
             let layout = NanoLayout::from_gguf(&cpu.gguf)?;
-            let mut limit = default_ram_expert_limit(
-                ram_info.total_bytes,
+            default_ram_expert_limit(
                 ram_info.available_bytes,
                 layout.expert_total_bytes,
-            );
-            if let Some(s) = startup {
-                if s.ram_experts_bytes > 0 {
-                    limit = limit.min(s.ram_experts_bytes);
-                }
-            }
-            limit
+            )
         }
     };
 

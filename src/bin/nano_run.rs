@@ -94,8 +94,8 @@ fn parse_f64_opt(args: &[String], name: &str) -> Result<Option<f64>, String> {
 
 /// Build the warehouse configuration from the CLI options and the PC probe
 /// cache.  Pinned RAM is opt-in through the measured startup decision; direct
-/// I/O defaults to on.  The RAM limit defaults to the budget rule
-/// (bounded by the value stored by `swik probe`).
+/// I/O defaults to on.  The RAM limit defaults to the current budget rule,
+/// which leaves 4 GiB of available RAM free.
 fn warehouse_config(
     args: &[String],
     cpu: &NanoCpuModel,
@@ -104,8 +104,7 @@ fn warehouse_config(
     let cache = load_cache(&default_cache_path()).0;
     let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
     let ram_info = swik::probe::system::ram_info();
-    let (ram_low_water_bytes, ram_target_bytes) =
-        default_ram_pressure_thresholds(ram_info.total_bytes);
+    let (ram_low_water_bytes, ram_target_bytes) = default_ram_pressure_thresholds();
     if has_flag(args, "--pinned-ram") && has_flag(args, "--no-pinned-ram") {
         return Err("give only one of --pinned-ram and --no-pinned-ram".into());
     }
@@ -131,17 +130,10 @@ fn warehouse_config(
         Some(gib) => (gib * GIB as f64).round() as u64,
         None => {
             let layout = swik::nano::layout::NanoLayout::from_gguf(&cpu.gguf)?;
-            let mut limit = default_ram_expert_limit(
-                ram_info.total_bytes,
+            default_ram_expert_limit(
                 ram_info.available_bytes,
                 layout.expert_total_bytes,
-            );
-            if let Some(s) = startup {
-                if s.ram_experts_bytes > 0 {
-                    limit = limit.min(s.ram_experts_bytes);
-                }
-            }
-            limit
+            )
         }
     };
     let replace = match get_opt(args, "--replace")? {

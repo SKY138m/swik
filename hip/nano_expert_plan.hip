@@ -144,19 +144,19 @@ __global__ void __launch_bounds__(kFetchBlock) nano_expert_fetch_kernel(const Fe
 // the expert kernels wait for them.
 struct PassLayer {
     const uint64_t* table;    // null: no routed experts
+    uint64_t        scratch;  // region of this layer's missed experts
     uint32_t units[2];        // of the up and the down matrix, 16 bytes each
     uint32_t offset[2];       // in VRAM slots
     uint32_t host_offset[2];
+    int32_t         scratch_slots;
 };
 struct PassFetchArgs {
     FetchBoard*     board;
     uint32_t*       late;     // host-visible, gets 1 when a wait gives up
     const uint32_t* ids;      // of the layer that runs, [items]
-    uint64_t        scratch;
     uint64_t        scratch_stride;
     uint32_t        pass;
     int32_t         items;
-    int32_t         scratch_slots;
     PassLayer       layer[kBoardLayers];
 };
 static_assert(sizeof(PassFetchArgs) <= 4096, "kernel arguments are limited to 4 KB");
@@ -197,7 +197,8 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
         if (i == 0) {
             int n = 0;
             for (int j = 0; j < a.items; ++j) {
-                if (s_miss[j] != 0 && n < a.scratch_slots) s_src[n++] = s_miss[j] & ~static_cast<uint64_t>(1);
+                if (s_miss[j] != 0 && n < layer.scratch_slots)
+                    s_src[n++] = s_miss[j] & ~static_cast<uint64_t>(1);
             }
             s_copies = n;
         }
@@ -214,7 +215,7 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
                 const uint64_t at = static_cast<uint64_t>(unit) * 16;
                 const uint4 v = *reinterpret_cast<const uint4*>(s_src[job] + layer.host_offset[part] + at);
                 *reinterpret_cast<uint4*>(
-                    a.scratch + a.scratch_stride * job + layer.offset[part] + at) = v;
+                    layer.scratch + a.scratch_stride * job + layer.offset[part] + at) = v;
             }
             board_release();
             expert_barrier();
@@ -251,21 +252,33 @@ int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream) {
 }
 
 int32_t my_hip_nano_pass_fetch(
-    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
-    int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
-    const uint64_t* const* tables, const uint32_t* shapes, void* stream
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
+    int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes,
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
 ) {
-    if (board == nullptr || late == nullptr || ids == nullptr || scratch == 0 || scratch_slots <= 0 ||
-        scratch_slots > kPlanCopies || items <= 0 || items > kFetchBlock || n_layers <= 0 ||
-        n_layers > kBoardLayers || tables == nullptr || shapes == nullptr) {
+    if (board == nullptr || late == nullptr || ids == nullptr || scratch_stride == 0 || items <= 0 ||
+        items > kFetchBlock || n_layers <= 0 ||
+        n_layers > kBoardLayers || tables == nullptr || shapes == nullptr ||
+        scratch_bases == nullptr || scratch_slots == nullptr) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    PassFetchArgs a = {static_cast<FetchBoard*>(board), late, ids, scratch, scratch_stride, pass, items,
-                       scratch_slots, {}};
+    PassFetchArgs a{};
+    a.board = static_cast<FetchBoard*>(board);
+    a.late = late;
+    a.ids = ids;
+    a.scratch_stride = scratch_stride;
+    a.pass = pass;
+    a.items = items;
     for (int32_t l = 0; l < n_layers; ++l) {
         const uint32_t* s = shapes + 4 * l;
         // Both layouts pad the matrices to 16 bytes.
-        a.layer[l] = {tables[l], {(s[0] + 15) / 16, (s[1] + 15) / 16}, {0, s[2]}, {0, s[3]}};
+        a.layer[l] = {tables[l], scratch_bases[l], {(s[0] + 15) / 16, (s[1] + 15) / 16},
+                      {0, s[2]}, {0, s[3]}, scratch_slots[l]};
+        if (tables[l] != nullptr &&
+            (scratch_bases[l] == 0 || scratch_slots[l] <= 0 || scratch_slots[l] > kPlanCopies)) {
+            return static_cast<int32_t>(hipErrorInvalidValue);
+        }
     }
     SWIK_LAUNCH_APART(nano_pass_fetch_kernel, dim3(kFetchGroups), dim3(kFetchBlock),
                       static_cast<hipStream_t>(stream), a);
@@ -275,16 +288,29 @@ int32_t my_hip_nano_pass_fetch(
 int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
-    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale, void* stream
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
+    void* stream
 ) {
     if (ids == nullptr || probs == nullptr || table == nullptr || weights == nullptr ||
         plan == nullptr || tokens <= 0 || used <= 0 || tokens * used > kPlanItems ||
         scratch_slots < 0 || scratch_slots > kPlanCopies || (scratch_slots > 0 && scratch == 0)) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    const PlanArgs a = {ids, probs, table, weights, static_cast<ExpertPlan*>(plan), scratch,
-                        scratch_stride, down_offset, host_down_offset, tokens, used, scratch_slots,
-                        norm, scale};
+    PlanArgs a{};
+    a.ids = ids;
+    a.probs = probs;
+    a.table = table;
+    a.weights = weights;
+    a.plan = static_cast<ExpertPlan*>(plan);
+    a.scratch = scratch;
+    a.scratch_stride = scratch_stride;
+    a.down_offset = down_offset;
+    a.host_down_offset = host_down_offset;
+    a.tokens = tokens;
+    a.used = used;
+    a.scratch_slots = scratch_slots;
+    a.norm = norm;
+    a.scale = scale;
     hipLaunchKernelGGL(nano_expert_plan_kernel, dim3(1), dim3(kPlanItems), 0,
                        static_cast<hipStream_t>(stream), a);
     return static_cast<int32_t>(hipGetLastError());

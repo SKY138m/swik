@@ -31,7 +31,7 @@ Options:
   --available-ram-gib <GiB>   Assume this much currently available RAM
   --vram-reserve <MiB>        Headroom kept free (default: 900 = 500 desktop + 400 driver)
   --ram-experts <GiB>         Override the RAM expert cap (default: min(
-                              half RAM, available-4GiB, expert total))
+                              available-4GiB, expert total))
   --ctx <n|32k|262k|1m>       Context length in tokens (default: 32768)
   --kv <f16|fp8>              KV storage format (default: f16)
   --expert-map <path>         Write all (layer, expert) file offsets as TSV
