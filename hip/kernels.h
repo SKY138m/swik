@@ -1732,8 +1732,7 @@ int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
-    const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, int32_t layer,
-    uint32_t* promo_late, void* stream
+    void* stream
 );
 
 /// Copy one matrix of the plan's host-resident experts into its scratch slots: the
@@ -1762,12 +1761,8 @@ int32_t my_hip_nano_pass_fetch(
     void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
-    const uint64_t* scratch_bases, const int32_t* scratch_slots,
-    const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, void* stream
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
 );
-
-/// Mark the layers in `mask` as having their promotion copies done.
-int32_t my_hip_nano_promo_ready(uint32_t* ready, uint64_t mask, uint32_t epoch, void* stream);
 
 /// With `seen`: wait for the first word of `board`, then set `seen`.  Without:
 /// write that word.

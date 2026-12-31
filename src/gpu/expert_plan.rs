@@ -1,7 +1,8 @@
 //! Routed experts that the GPU groups and fetches itself, without the host.
 
 use super::{
-    DeviceBuf, ExpertMatrix, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip, ffi,
+    DeviceBuf, ExpertMatrix, GpuEvent, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip,
+    ffi,
 };
 use std::ffi::c_void;
 use std::ptr;
@@ -13,44 +14,6 @@ const PLAN_BYTES: usize = 8192;
 pub const PLAN_ITEMS: usize = 320;
 /// Most scratch slots of one plan.
 pub const PLAN_COPIES: usize = 64;
-/// Promotion flags, one per model layer.
-pub const PROMO_LAYERS: usize = 64;
-
-/// Promotion copies that the pass must wait for, per layer.  `ready[l]` reaches
-/// `epoch` after layer `l`'s copies and table updates finish; `mask` selects
-/// the layers that have such copies.
-#[derive(Clone, Copy)]
-pub struct PromoOrder {
-    pub ready: *const u32,
-    /// Host-visible flag the plan kernel raises if a promotion wait times out.
-    pub late: *mut u32,
-    pub epoch: u32,
-    pub mask: u64,
-}
-
-impl PromoOrder {
-    /// No layer has pending promotions.
-    pub const fn none() -> Self {
-        Self { ready: ptr::null(), late: ptr::null_mut(), epoch: 0, mask: 0 }
-    }
-}
-
-/// Signal that the promotion copies of the layers in `mask` are complete.  The
-/// caller queues this on the stream that issued those copies.
-pub fn set_promo_ready(
-    ready: *mut u32,
-    mask: u64,
-    epoch: u32,
-    stream: &GpuStream,
-) -> Result<(), String> {
-    if ready.is_null() || mask == 0 {
-        return Err("promotion flags are missing".into());
-    }
-    check_hip(
-        unsafe { ffi::my_hip_nano_promo_ready(ready, mask, epoch, stream.as_ptr()) },
-        "nano_promo_ready",
-    )
-}
 
 /// Where the experts of a layer are.
 #[derive(Clone, Copy)]
@@ -153,21 +116,18 @@ impl PassFetch {
     }
 
     /// Launch the copies of the next pass, before the pass itself.  `ids` is
-    /// where the router leaves the picks of the layer that runs.  False if the
-    /// pass does not fit.
+    /// where the router leaves the picks of the layer that runs.  They start
+    /// after `after`.  False if the pass does not fit.
     pub fn launch(
         &mut self,
         ids: &DeviceBuf<u32>,
         items: usize,
         homes: &[Option<ExpertHomes>],
         scratch: &[ScratchSlots],
-        promo: PromoOrder,
+        after: Option<&GpuEvent>,
     ) -> Result<bool, String> {
         if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.len() != homes.len() {
             return Ok(false);
-        }
-        if promo.mask != 0 && promo.ready.is_null() {
-            return Err("expert fetch: pending promotions have no ready flags".into());
         }
         let mut stride = 0usize;
         let mut bases = Vec::with_capacity(homes.len());
@@ -205,6 +165,9 @@ impl PassFetch {
                 *to = small(from, "expert bytes")? as u32;
             }
         }
+        if let Some(event) = after {
+            event.wait_on_stream(&self.stream)?;
+        }
         check_hip(
             unsafe {
                 ffi::my_hip_nano_pass_fetch(
@@ -219,9 +182,6 @@ impl PassFetch {
                     shapes.as_ptr(),
                     bases.as_ptr(),
                     counts.as_ptr(),
-                    promo.ready,
-                    promo.mask,
-                    promo.epoch,
                     self.stream.as_ptr(),
                 )
             },
@@ -297,18 +257,11 @@ impl ExpertPlan {
         norm: bool,
         scale: f32,
         marks: Option<FetchMarks>,
-        promo: PromoOrder,
-        layer: usize,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let items = tokens * used;
         if items == 0 || items > PLAN_ITEMS || ids.len() < items || probs.len() < items {
             return Err(format!("expert plan: {tokens} tokens with {used} experts"));
-        }
-        if layer >= PROMO_LAYERS
-            || (promo.mask != 0 && (promo.ready.is_null() || promo.late.is_null()))
-        {
-            return Err("expert plan: invalid promotion wait".into());
         }
         let mut buf = DeviceBuf::<u8>::alloc(PLAN_BYTES)?;
         let mut weights = DeviceBuf::<f32>::alloc(items)?;
@@ -329,11 +282,6 @@ impl ExpertPlan {
                     small(used, "used")?,
                     norm as i32,
                     scale,
-                    promo.ready,
-                    promo.mask,
-                    promo.epoch,
-                    layer as i32,
-                    promo.late,
                     stream.as_ptr(),
                 )
             },

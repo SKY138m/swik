@@ -31,11 +31,6 @@ struct PlanArgs {
     int32_t         scratch_slots;
     int32_t         norm;
     float           scale;
-    const uint32_t* promo_ready;
-    uint64_t        promo_mask;
-    uint32_t        promo_epoch;
-    uint32_t*       promo_late;
-    int32_t         layer;
 };
 
 // Thread i handles pick i.
@@ -45,12 +40,6 @@ __global__ void __launch_bounds__(kPlanItems) nano_expert_plan_kernel(const Plan
     __shared__ uint32_t s_count[kPlanItems]; // picks of the expert, at its first pick
     const int i = threadIdx.x, n = a.tokens * a.used;
     if (i < n) s_id[i] = a.ids[i];
-    if (i == 0 && ((a.promo_mask >> a.layer) & 1ull) != 0) {
-        if (!promo_wait(&a.promo_ready[a.layer], a.promo_epoch, nullptr, 0, kPromoPolls) &&
-            a.promo_late != nullptr) {
-            __hip_atomic_store(a.promo_late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
-    }
     expert_barrier();
 
     int leader = i, before = 0;
@@ -168,9 +157,6 @@ struct PassFetchArgs {
     uint64_t        scratch_stride;
     uint32_t        pass;
     int32_t         items;
-    const uint32_t* promo_ready;
-    uint64_t        promo_mask;
-    uint32_t        promo_epoch;
     PassLayer       layer[kBoardLayers];
 };
 static_assert(sizeof(PassFetchArgs) <= 4096, "kernel arguments are limited to 4 KB");
@@ -187,14 +173,8 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
         if (i == 0) {
             const bool there = board_wait(&a.board->picked[l], a.pass, &a.board->lost,
                                           a.pass * kFetchGroups, kFetchPolls);
-            const bool promos =
-                ((a.promo_mask >> l) & 1ull) == 0 ||
-                promo_wait(&a.promo_ready[l], a.promo_epoch, &a.board->promo_lost, a.pass,
-                           kPromoPolls);
-            if (!there || !promos) {
-                __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-            s_copies = (there && promos) ? 0 : -1;
+            if (!there) __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            s_copies = there ? 0 : -1;
         }
         expert_barrier();
         if (s_copies < 0) return;
@@ -275,14 +255,12 @@ int32_t my_hip_nano_pass_fetch(
     void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
-    const uint64_t* scratch_bases, const int32_t* scratch_slots,
-    const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, void* stream
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
 ) {
     if (board == nullptr || late == nullptr || ids == nullptr || scratch_stride == 0 || items <= 0 ||
         items > kFetchBlock || n_layers <= 0 ||
         n_layers > kBoardLayers || tables == nullptr || shapes == nullptr ||
-        scratch_bases == nullptr || scratch_slots == nullptr ||
-        (promo_mask != 0 && promo_ready == nullptr)) {
+        scratch_bases == nullptr || scratch_slots == nullptr) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     PassFetchArgs a{};
@@ -292,9 +270,6 @@ int32_t my_hip_nano_pass_fetch(
     a.scratch_stride = scratch_stride;
     a.pass = pass;
     a.items = items;
-    a.promo_ready = promo_ready;
-    a.promo_mask = promo_mask;
-    a.promo_epoch = promo_epoch;
     for (int32_t l = 0; l < n_layers; ++l) {
         const uint32_t* s = shapes + 4 * l;
         // Both layouts pad the matrices to 16 bytes.
@@ -314,14 +289,11 @@ int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
-    const uint32_t* promo_ready, uint64_t promo_mask, uint32_t promo_epoch, int32_t layer,
-    uint32_t* promo_late, void* stream
+    void* stream
 ) {
     if (ids == nullptr || probs == nullptr || table == nullptr || weights == nullptr ||
         plan == nullptr || tokens <= 0 || used <= 0 || tokens * used > kPlanItems ||
-        scratch_slots < 0 || scratch_slots > kPlanCopies || (scratch_slots > 0 && scratch == 0) ||
-        layer < 0 || layer >= kBoardLayers ||
-        (promo_mask != 0 && (promo_ready == nullptr || promo_late == nullptr))) {
+        scratch_slots < 0 || scratch_slots > kPlanCopies || (scratch_slots > 0 && scratch == 0)) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     PlanArgs a{};
@@ -339,11 +311,6 @@ int32_t my_hip_nano_expert_plan(
     a.scratch_slots = scratch_slots;
     a.norm = norm;
     a.scale = scale;
-    a.promo_ready = promo_ready;
-    a.promo_mask = promo_mask;
-    a.promo_epoch = promo_epoch;
-    a.promo_late = promo_late;
-    a.layer = layer;
     hipLaunchKernelGGL(nano_expert_plan_kernel, dim3(1), dim3(kPlanItems), 0,
                        static_cast<hipStream_t>(stream), a);
     return static_cast<int32_t>(hipGetLastError());
@@ -360,24 +327,6 @@ int32_t my_hip_nano_expert_fetch(
                          host_offset};
     hipLaunchKernelGGL(nano_expert_fetch_kernel, dim3(kFetchGroups), dim3(kFetchBlock), 0,
                        static_cast<hipStream_t>(stream), a);
-    return static_cast<int32_t>(hipGetLastError());
-}
-
-// Mark the layers in `mask` as having their promotion copies and table updates
-// complete.  Called on the stream that queued those copies, after them.
-__global__ void nano_promo_ready_kernel(uint32_t* ready, uint64_t mask, uint32_t epoch) {
-    const int l = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (l < kBoardLayers && ((mask >> l) & 1ull) != 0) {
-        __hip_atomic_store(&ready[l], epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-}
-
-int32_t my_hip_nano_promo_ready(uint32_t* ready, uint64_t mask, uint32_t epoch, void* stream) {
-    if (ready == nullptr || mask == 0) {
-        return static_cast<int32_t>(hipErrorInvalidValue);
-    }
-    hipLaunchKernelGGL(nano_promo_ready_kernel, dim3(1), dim3(kBoardLayers), 0,
-                       static_cast<hipStream_t>(stream), ready, mask, epoch);
     return static_cast<int32_t>(hipGetLastError());
 }
 

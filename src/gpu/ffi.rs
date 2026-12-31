@@ -1642,11 +1642,6 @@ unsafe extern "C" {
         used: i32,
         norm: i32,
         scale: f32,
-        promo_ready: *const u32,
-        promo_mask: u64,
-        promo_epoch: u32,
-        layer: i32,
-        promo_late: *mut u32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1670,16 +1665,6 @@ unsafe extern "C" {
         shapes: *const u32,
         scratch_bases: *const u64,
         scratch_slots: *const i32,
-        promo_ready: *const u32,
-        promo_mask: u64,
-        promo_epoch: u32,
-        stream: *mut c_void,
-    ) -> i32;
-
-    pub fn my_hip_nano_promo_ready(
-        ready: *mut u32,
-        mask: u64,
-        epoch: u32,
         stream: *mut c_void,
     ) -> i32;
 

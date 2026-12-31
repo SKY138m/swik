@@ -70,35 +70,10 @@ pub(super) struct GpuPass {
     /// Each MoE layer has its own scratch region, so promotions can read the
     /// missed experts back from VRAM after the pass.
     per_layer_scratch: bool,
-    /// Per-layer promotion completion flags, the epoch the next pass waits
-    /// for, and the layers whose promotions are still pending.
-    promo_ready: Option<DeviceBuf<u32>>,
-    /// Host-visible flag raised by a plan kernel whose promotion wait timed out.
-    promo_late: Option<HostPinnedBuf>,
-    promo_epoch: u32,
-    pub(super) promo_mask: u64,
-}
-
-impl GpuPass {
-    fn promo_order(&self) -> Result<gpu::PromoOrder, String> {
-        let ready = self
-            .promo_ready
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.device_ptr() as *const u32);
-        if self.promo_mask != 0 && ready.is_null() {
-            return Err("pending promotions have no ready flags".into());
-        }
-        let late = self
-            .promo_late
-            .as_ref()
-            .map(|b| b.device_ptr())
-            .transpose()?
-            .map_or(std::ptr::null_mut(), |p| p as *mut u32);
-        if self.promo_mask != 0 && late.is_null() {
-            return Err("pending promotions have no timeout flag".into());
-        }
-        Ok(gpu::PromoOrder { ready, late, epoch: self.promo_epoch, mask: self.promo_mask })
-    }
+    /// Done once the experts that the last pass moved are in their slots.
+    promoted: Option<GpuEvent>,
+    /// Nothing has waited for `promoted` on the host yet.
+    pub(super) promoting: bool,
 }
 
 /// One MoE layer in flight.
@@ -641,11 +616,11 @@ impl NanoMoeModel {
         pass
     }
 
-    /// Wait for promotion copies that the next pass has not awaited yet.
+    /// Wait on the host for the promotion copies of the last pass.
     pub(crate) fn wait_promotions(&mut self) -> Result<(), String> {
-        if self.gpu_pass.promo_mask != 0 {
+        if self.gpu_pass.promoting {
             self.router_stream.sync()?;
-            self.gpu_pass.promo_mask = 0;
+            self.gpu_pass.promoting = false;
         }
         Ok(())
     }
@@ -668,18 +643,7 @@ impl NanoMoeModel {
         if self.verify.as_ref().is_none_or(|v| v.scratch_slots.is_none()) {
             return Ok(false);
         }
-        if self.gpu_pass.promo_ready.is_none() {
-            let mut ready = DeviceBuf::<u32>::alloc(gpu::PROMO_LAYERS)?;
-            let zeros = [0u32; gpu::PROMO_LAYERS];
-            ready.copy_from_host(&zeros, Some(stream))?;
-            stream.sync()?;
-            let mut late = HostPinnedBuf::alloc(4, true)?;
-            late.as_mut_slice().fill(0);
-            self.gpu_pass.promo_ready = Some(ready);
-            self.gpu_pass.promo_late = Some(late);
-        }
-        let pending = self.gpu_pass.promo_mask != 0;
-        if !self.warehouse.refresh_gpu_table(!pending)? {
+        if !self.warehouse.refresh_gpu_table(!self.gpu_pass.promoting)? {
             return Ok(false);
         }
         let per_layer_scratch = !verify
@@ -699,6 +663,12 @@ impl NanoMoeModel {
         if pass.fetch.is_none() {
             pass.fetch = Some(gpu::PassFetch::new(stream)?);
         }
+        // The streams wait before their kernels start.  A kernel that polls for
+        // the copies can keep them from running: Windows may hold one stream
+        // back until the kernel of the other has ended.
+        if let Some(event) = pass.promoted.as_ref().filter(|_| pass.promoting) {
+            event.wait_on_stream(stream)?;
+        }
         if self.gpu_pass.fetch.as_ref().is_some_and(|f| f.is_some()) {
             let homes = (0..layers)
                 .map(|il| {
@@ -717,12 +687,12 @@ impl NanoMoeModel {
                 .collect::<Result<Vec<_>, String>>()?;
             let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
             let p = if verify { &v.picks } else { &self.decode_picks };
-            let promo = self.gpu_pass.promo_order()?;
-            if let Some(Some(fetch)) = self.gpu_pass.fetch.as_mut() {
-                self.gpu_pass.fetching =
-                    fetch.launch(&p.ids_dev, tokens * used, &homes, &scratch, promo)?;
-                if !self.gpu_pass.fetching {
-                    self.gpu_pass.per_layer_scratch = false;
+            let pass = &mut self.gpu_pass;
+            let after = pass.promoted.as_ref().filter(|_| pass.promoting);
+            if let Some(Some(fetch)) = pass.fetch.as_mut() {
+                pass.fetching = fetch.launch(&p.ids_dev, tokens * used, &homes, &scratch, after)?;
+                if !pass.fetching {
+                    pass.per_layer_scratch = false;
                 }
             }
         } else {
@@ -778,7 +748,6 @@ impl NanoMoeModel {
         };
         let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
         let p = if run.verify { &v.picks } else { &self.decode_picks };
-        let promo = self.gpu_pass.promo_order()?;
         run.plan = Some(gpu::ExpertPlan::launch(
             &p.ids_dev,
             &p.probs_dev,
@@ -789,8 +758,6 @@ impl NanoMoeModel {
             self.cfg.expert_weights_norm,
             self.cfg.expert_weights_scale,
             marks,
-            promo,
-            run.layer,
             stream,
         )?);
         Ok(())
@@ -896,11 +863,9 @@ impl NanoMoeModel {
     pub(crate) fn finish_gpu_pass(&mut self, stream: &GpuStream) -> Result<(), String> {
         let result = self.finish_gpu_pass_inner(stream);
         if result.is_err() {
-            // Some layers may already have raised their ready flags for this
-            // epoch.  Let those copies finish, then drop the pending mask so
-            // no later pass waits on a stale epoch.
+            // Some layers may already have queued copies.
             let _ = self.router_stream.sync();
-            self.gpu_pass.promo_mask = 0;
+            self.gpu_pass.promoting = false;
         }
         result
     }
@@ -910,15 +875,6 @@ impl NanoMoeModel {
             return Ok(());
         }
         stream.sync()?;
-        if let Some(late) = &self.gpu_pass.promo_late {
-            let failed = unsafe {
-                std::sync::atomic::AtomicU32::from_ptr(late.as_ptr() as *mut u32)
-                    .load(std::sync::atomic::Ordering::Acquire)
-            };
-            if failed != 0 {
-                return Err("expert promotion wait timed out".into());
-            }
-        }
         let per_layer_scratch = self.gpu_pass.per_layer_scratch;
         self.gpu_pass.per_layer_scratch = false;
         let mut scratch_valid = false;
@@ -947,14 +903,6 @@ impl NanoMoeModel {
         let t = Instant::now();
         let used = self.cfg.n_expert_used;
         let (tokens, room) = (self.gpu_pass.tokens, self.gpu_pass.mail_tokens);
-        let new_epoch = self.gpu_pass.promo_epoch.wrapping_add(1);
-        self.gpu_pass.promo_epoch = new_epoch;
-        self.gpu_pass.promo_mask = 0;
-        let flags = self
-            .gpu_pass
-            .promo_ready
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |b| b.device_ptr() as *mut u32);
         const PROMO_BUDGET: usize = 24;
         let mut promo_left = PROMO_BUDGET;
         if !self.gpu_pass.verify {
@@ -1021,14 +969,17 @@ impl NanoMoeModel {
                 promo_left,
             )?;
             promo_left = promo_left.saturating_sub(moved);
-            if moved > 0 {
-                let mask = 1u64 << il;
-                gpu::set_promo_ready(flags, mask, new_epoch, &self.router_stream)?;
-                self.gpu_pass.promo_mask |= mask;
-            }
             let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
             v.prof_miss_groups += miss.group_expert_ids.len() as u64;
             v.prof_miss_items += miss.item_token.len() as u64;
+        }
+        self.gpu_pass.promoting = promo_left < PROMO_BUDGET;
+        if self.gpu_pass.promoting {
+            if self.gpu_pass.promoted.is_none() {
+                self.gpu_pass.promoted = Some(GpuEvent::new()?);
+            }
+            let event = self.gpu_pass.promoted.as_ref().ok_or("no promotion event")?;
+            event.record(Some(&self.router_stream))?;
         }
         if !self.gpu_pass.verify {
             self.warehouse.apply_deferred_observe_tokens(1, moe_layers)?;

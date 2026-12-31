@@ -2558,7 +2558,7 @@ impl NanoMoeModel {
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
         self.copies_open = false;
         self.gpu_pass.on = false;
-        self.gpu_pass.promo_mask = 0;
+        self.gpu_pass.promoting = false;
         self.router_stream.sync()
     }
 
