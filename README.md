@@ -42,7 +42,7 @@ Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**:
 
 ## Install
 
-On Linux you need ROCm (with `hipcc`) and Rust 1.85 or newer. Windows 11 x64
+On Linux you need ROCm (with `hipcc`) and Rust 1.89 or newer. Windows 11 x64
 uses the AMD HIP SDK; see [Windows](docs/windows.md) for the current status and
 the full build notes.
 

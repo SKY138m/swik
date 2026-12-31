@@ -2,6 +2,7 @@
 name = "swik"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "Clean, readable RDNA4 (HIP C++ / Rust) inference engine for Glimmer 1.5 30B"
 

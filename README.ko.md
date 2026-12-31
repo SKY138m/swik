@@ -43,7 +43,7 @@
 
 ## 설치
 
-Linux에서는 ROCm(`hipcc` 포함)과 Rust 1.85 이상이 필요합니다. Windows 11
+Linux에서는 ROCm(`hipcc` 포함)과 Rust 1.89 이상이 필요합니다. Windows 11
 x64에서는 AMD HIP SDK를 사용하며, 현재 상태와 전체 빌드 방법은
 [Windows 문서](docs/windows.md)에 정리했습니다.
 
