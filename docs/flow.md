@@ -134,5 +134,11 @@ DFlash-2의 추측과 확인은 디코드처럼 각각 HIP Graph 하나로 녹�
 | 정규화, RoPE, 캐시 저장, 트리 어텐션과 게이트 | `glimmer_tree_attention` | `hip/glimmer_verify.hip` |
 | 정규화 + 더하기 + 정규화 | `glimmer_post_norm_x16` | `hip/glimmer_verify.hip` |
 | 드래프트 모델의 컨볼루션 | `glimmer_draft_conv`, `glimmer_draft_post` | `hip/glimmer_verify.hip` |
+| 채택한 토큰을 드래프트 모델의 캐시에 저장 | `glimmer_context_kv` | `hip/glimmer_verify.hip` |
+| 점수가 높은 토큰 찾기 | `glimmer_short_head` | `hip/glimmer_verify.hip` |
+
+추측과 확인에는 점수가 가장 높은 토큰 몇 개만 있으면 됩니다. 그래서 출력 행렬(714 MB)을 다 읽지 않습니다. 가중치마다 위쪽 2비트만 따로 모아 둔 사본(0.35 GiB)으로 토큰을 16개씩 묶어 훑고, 점수가 높은 묶음만 원래 가중치로 다시 곱합니다. 출력 행렬이 IQ4_XS일 때만 이렇게 하고, 드래프트 없이 쓸 때는 전부 곱합니다.
+
+추측은 트리 모양입니다. 어느 가지를 넣을지는 드래프트 모델의 점수와, 30B 모델이 바로 앞 트리를 확인하며 내놓은 답으로 정합니다. 틀린 가지에서 나온 답도 다음 자리의 힌트가 됩니다.
 
 이 확인 단계의 반올림은 한 토큰씩 쓸 때와 조금 다릅니다. 두 토큰의 점수가 거의 같으면 다른 쪽을 고를 수 있어서, 드래프트를 켠 답은 끈 답과 중간부터 달라질 수 있습니다.

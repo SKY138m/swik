@@ -36,3 +36,11 @@ Early rows used different model files, so compare within a row, not with the REA
 | Trees of 24 or 32 tokens | Simulated: about 7% more tokens per round for 32, but a second WMMA pass per block | No |
 | Short list for the output matrix from a 1-bit copy or a low-rank projection | 1-bit finds the best token in its first 256 rows 80.6% of the time; low rank is far worse | No |
 | Continue the draft tree from earlier places in the text that end the same way (3 to 16 tokens), together with DFlash-2 | Not built: over the same 36 prompts, where the drafter gave that token under 5%, it was right 16 times in 266 | No |
+| Output matrix for drafts: the high two bits of its IQ4_XS codes pick 64 tiles of 16 tokens per position, only those are multiplied in full | Proposal 4.23 → 3.61 ms, check 20.58 → 20.13 ms; code 164.4 → 171.6 tok/s. The best token was never missed over 4 prompts; +0.35 GiB | Yes |
+| Draft tree scored with the target's answers for the previous tree (same position, or after the same token), as a multinomial fit | 768 tokens: code 177.4 → 180.4, Korean 135.9 → 142.7 tok/s. No gain on code at 256 tokens. Simulated with other prompts than those of the fit: 2.3% (code) to 4.5% (Korean) more tokens per round | Yes |
+| Accepted tokens go into DFlash-2 inside the proposal graph, one launch for the KV rows of all layers, columns shared by more small matrices | Round 24.35 → 24.1 ms together | Yes |
+| Last kernel of a step writes a flag that the host polls, instead of waiting for the runtime | About 0.1 ms per round, for a busy CPU core | No |
+| Draft rounds after a 2,638-token prompt with VRAM nearly full (WSL2, DFlash-2 and the default prefill chunk) | Some buffers move to system memory: a round takes 32.5 instead of 28.8 ms. Which ones move changes with the size of the buffers | Open |
+| Coarser DFlash-2 weights: feed-forward Q3_K, Q2_K; everything Q3_K with a Q2_K output matrix | Proposal 4.2 → 3.84, 3.50, 3.35 ms, but 4.19 → 4.13, 3.94, 3.84 tokens per round | No |
+| Prefetch weights into the L2 cache 2 to 8 blocks ahead | Check 20.4 → 20.9 to 21.1 ms | No |
+| Candidates from a table of what followed each 1 to 3 tokens so far, next to DFlash-2 | Simulated: no gain on code, 1 to 2% on English and Korean | No |
