@@ -27,7 +27,7 @@ Muse Glimmer 1.5 30B on a single **RX 9070 (16 GB, memory 2800MHz, 269W)**:
 | **Writes Korean** | **141** |
 | **Reads your prompt** | **2,150** |
 
-<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Writing speeds are estimates for this card. Prompt speed: 2,638 tokens, drafter off. [Performance notes](docs/speed.md).</sub>
+<sub>IQ3_XXS with the DFlash-2 drafter, greedy, 256 tokens. Prompt speed: 2,638 tokens, drafter off.</sub>
 
 ## Models
 
@@ -125,7 +125,7 @@ Using a card other than the RX 9070? [Tell me how it went](https://github.com/SK
 
 ## Docs
 
-[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
+[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
 
 ## Credits
 

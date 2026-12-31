@@ -359,7 +359,7 @@ real misses; it was not randomized.
   left for later output-layer work, which has the same requirement.
 - **Per-width draft graphs:** see the graph section above.
 - **Further graph copy removal or multi-stream graphs:** not attempted because
-  the single-stream result was already negative and `docs/speed.md` records a
+  the single-stream result was already negative and `docs/experiments.md` records a
   48% regression for multi-stream graphs.
 - **Next bottleneck after this change:** 3.095 GB/token of weights at
   520 GB/s would be 5.95 ms.  The 256-token actual wall is about 29.8 ms/token
