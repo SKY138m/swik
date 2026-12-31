@@ -200,6 +200,9 @@ impl<'m, 'g> Drafter<GlimmerModel<'m, 'g>> for GlimmerDrafter {
             let outs = model.verify(session, &batch, Select::Greedy)?;
             outs.into_iter().map(pick_one).collect()
         };
+        if let (Some(df), Ok(answers)) = (self.dflash.as_mut(), &result) {
+            df.state.note_checked(tree, pos, answers);
+        }
         if self.profile && !root_only {
             model.stream.sync()?;
             self.t_ver_s += t0.elapsed().as_secs_f64();

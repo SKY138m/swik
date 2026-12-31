@@ -426,6 +426,7 @@ impl DFlashModel {
         let max_d = max_depth.min(self.cfg.block_size - 1).max(1);
         let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, state, stream)?;
         let rank = self.cfg.selector_rank;
+        let checked = state.checked.as_ref();
 
         let mut tokens = Vec::with_capacity(16);
         let mut parents = Vec::with_capacity(16);
@@ -453,9 +454,7 @@ impl DFlashModel {
             let pid = parent_tok.min(self.n_vocab - 1);
             let pred_row = &self.sel_pred_bf16[pid * rank..(pid + 1) * rank];
 
-            let mut scored = [(0usize, f32::NEG_INFINITY); 16];
-            let mut n_valid = 0usize;
-            let mut max_sc = f32::NEG_INFINITY;
+            let (mut ids, mut alone, mut both) = (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
             for c in 0..16 {
                 let cid = cand_ids[r * 16 + c] as usize;
                 let base_sc = cand_scores[r * 16 + c];
@@ -467,30 +466,13 @@ impl DFlashModel {
                 for k in 0..rank {
                     bonus += bf16_to_f32(pred_row[k]) * gate[k] * bf16_to_f32(succ_row[k]);
                 }
-                let tot = base_sc + bonus;
-                scored[n_valid] = (cid, tot);
-                n_valid += 1;
-                if tot > max_sc {
-                    max_sc = tot;
-                }
+                ids.push(cid);
+                alone.push(base_sc);
+                both.push(base_sc + bonus);
             }
-            if n_valid == 0 {
-                return;
-            }
-            // Log-softmax over top-16 candidates
-            let mut sum_exp = 0.0f32;
-            for i in 0..n_valid {
-                sum_exp += (scored[i].1 - max_sc).exp();
-            }
-            let lse = max_sc + sum_exp.ln();
-            // Sort descending and push the best children (with reasonable probability).
-            scored[..n_valid].sort_by(|a, b| b.1.total_cmp(&a.1));
-            let branch_cap = if parent_depth == 0 { 6 } else { 4 };
-            for i in 0..n_valid.min(branch_cap) {
-                let lp = scored[i].1 - lse;
-                if i == 0 || lp > -4.5 {
-                    frontier.push((parent_lp + accept_lp(lp), parent_idx, scored[i].0, parent_depth + 1));
-                }
+            let lps = accept_lps(&ids, &log_softmax(&both), &log_softmax(&alone), parent_tok, df_pos, r + 1, checked);
+            for (&id, lp) in ids.iter().zip(lps) {
+                frontier.push((parent_lp + lp, parent_idx, id, parent_depth + 1));
             }
         };
 
@@ -530,16 +512,55 @@ impl DFlashModel {
     }
 }
 
-/// Log of how often the target takes a child to which the drafter gives the log
-/// probability `lp`.  The drafter is too sure of itself; the two numbers are a
-/// logistic fit over the rounds of `benchmarks/tokens`.
-fn accept_lp(lp: f32) -> f32 {
-    let lp = lp.clamp(-9.0, -0.005);
-    let logit = lp - (-lp.exp_m1()).ln();
-    -(-(0.81 * logit - 0.66)).exp().ln_1p()
+/// The last draft tree that the target checked, with its token after every node.
+/// Where the draft went wrong, those answers still tell what comes later.
+struct CheckedTree {
+    pos: usize,
+    tokens: Vec<usize>,
+    depths: Vec<i32>,
+    answers: Vec<usize>,
+}
+
+/// Logs of the chances that the target takes each of the candidates `ids` after
+/// `parent`, at `depth` tokens past position `pos`.  `lp` are the drafter's log
+/// probabilities with the selector, `lp_alone` those without it.  The numbers are
+/// a multinomial fit over the rounds of `benchmarks/tokens`, in which none of the
+/// candidates is an outcome too.
+fn accept_lps(
+    ids: &[usize],
+    lp: &[f32],
+    lp_alone: &[f32],
+    parent: usize,
+    pos: usize,
+    depth: usize,
+    checked: Option<&CheckedTree>,
+) -> Vec<f32> {
+    let mut score: Vec<f32> = lp.iter().zip(lp_alone).map(|(a, b)| 0.702 * a.max(-12.0) + 0.128 * b.max(-12.0)).collect();
+    if let Some(c) = checked {
+        let after = |i: usize| c.pos + c.depths[i] as usize + 1;
+        for (score, &id) in score.iter_mut().zip(ids) {
+            let said = |i: &usize| c.answers[*i] == id;
+            if (0..c.answers.len()).filter(said).any(|i| after(i) == pos + depth) {
+                *score += 0.574;
+            }
+            if (0..c.answers.len()).filter(said).any(|i| c.tokens[i] == parent) {
+                *score += 2.124;
+            }
+        }
+    }
+    let none = -2.012 - 1.828 * lp.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let sum = score.iter().fold(none.exp(), |s, v| s + v.exp()).ln();
+    score.iter().map(|v| v - sum).collect()
+}
+
+fn log_softmax(v: &[f32]) -> Vec<f32> {
+    let most = v.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+    let sum = v.iter().map(|x| (x - most).exp()).sum::<f32>().ln();
+    v.iter().map(|x| x - most - sum).collect()
 }
 
 pub struct DFlashState {
+    checked: Option<CheckedTree>,
     pub max_ingest_batch: usize,
     pub host_x_tmp: Vec<f32>,
     pub taps_chunk: DeviceBuf<f32>,
@@ -571,6 +592,16 @@ pub struct DFlashState {
 }
 
 impl DFlashState {
+    /// Remember what the target says after every node of the draft at `pos`.
+    pub fn note_checked(&mut self, tree: &DraftTree, pos: usize, answers: &[usize]) {
+        self.checked = Some(CheckedTree {
+            pos,
+            tokens: tree.tokens.clone(),
+            depths: tree.depths.clone(),
+            answers: answers.to_vec(),
+        });
+    }
+
     pub fn new(cfg: &DFlashConfig, max_seq_len: usize) -> Result<Self, String> {
         let m = cfg.block_size; // 16
         let h = cfg.n_embd;
@@ -587,6 +618,7 @@ impl DFlashState {
         }
 
         Ok(Self {
+            checked: None,
             max_ingest_batch,
             host_x_tmp: Vec::with_capacity(h),
             taps_chunk: DeviceBuf::alloc(max_ingest_batch * tap_dim)?,
@@ -758,6 +790,23 @@ impl SuffixDrafter {
     }
 }
 
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    #[test]
+    fn answers_of_the_last_check_raise_a_candidate() {
+        let lp = log_softmax(&[2.0, 1.0, 0.0]);
+        let plain = accept_lps(&[7, 8, 9], &lp, &lp, 5, 100, 2, None);
+        assert!(plain[0] > plain[1] && plain[1] > plain[2]);
+        assert!(plain.iter().map(|v| v.exp()).sum::<f32>() < 1.0);
+        // The target said 9 after the token 5, and for position 102.
+        let checked = CheckedTree { pos: 98, tokens: vec![4, 6, 3, 5], depths: vec![0, 1, 2, 3], answers: vec![1, 2, 3, 9] };
+        let told = accept_lps(&[7, 8, 9], &lp, &lp, 5, 100, 2, Some(&checked));
+        assert!(told[2] > told[0] && told[0] < plain[0]);
+    }
+}
 
 #[cfg(test)]
 mod suffix_tests {
