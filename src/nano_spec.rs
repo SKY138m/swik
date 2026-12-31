@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::dflash::SuffixDrafter;
+use crate::nano_dflash::NanoDFlash;
 use crate::gpu::{self, GpuStream};
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::layout::NanoLayout;
@@ -39,6 +40,13 @@ pub const DEFAULT_MTP_COUNTS: &str = "benchmarks/nano_cpu/mtp_expert_counts.json
 pub const MAX_SPEC_WIDTH: usize = 3;
 /// Longest MTP draft that `--mtp-auto` may choose.
 pub const AUTO_SPEC_WIDTH: usize = 7;
+/// Longest single-line DFlash draft (the block has 15 prediction rows).
+pub const MAX_DFLASH_WIDTH: usize = 15;
+/// Both draft models supplied: use DFlash only when it is the faster one.
+/// The IQ2_S code/English/Korean runs measured MTP faster on all three, so
+/// MTP stays the default when both `--mtp-model` and `--dflash-model` are
+/// given.  Omit the MTP flag to use DFlash.
+pub const PREFER_DFLASH_WHEN_BOTH: bool = false;
 /// Longest copy of earlier text in one round.
 const COPY_MAX: usize = 31;
 /// Tokens, MTP drafts included, that must match earlier text before a draft
@@ -320,6 +328,8 @@ pub struct SpecConfig {
     pub debug: bool,
     /// Collect per-phase timings (adds device synchronization).
     pub timing: bool,
+    /// The session drafts with DFlash instead of MTP.
+    pub dflash: bool,
 }
 
 impl Default for SpecConfig {
@@ -333,6 +343,7 @@ impl Default for SpecConfig {
             suffix_key: 8,
             debug: false,
             timing: false,
+            dflash: false,
         }
     }
 }
@@ -453,6 +464,10 @@ pub struct SpecStats {
     pub auto_suffix_disable_rate_tok_s: Option<f64>,
     pub auto_suffix_disable_baseline_tok_s: Option<f64>,
     pub suffix_baseline_tok_s: f64,
+    /// Single-line DFlash rounds.
+    pub dflash_rounds: u64,
+    /// DFlash acceptance, separated by greedy/sampled.
+    pub dflash_by_mode: [SpecModeStats; 2],
 }
 
 struct RoundRecord {
@@ -466,6 +481,7 @@ struct RoundRecord {
     draft_s: f64,
     suffix: bool,
     sampled: bool,
+    dflash: bool,
 }
 
 impl SpecStats {
@@ -487,6 +503,19 @@ impl SpecStats {
             self.suffix_accepted += accepted;
             self.suffix_emitted += emitted;
             self.suffix_time_s += r.round_s;
+        } else if r.dflash {
+            self.dflash_rounds += 1;
+            self.window_emitted += emitted;
+            self.window_time_s += r.round_s;
+            if let Some(w) = self.by_width.get_mut(r.width) {
+                w.rounds += 1;
+                w.drafted += width;
+                w.accepted += accepted;
+                w.emitted += emitted;
+                w.time_s += r.round_s;
+            }
+            self.dflash_by_mode[usize::from(r.sampled)]
+                .record(r.width, r.accepted, r.round_s, r.mtp_width);
         } else {
             self.mtp_rounds += 1;
             self.window_emitted += emitted;
@@ -517,9 +546,14 @@ impl SpecStats {
 
     /// One log line for a finished answer.
     pub fn summary(&self) -> String {
+        let (label, mode_tables) = if self.dflash_rounds > 0 {
+            ("dflash", &self.dflash_by_mode)
+        } else {
+            ("mtp", &self.mtp_by_mode)
+        };
         let modes = ["greedy", "sampled"]
             .iter()
-            .zip(&self.mtp_by_mode)
+            .zip(mode_tables)
             .filter(|(_, mode)| mode.rounds > 0)
             .map(|(name, mode)| {
                 format!(
@@ -532,7 +566,7 @@ impl SpecStats {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "mtp rounds={} accepted={}/{} ({:.0}%) confirmed/round={:.2} draft={:.2}s verify={:.2}s suffix={}/{} in {} rounds{} {}",
+            "{label} rounds={} accepted={}/{} ({:.0}%) confirmed/round={:.2} draft={:.2}s verify={:.2}s suffix={}/{} in {} rounds{} {}",
             self.rounds,
             self.accepted,
             self.drafted,
@@ -636,11 +670,12 @@ pub struct SpecSession {
     suffix_trial_time_s: f64,
 }
 
-fn check_width(width: usize) -> Result<(), String> {
-    if (1..=MAX_SPEC_WIDTH).contains(&width) {
+fn check_width(width: usize, dflash: bool) -> Result<(), String> {
+    let max = if dflash { MAX_DFLASH_WIDTH } else { MAX_SPEC_WIDTH };
+    if (1..=max).contains(&width) {
         Ok(())
     } else {
-        Err(format!("MTP draft width must be 1..={MAX_SPEC_WIDTH}, got {width}"))
+        Err(format!("draft width must be 1..={max}, got {width}"))
     }
 }
 
@@ -687,7 +722,7 @@ fn keep_verified_drafts(
 impl SpecSession {
     /// `last_hidden` is the target hidden state of the last prompt token.
     pub fn new(cfg: SpecConfig, prompt: &[usize], last_hidden: Vec<f32>) -> Result<Self, String> {
-        check_width(cfg.width)?;
+        check_width(cfg.width, cfg.dflash)?;
         Ok(Self {
             prev: prompt.last().map_or(0, |&t| t as u32),
             suffix: cfg.suffix.then(|| SuffixDrafter::new(prompt)),
@@ -833,6 +868,203 @@ impl SpecSession {
             });
         }
         self.spec_round(model, current, width, limit, suffix_draft, sampler, stream)
+    }
+
+    /// One greedy round drafted by the single-line DFlash-2 drafter.
+    ///
+    /// DFlash proposes `width` rows in one block pass.  `WidthPolicy` still
+    /// chooses how many of them are worth verifying from their selector margins
+    /// and the expected expert misses.  The target verifies the candidates and
+    /// captures its taps; only the committed rows are written back into the
+    /// DFlash KV cache, so the next round starts from the target's own context.
+    pub fn step_dflash_greedy(
+        &mut self,
+        model: &mut NanoFullModel,
+        dflash: &mut NanoDFlash,
+        current: u32,
+        remaining: usize,
+        stream: &GpuStream,
+    ) -> Result<SpecRound, String> {
+        self.remember(current);
+        if remaining <= 1 {
+            return Ok(SpecRound {
+                tokens: vec![current],
+                next: None,
+                steps: 0,
+                timings: None,
+            });
+        }
+        let start_pos = model.state.pos;
+        let mut width = if self.cfg.auto {
+            AUTO_SPEC_WIDTH
+        } else {
+            self.cfg.width
+        }
+        .min(MAX_DFLASH_WIDTH)
+        .min(remaining - 1)
+        .max(1);
+        let verify_cap = model.prepare_wide_verify(width + 1, stream)?;
+        width = width.min(verify_cap.saturating_sub(1)).max(1);
+        let copy_cap = if self.suffix.is_some() {
+            model.prepare_wide_verify(COPY_MAX + 1, stream)?
+        } else {
+            verify_cap
+        };
+        let limit = copy_cap.saturating_sub(1).min(remaining - 1);
+
+        let suffix_allowed = self.cfg.suffix_only || !self.stats.auto_suffix_disabled;
+        let suffix_draft = if !self.cfg.suffix || (self.stats.disabled && !suffix_allowed) {
+            None
+        } else {
+            self.suffix_draft(width.min(MAX_SPEC_WIDTH), limit)
+        };
+        let suffix = suffix_draft.is_some();
+        let round_start = Instant::now();
+        let draft_start = Instant::now();
+
+        let w = &mut model.moe.warehouse;
+        w.begin_read_ahead();
+        w.read_ahead(self.prev, current);
+        if let Some(d) = suffix_draft.as_ref() {
+            let mut prev = current;
+            for &token in &d.tokens {
+                w.read_ahead(prev, token);
+                prev = token;
+            }
+        }
+        let source = suffix_draft.as_ref().map(|d| d.source.clone());
+        let (mut drafts, mut margins) = match suffix_draft {
+            Some(d) => (d.tokens, Vec::new()),
+            None => {
+                let (tokens, margins) = dflash.model.propose_with_margins(
+                    current as usize,
+                    start_pos,
+                    width,
+                    model,
+                    &mut dflash.state,
+                    stream,
+                )?;
+                let tokens = tokens
+                    .into_iter()
+                    .map(|t| {
+                        u32::try_from(t)
+                            .map_err(|_| format!("DFlash token id {t} overflows u32"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (tokens, margins)
+            }
+        };
+        let draft_s = draft_start.elapsed().as_secs_f64();
+        let judged = !margins.is_empty() && margins.len() == drafts.len();
+        let mut misses = 0.0;
+        if let (Some(p), true) = (&self.policy, judged) {
+            let mut prev = self.prev;
+            let per_token: Vec<f64> = std::iter::once(&current)
+                .chain(&drafts)
+                .map(|&t| {
+                    self.misses(
+                        &model.moe.warehouse,
+                        std::mem::replace(&mut prev, t),
+                        t,
+                    )
+                })
+                .collect();
+            // DFlash scores its block rows in one pass, so the usual
+            // draft-by-draft `go_on` loop cannot stop the GPU early.  Apply
+            // the same decision to the already-scored margins instead, then
+            // let `keep` trim the candidate batch once more using miss cost.
+            let mut chosen = drafts.len();
+            for k in 1..drafts.len() {
+                if !p.go_on(&margins[..k], &per_token[..=k], false) {
+                    chosen = k;
+                    break;
+                }
+            }
+            drafts.truncate(chosen);
+            margins.truncate(chosen);
+            let keep = keep_verified_drafts(p, &margins, &per_token, drafts.len(), false);
+            drafts.truncate(keep);
+            margins.truncate(keep);
+            misses = per_token[..=keep].iter().sum();
+        }
+
+        let mut candidates = Vec::with_capacity(1 + drafts.len());
+        candidates.push(current);
+        candidates.extend_from_slice(&drafts);
+        model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
+        let verify_start = Instant::now();
+        let tap_layers = dflash.model.cfg.target_layers.clone();
+        let mut plan = model.forward_verify_argmax_taps(
+            &candidates,
+            self.cfg.timing,
+            &mut dflash.taps,
+            &tap_layers,
+            stream,
+        )?;
+        let verify_s = verify_start.elapsed().as_secs_f64();
+
+        let mut accepted = 0usize;
+        let bonus = loop {
+            let token = plan.argmax_ids[accepted];
+            if drafts.get(accepted) != Some(&token) {
+                break token;
+            }
+            accepted += 1;
+        };
+        let kept = 1 + accepted;
+        if self.cfg.debug {
+            println!(
+                "[dflash-round] pos={} current={} drafts={:?} suffix={} margins={:?} target={:?} accepted={} bonus={}",
+                plan.start_pos, current, drafts, suffix, margins, plan.argmax_ids, accepted, bonus
+            );
+        }
+        let e = model.cfg.n_embd;
+        model.commit_verify(&mut plan, kept, stream)?;
+        dflash.model.ingest_taps(
+            &dflash.taps,
+            kept,
+            plan.start_pos,
+            &mut dflash.state,
+            stream,
+        )?;
+        self.h_pending = plan.hidden[accepted * e..kept * e].to_vec();
+        let record = RoundRecord {
+            width: drafts.len(),
+            mtp_width: margins.len(),
+            accepted,
+            round_s: round_start.elapsed().as_secs_f64(),
+            verify_s,
+            draft_s,
+            suffix,
+            sampled: false,
+            dflash: !suffix,
+        };
+        self.stats.record(&record);
+        if let (Some(p), true) = (&mut self.policy, judged) {
+            p.record_dflash(&margins, accepted, draft_s, verify_s, misses);
+        }
+        if let Some(source) = source.as_ref() {
+            let copied = record.width.saturating_sub(margins.len());
+            let accepted_copy = accepted.saturating_sub(margins.len()).min(copied);
+            self.copy_accept.record(source, copied, accepted_copy);
+        }
+        if suffix {
+            self.copy_len.update(record.width, accepted);
+        }
+        candidates.truncate(kept);
+        for &token in &candidates[1..] {
+            self.remember(token);
+        }
+        self.prev = candidates[accepted];
+        if let (Some(source), Some(s)) = (source, &self.suffix) {
+            self.copy_resume.note(source, accepted, s.history().len());
+        }
+        Ok(SpecRound {
+            tokens: candidates,
+            next: Some(bonus),
+            steps: kept,
+            timings: Some(plan.timings),
+        })
     }
 
     /// One token of the ordinary-decode probe that `auto` compares MTP with.
@@ -1186,6 +1418,7 @@ impl SpecSession {
             draft_s,
             suffix,
             sampled: sampler.is_some(),
+            dflash: false,
         };
         self.stats.record(&record);
         if let (Some(p), true) = (&mut self.policy, judged) {
@@ -1307,11 +1540,41 @@ mod tests {
             draft_s: 0.0,
             suffix,
             sampled: false,
+            dflash: false,
         }
     }
 
     fn session(cfg: SpecConfig) -> SpecSession {
         SpecSession::new(cfg, &[1, 2, 3], vec![0.0; 4]).unwrap()
+    }
+
+    #[test]
+    fn dflash_width_and_statistics_are_separate() {
+        let cfg = SpecConfig {
+            dflash: true,
+            width: MAX_DFLASH_WIDTH,
+            ..Default::default()
+        };
+        assert!(SpecSession::new(cfg, &[1], vec![0.0; 4]).is_ok());
+        let mut s = session(SpecConfig {
+            dflash: true,
+            ..Default::default()
+        });
+        s.stats.record(&RoundRecord {
+            width: 2,
+            mtp_width: 2,
+            accepted: 1,
+            round_s: 0.02,
+            verify_s: 0.015,
+            draft_s: 0.005,
+            suffix: false,
+            sampled: false,
+            dflash: true,
+        });
+        assert_eq!(s.stats.dflash_rounds, 1);
+        assert_eq!(s.stats.mtp_rounds, 0);
+        assert_eq!(s.stats.dflash_by_mode[0].accepted, 1);
+        assert!(s.stats.summary().starts_with("dflash rounds=1"));
     }
 
     #[test]

@@ -1156,6 +1156,18 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_topk_logits_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        out_scores: *mut f32,
+        m: i32,
+        n_vocab: i32,
+        top_k: i32,
+        scale: f32,
+        softcap: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_copy_tap_f32(
         src: *const f32,
         taps: *mut f32,
@@ -1174,6 +1186,8 @@ unsafe extern "C" {
         rows: i32,
         h: i32,
         side: i32,
+        ck: i32,
+        cg: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1189,6 +1203,8 @@ unsafe extern "C" {
         side: i32,
         eps: f32,
         norm_start: i32,
+        ck: i32,
+        cg: i32,
         stream: *mut c_void,
     ) -> i32;
 

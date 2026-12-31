@@ -18,6 +18,8 @@ fi
 if [ $name = matmul ] && [ -z "$EMU_MATMUL" ]; then
     exec $cc -x c++ -c /dev/null -o "$out"
 fi
+# The comparison runs Nano only, and these kernels need the GPU's own instructions.
+case $name in glimmer_*) exec $cc -x c++ -c /dev/null -o "$out" ;; esac
 # extern LDS arrays need storage, and one kernel multiplies in GPU assembly.
 sed -e 's/extern __shared__ \([a-z ]*\) \([a-z_]*\)\[\]/static \1 \2[65536]/' \
     -e 's/asm volatile("v_mul_f32[^;]*;/{ volatile float t_ = a * b; out = t_; }/' \

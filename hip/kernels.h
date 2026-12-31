@@ -1317,6 +1317,20 @@ int32_t my_hip_topk16_logits_f32(
     void*        stream
 );
 
+/// Per-row Top-`top_k` (<= 32) over [m, n_vocab] logits with logit_scale +
+/// softcap applied to winners.
+int32_t my_hip_topk_logits_f32(
+    const float* logits,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    int32_t      top_k,
+    float        scale,
+    float        softcap,
+    void*        stream
+);
+
 /// Copy hidden state [m, dim] into tap buffer [m, n_taps * dim] at slice `tap_idx`.
 int32_t my_hip_copy_tap_f32(
     const float* src,
@@ -1337,6 +1351,8 @@ int32_t my_hip_dflash_conv_f32(
     int32_t      rows,
     int32_t      H,
     int32_t      side,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 );
 
@@ -1353,6 +1369,8 @@ int32_t my_hip_dflash_conv_add_rms_norm_f32(
     int32_t      side,
     float        eps,
     int32_t      norm_start,
+    int32_t      ck,
+    int32_t      cg,
     void*        stream
 );
 
