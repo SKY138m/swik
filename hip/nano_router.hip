@@ -45,6 +45,8 @@ struct RouterArgs {
     uint32_t*    host_ids;
     uint32_t*    host_flag;  // gets flag_value once the host copy is complete
     uint32_t     flag_value;
+    uint32_t     pass;
+    uint32_t*    picked;     // optional word in VRAM, gets `pass` once the picks are complete
     int32_t      T;
     int32_t      n_expert;
     int32_t      used;
@@ -301,11 +303,16 @@ __global__ void __launch_bounds__(kLanes * kWaves) nano_router_kernel(const Rout
         __threadfence();
         top_k(a, wave);
         if (a.host_ids != nullptr) __threadfence_system();
+        else if (a.picked != nullptr) __threadfence();
     }
     if constexpr (MT > 1) lds_barrier(); // every token's picks are out
     if (threadIdx.x == 0) {
         // Every workgroup has counted, so nobody reads this before the next launch.
         __hip_atomic_store(a.done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (a.picked != nullptr) {
+            // Another stream copies the missed experts from here on.
+            __hip_atomic_store(a.picked, a.pass, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
         if (a.host_flag != nullptr) {
             // The host polls this word, so the picks must be visible first.
             __hip_atomic_store(a.host_flag, a.flag_value, __ATOMIC_RELEASE,
@@ -332,6 +339,8 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    host_ids,
     uint32_t*    host_flag,
     uint32_t     flag_value,
+    uint32_t*    picked,
+    uint32_t     pass,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
@@ -361,7 +370,8 @@ int32_t my_hip_nano_router_f32(
             topk_probs + picks, topk_ids + picks,
             host_probs ? host_probs + picks : nullptr,
             host_ids ? host_ids + picks : nullptr,
-            first + part == tokens ? host_flag : nullptr, flag_value,
+            first + part == tokens ? host_flag : nullptr, flag_value, pass,
+            first + part == tokens ? picked : nullptr,
             part, n_expert, used, bias_on_logits};
 #define SWIK_ROUTER(MT) \
         if (gate_bf16) hipLaunchKernelGGL((nano_router_kernel<true, MT>), grid, block, 0, s, a); \

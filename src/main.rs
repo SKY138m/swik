@@ -455,7 +455,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
                 let _draft = match loaded_draft {
                     Some((ref df, _)) => {
                         let taps = chunk.max(16) * df.cfg.target_layers.len() * model.cfg.n_embd;
-                        Some((DFlashState::new(&df.cfg, model.cfg.n_vocab, 1)?, DeviceBuf::<f32>::alloc(taps)?))
+                        Some((DFlashState::new(&df.cfg, 1)?, DeviceBuf::<f32>::alloc(taps)?))
                     }
                     None => None,
                 };
@@ -480,7 +480,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     let context_full = max_tokens == room;
     let max_seq = prompt_tokens.len() + max_tokens + 32;
     let mut dflash: Option<DFlashRuntime> = if let Some((df_model, t_df)) = loaded_draft {
-        let df_state = DFlashState::new(&df_model.cfg, model.cfg.n_vocab, max_seq)?;
+        let df_state = DFlashState::new(&df_model.cfg, max_seq)?;
         let tap_cap = chunk.max(16) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
         let taps = DeviceBuf::<f32>::alloc(tap_cap)?;
         eprintln!(
@@ -507,6 +507,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(16))?;
     let mut engine = GlimmerModel::new(&model, &stream, chunk, workspace);
     let mut session = engine.new_session(max_seq)?;
+    engine.prepare(&mut session, dflash.as_mut())?;
     let use_spec = dflash.is_some() || cli.use_suffix;
     let t_pre = Instant::now();
     let mut pos = 0usize;

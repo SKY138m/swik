@@ -32,16 +32,28 @@ fn start_server(backend: impl ChatBackend + Send + 'static) -> (ServerEngine, Ht
 }
 
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String, String) {
+    http_request_from(None, addr, method, path, body)
+}
+
+/// Like `http_request`, sent as a browser page from `origin` would send it.
+fn http_request_from(
+    origin: Option<&str>,
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let payload = body.unwrap_or("");
+    let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
     let raw = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{origin}Connection: close\r\n\r\n")
     };
     stream.write_all(raw.as_bytes()).unwrap();
     stream.flush().unwrap();
@@ -94,9 +106,26 @@ fn models_health_cors_and_404_endpoints() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["model"], "NemoChonk-Nano-95B");
 
-    let (status, headers, _) = http_request(addr, "OPTIONS", "/v1/chat/completions", None);
+    let chat = "/v1/chat/completions";
+    let chat_body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+
+    let (status, headers, _) = http_request(addr, "OPTIONS", chat, None);
     assert_eq!(status, 204);
-    assert!(headers.contains("Access-Control-Allow-Origin: *"));
+    assert!(!headers.contains("Access-Control-Allow-Origin"));
+
+    let local = Some("http://localhost:3000");
+    for (method, body, expected) in [("OPTIONS", None, 204), ("POST", Some(chat_body), 200)] {
+        let (status, headers, _) = http_request_from(local, addr, method, chat, body);
+        assert_eq!(status, expected, "{method}");
+        assert!(headers.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n"));
+    }
+
+    let other = Some("https://example.com");
+    for (method, body) in [("OPTIONS", None), ("POST", Some(chat_body))] {
+        let (status, headers, _) = http_request_from(other, addr, method, chat, body);
+        assert_eq!(status, 403, "{method}");
+        assert!(!headers.contains("Access-Control-Allow-Origin"));
+    }
 
     let (status, _, body) = http_request(addr, "GET", "/v1/unknown", None);
     assert_eq!(status, 404);

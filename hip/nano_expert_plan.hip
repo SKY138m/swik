@@ -1,0 +1,333 @@
+// Sorts the router's picks by expert and fetches missed experts, so that a
+// layer needs nothing from the host.
+//
+// The host keeps one table per layer with the address of every expert.  An
+// address in host memory has bit 0 set; the copy kernel reads such experts over
+// PCIe into scratch slots.  With no scratch slot left the expert kernels read
+// the matrix from host memory directly.
+
+#include "kernels.h"
+#include "nano_expert_plan.h"
+#include "nano_expert.h"
+
+#include "launch.h"
+
+namespace {
+
+using sb32::expert_barrier;
+
+struct PlanArgs {
+    const uint32_t* ids;    // [tokens][used]
+    const float*    probs;
+    const uint64_t* table;  // address of each expert of the layer
+    float*          weights;
+    ExpertPlan*     plan;
+    uint64_t        scratch;
+    uint64_t        scratch_stride;
+    uint32_t        down_offset;       // in VRAM slots
+    uint32_t        host_down_offset;
+    int32_t         tokens;
+    int32_t         used;
+    int32_t         scratch_slots;
+    int32_t         norm;
+    float           scale;
+};
+
+// Thread i handles pick i.
+__global__ void __launch_bounds__(kPlanItems) nano_expert_plan_kernel(const PlanArgs a) {
+    __shared__ uint32_t s_id[kPlanItems];
+    __shared__ uint64_t s_addr[kPlanItems];
+    __shared__ uint32_t s_count[kPlanItems]; // picks of the expert, at its first pick
+    const int i = threadIdx.x, n = a.tokens * a.used;
+    if (i < n) s_id[i] = a.ids[i];
+    expert_barrier();
+
+    int leader = i, before = 0;
+    if (i < n) {
+        uint32_t count = 0;
+        for (int j = 0; j < n; ++j) {
+            if (s_id[j] != s_id[i]) continue;
+            if (j < leader) leader = j;
+            if (j < i) ++before;
+            ++count;
+        }
+        s_count[i] = leader == i ? count : 0;
+        s_addr[i] = leader == i ? a.table[s_id[i]] : 0;
+    }
+    expert_barrier();
+
+    if (i < n) {
+        int group = 0, start = 0, copy = 0;
+        for (int j = 0; j < leader; ++j) {
+            if (s_count[j] == 0) continue;
+            ++group;
+            start += s_count[j];
+            copy += static_cast<int>(s_addr[j] & 1);
+        }
+        a.plan->row[start + before] = static_cast<uint16_t>(i / a.used);
+        a.plan->slot[start + before] = static_cast<uint16_t>(i);
+        if (leader == i) {
+            uint64_t addr = s_addr[i];
+            uint32_t down = a.down_offset, missed = 0;
+            if (addr & 1) {
+                addr &= ~static_cast<uint64_t>(1);
+                if (copy < a.scratch_slots) {
+                    const uint64_t dst = a.scratch + a.scratch_stride * copy;
+                    a.plan->copy_src[copy] = addr;
+                    a.plan->copy_dst[copy] = dst;
+                    addr = dst;
+                    missed = 1;
+                } else {
+                    down = a.host_down_offset;
+                }
+            }
+            a.plan->up[group] = addr | missed;
+            a.plan->down[group] = (addr + down) | missed;
+            a.plan->first[group] = static_cast<uint16_t>(start);
+        }
+        // The host sums in choice order too, so the weights have its bits.
+        const float p = a.probs[i];
+        if (a.norm) {
+            const float* row = a.probs + (i / a.used) * a.used;
+            float sum = 0.0f;
+            for (int c = 0; c < a.used; ++c) sum += row[c];
+            sum = sum > 6.103515625e-5f ? sum : 6.103515625e-5f;
+            a.weights[i] = (p / sum) * a.scale;
+        } else {
+            a.weights[i] = p * a.scale;
+        }
+    }
+    if (i == 0) {
+        int groups = 0, copies = 0;
+        for (int j = 0; j < n; ++j) {
+            if (s_count[j] == 0) continue;
+            ++groups;
+            copies += static_cast<int>(s_addr[j] & 1);
+        }
+        a.plan->first[groups] = static_cast<uint16_t>(n);
+        a.plan->n_groups = groups;
+        a.plan->n_copies = copies < a.scratch_slots ? copies : a.scratch_slots;
+    }
+}
+
+// 64 KB on their way at a time keep PCIe 5 x16 busy.  With more, kernels beside
+// the copy wait behind its queue: a VRAM read of 7.5 us took 40 us and longer
+// beside 128 groups with four loads each.  kFetchGroups is 16.
+constexpr int kFetchBlock = 256; // units of 16 bytes: 4 KB per piece
+
+// One matrix of every missed expert.
+struct FetchArgs {
+    const ExpertPlan* plan;
+    uint32_t units;       // 16-byte units
+    uint32_t offset;      // in VRAM slots
+    uint32_t host_offset;
+};
+
+__global__ void __launch_bounds__(kFetchBlock) nano_expert_fetch_kernel(const FetchArgs a) {
+    const int pieces = (a.units + kFetchBlock - 1) / kFetchBlock;
+    const int total = a.plan->n_copies * pieces;
+    for (int piece = blockIdx.x; piece < total; piece += kFetchGroups) {
+        const int job = piece / pieces;
+        const uint64_t src = a.plan->copy_src[job] + a.host_offset;
+        const uint64_t dst = a.plan->copy_dst[job] + a.offset;
+        const uint32_t unit = static_cast<uint32_t>(piece % pieces) * kFetchBlock + threadIdx.x;
+        if (unit >= a.units) continue;
+        const uint64_t at = static_cast<uint64_t>(unit) * 16;
+        // The store waits for the load, and the next load comes after it.
+        const uint4 v = *reinterpret_cast<const uint4*>(src + at);
+        *reinterpret_cast<uint4*>(dst + at) = v;
+    }
+}
+
+// The missed experts of all layers of a pass, copied by one launch on a stream
+// of its own.  A layer's copies start when the router has its picks, and only
+// the expert kernels wait for them.
+struct PassLayer {
+    const uint64_t* table;    // null: no routed experts
+    uint64_t        scratch;  // region of this layer's missed experts
+    uint32_t units[2];        // of the up and the down matrix, 16 bytes each
+    uint32_t offset[2];       // in VRAM slots
+    uint32_t host_offset[2];
+    int32_t         scratch_slots;
+};
+struct PassFetchArgs {
+    FetchBoard*     board;
+    uint32_t*       late;     // host-visible, gets 1 when a wait gives up
+    const uint32_t* ids;      // of the layer that runs, [items]
+    uint64_t        scratch_stride;
+    uint32_t        pass;
+    int32_t         items;
+    PassLayer       layer[kBoardLayers];
+};
+static_assert(sizeof(PassFetchArgs) <= 4096, "kernel arguments are limited to 4 KB");
+
+__global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const PassFetchArgs a) {
+    __shared__ uint32_t s_id[kFetchBlock];
+    __shared__ uint64_t s_miss[kFetchBlock]; // host address of a missed expert, at its first pick
+    __shared__ uint64_t s_src[kPlanCopies];
+    __shared__ int32_t s_copies;             // -1: the pass has stopped
+    const int i = threadIdx.x;
+    for (int l = 0; l < kBoardLayers; ++l) {
+        const PassLayer& layer = a.layer[l];
+        if (layer.table == nullptr) continue;
+        if (i == 0) {
+            const bool there = board_wait(&a.board->picked[l], a.pass, &a.board->lost,
+                                          a.pass * kFetchGroups, kFetchPolls);
+            if (!there) __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            s_copies = there ? 0 : -1;
+        }
+        expert_barrier();
+        if (s_copies < 0) return;
+        board_acquire();
+
+        // The same experts in the same order as nano_expert_plan_kernel.
+        s_id[i] = i < a.items ? a.ids[i] : 0xFFFFFFFFu;
+        expert_barrier();
+        uint64_t miss = 0;
+        if (i < a.items) {
+            int leader = 0;
+            while (s_id[leader] != s_id[i]) ++leader;
+            if (leader == i) {
+                const uint64_t home = layer.table[s_id[i]];
+                miss = home & 1 ? home : 0;
+            }
+        }
+        s_miss[i] = miss;
+        expert_barrier();
+        if (i == 0) {
+            int n = 0;
+            for (int j = 0; j < a.items; ++j) {
+                if (s_miss[j] != 0 && n < layer.scratch_slots)
+                    s_src[n++] = s_miss[j] & ~static_cast<uint64_t>(1);
+            }
+            s_copies = n;
+        }
+        expert_barrier();
+
+        const int copies = s_copies;
+        for (int part = 0; part < 2; ++part) {
+            const uint32_t units = layer.units[part];
+            const int pieces = (units + kFetchBlock - 1) / kFetchBlock;
+            for (int piece = blockIdx.x; piece < copies * pieces; piece += kFetchGroups) {
+                const int job = piece / pieces;
+                const uint32_t unit = static_cast<uint32_t>(piece % pieces) * kFetchBlock + i;
+                if (unit >= units) continue;
+                const uint64_t at = static_cast<uint64_t>(unit) * 16;
+                const uint4 v = *reinterpret_cast<const uint4*>(s_src[job] + layer.host_offset[part] + at);
+                *reinterpret_cast<uint4*>(
+                    layer.scratch + a.scratch_stride * job + layer.offset[part] + at) = v;
+            }
+            board_release();
+            expert_barrier();
+            if (i == 0) {
+                __hip_atomic_fetch_add(&a.board->copied[part][l], 1u, __ATOMIC_RELEASE,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        expert_barrier();
+    }
+}
+
+// Do two streams run at the same time?  One launch waits for the other's word.
+__global__ void nano_fetch_probe_kernel(FetchBoard* board, uint32_t* seen) {
+    if (threadIdx.x != 0) return;
+    if (seen == nullptr) {
+        __hip_atomic_store(&board->picked[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else if (board_wait(&board->picked[0], 1u, &board->lost, 1u, 5 * kFetchPolls)) {
+        __hip_atomic_store(seen, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream) {
+    if (board == nullptr) return static_cast<int32_t>(hipErrorInvalidValue);
+    FetchBoard* b = static_cast<FetchBoard*>(board);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (seen != nullptr) SWIK_LAUNCH_APART(nano_fetch_probe_kernel, dim3(1), dim3(32), s, b, seen);
+    else hipLaunchKernelGGL(nano_fetch_probe_kernel, dim3(1), dim3(32), 0, s, b, seen);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_pass_fetch(
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
+    int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes,
+    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
+) {
+    if (board == nullptr || late == nullptr || ids == nullptr || scratch_stride == 0 || items <= 0 ||
+        items > kFetchBlock || n_layers <= 0 ||
+        n_layers > kBoardLayers || tables == nullptr || shapes == nullptr ||
+        scratch_bases == nullptr || scratch_slots == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    PassFetchArgs a{};
+    a.board = static_cast<FetchBoard*>(board);
+    a.late = late;
+    a.ids = ids;
+    a.scratch_stride = scratch_stride;
+    a.pass = pass;
+    a.items = items;
+    for (int32_t l = 0; l < n_layers; ++l) {
+        const uint32_t* s = shapes + 4 * l;
+        // Both layouts pad the matrices to 16 bytes.
+        a.layer[l] = {tables[l], scratch_bases[l], {(s[0] + 15) / 16, (s[1] + 15) / 16},
+                      {0, s[2]}, {0, s[3]}, scratch_slots[l]};
+        if (tables[l] != nullptr &&
+            (scratch_bases[l] == 0 || scratch_slots[l] <= 0 || scratch_slots[l] > kPlanCopies)) {
+            return static_cast<int32_t>(hipErrorInvalidValue);
+        }
+    }
+    SWIK_LAUNCH_APART(nano_pass_fetch_kernel, dim3(kFetchGroups), dim3(kFetchBlock),
+                      static_cast<hipStream_t>(stream), a);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_expert_plan(
+    const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
+    uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
+    void* stream
+) {
+    if (ids == nullptr || probs == nullptr || table == nullptr || weights == nullptr ||
+        plan == nullptr || tokens <= 0 || used <= 0 || tokens * used > kPlanItems ||
+        scratch_slots < 0 || scratch_slots > kPlanCopies || (scratch_slots > 0 && scratch == 0)) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    PlanArgs a{};
+    a.ids = ids;
+    a.probs = probs;
+    a.table = table;
+    a.weights = weights;
+    a.plan = static_cast<ExpertPlan*>(plan);
+    a.scratch = scratch;
+    a.scratch_stride = scratch_stride;
+    a.down_offset = down_offset;
+    a.host_down_offset = host_down_offset;
+    a.tokens = tokens;
+    a.used = used;
+    a.scratch_slots = scratch_slots;
+    a.norm = norm;
+    a.scale = scale;
+    hipLaunchKernelGGL(nano_expert_plan_kernel, dim3(1), dim3(kPlanItems), 0,
+                       static_cast<hipStream_t>(stream), a);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_expert_fetch(
+    const void* plan, uint32_t bytes, uint32_t offset, uint32_t host_offset, void* stream
+) {
+    if (plan == nullptr || bytes == 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    // Both layouts pad the matrices to 16 bytes.
+    const FetchArgs a = {static_cast<const ExpertPlan*>(plan), (bytes + 15) / 16, offset,
+                         host_offset};
+    hipLaunchKernelGGL(nano_expert_fetch_kernel, dim3(kFetchGroups), dim3(kFetchBlock), 0,
+                       static_cast<hipStream_t>(stream), a);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+} // extern "C"

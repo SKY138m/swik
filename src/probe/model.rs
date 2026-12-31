@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::GgufFile;
 
-use super::rules::{NANO_EXPERT_COUNT, NANO_EXPERT_TOTAL_BYTES, NANO_EXPERT_USED_PER_TOKEN};
+use super::rules::{NANO_EXPERT_COUNT, NANO_EXPERT_USED_PER_TOKEN};
 use super::system::drive_for_path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,9 +24,11 @@ pub struct ModelInfo {
     pub drive: String,
     pub mount: String,
     pub fs: String,
-    /// False when no path was given or the file could not be parsed; in that
-    /// case `expert_total_bytes` is the Nano default with `used_nano_default`.
+    /// False when no path was given or the file could not be parsed.  In that
+    /// case the expert total is unknown and is reported as zero.
     pub known: bool,
+    /// Kept for probe-cache compatibility.  Model geometry is always read
+    /// from the GGUF when available; no fixed expert total is substituted.
     pub used_nano_default: bool,
 }
 
@@ -36,16 +38,16 @@ impl ModelInfo {
             path: None,
             architecture: "none".to_string(),
             expert_tensors: 0,
-            expert_total_bytes: NANO_EXPERT_TOTAL_BYTES,
+            expert_total_bytes: 0,
             expert_format: format!(
-                "none (Nano default: experts={NANO_EXPERT_COUNT}, used={NANO_EXPERT_USED_PER_TOKEN}, bytes={NANO_EXPERT_TOTAL_BYTES})"
+                "none (Nano defaults: experts={NANO_EXPERT_COUNT}, used={NANO_EXPERT_USED_PER_TOKEN})"
             ),
             file_bytes: 0,
             drive: "none".to_string(),
             mount: "none".to_string(),
             fs: "none".to_string(),
             known: false,
-            used_nano_default: true,
+            used_nano_default: false,
         }
     }
 }
@@ -74,8 +76,6 @@ pub fn parse_model(path: Option<&Path>) -> (ModelInfo, Option<String>) {
     let gguf = match GgufFile::open(path) {
         Ok(g) => g,
         Err(e) => {
-            info.used_nano_default = true;
-            info.expert_total_bytes = NANO_EXPERT_TOTAL_BYTES;
             info.architecture = "unreadable".to_string();
             info.expert_format = "unreadable".to_string();
             return (info, Some(format!("model fingerprint: {e}")));
@@ -125,4 +125,26 @@ pub fn parse_model(path: Option<&Path>) -> (ModelInfo, Option<String>) {
         }
     }
     (info, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_model_does_not_assume_iq2s_expert_bytes() {
+        let (missing, warning) = parse_model(None);
+        assert!(!missing.known);
+        assert_eq!(missing.expert_total_bytes, 0);
+        assert!(warning.is_none());
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "swik-missing-nano-{}.gguf",
+            std::process::id()
+        ));
+        let (unreadable, warning) = parse_model(Some(&missing_path));
+        assert!(!unreadable.known);
+        assert_eq!(unreadable.expert_total_bytes, 0);
+        assert!(warning.is_some());
+    }
 }

@@ -4,6 +4,26 @@
 
 use std::ffi::{c_char, c_void};
 
+/// One matrix of `my_hip_glimmer_gemv_q8_1_f32`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+pub struct SwikGemvPart {
+    pub w: *const u8,
+    pub y: *mut f32,
+    pub qt: i32,
+    pub n: i32,
+    pub at: u64,
+}
+
+/// One entry of the plan of `my_hip_glimmer_warm`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwikWarmLaunch {
+    pub at: u64,
+    pub bytes: u64,
+    pub w: [*const u8; 4],
+    pub size: [u64; 4],
+}
+
 unsafe extern "C" {
     pub fn my_hip_error_string(err: i32) -> *const c_char;
 
@@ -49,6 +69,7 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
+    pub fn my_hip_stream_create_apart(stream_out: *mut *mut c_void) -> i32;
     pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_query(stream: *mut c_void) -> i32;
@@ -296,25 +317,139 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_glimmer_gemv_qkvg_q8_1_f32(
+    pub fn my_hip_glimmer_gemv_q8_1_f32(
         x_q8_1: *const u8,
-        wq: *const u8, qt_q: i32, n_q: i32, yq: *mut f32,
-        wk: *const u8, qt_k: i32, n_k: i32, yk: *mut f32,
-        wv: *const u8, qt_v: i32, n_v: i32, yv: *mut f32,
-        wg: *const u8, qt_g: i32, n_g: i32, yg: *mut f32,
+        parts: *const SwikGemvPart,
+        count: i32,
+        lanes8: i32,
         k: i32,
+        progress: *mut u64,
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_glimmer_gemv_ffn_swiglu_q8_1_f32(
-        x_q8_1: *const u8,
-        w_gate: *const u8, qt_gate: i32,
-        w_up: *const u8, qt_up: i32,
-        gate_tmp_f32: *mut f32,
-        out_q8_1: *mut u8,
-        n_ff: i32,
+    pub fn my_hip_glimmer_gemm_x16(
+        x: *const c_void,
+        parts: *const SwikGemvPart,
+        count: i32,
         k: i32,
+        slices: i32,
+        progress: *mut u64,
         stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_high_bits(w: *const u8, high: *mut u8, n: i32, k: i32, stream: *mut c_void) -> i32;
+    pub fn my_hip_glimmer_short_head(
+        x: *const c_void,
+        w: *const u8,
+        high: *const u8,
+        n: i32,
+        k: i32,
+        rows: i32,
+        best: *mut f32,
+        list: *mut i32,
+        host_list: *mut i32,
+        y: *mut f32,
+        progress: *mut u64,
+        at: u64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_tree_attention(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        gate: *const f32,
+        out: *mut c_void,
+        d_pos: *const i32,
+        d_depths: *const i32,
+        d_mask: *const i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        window: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_draft_conv(
+        x: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        out: *mut c_void,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_draft_post(
+        x: *mut f32,
+        branch: *const f32,
+        delta: *const f32,
+        base: *const f32,
+        weight: *const f32,
+        out_f32: *mut f32,
+        out: *mut c_void,
+        dim: i32,
+        eps: f32,
+        skip: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_context_kv(
+        k: *const f32,
+        v: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        d_pos: *const i32,
+        n_kv_heads: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_to_x16(src: *const f32, rows: *const i32, x: *mut c_void, k: i32, stream: *mut c_void) -> i32;
+    pub fn my_hip_glimmer_mul_to_x16(
+        a: *const f32,
+        b: *const f32,
+        x: *mut c_void,
+        k: i32,
+        mode: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_post_norm_x16(
+        x: *mut f32,
+        delta: *const f32,
+        post_weight: *const f32,
+        next_weight: *const f32,
+        out: *mut c_void,
+        dim: i32,
+        post_eps: f32,
+        next_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_step_input(
+        host_ints: *const i32,
+        host_x: *const f32,
+        d_pos: *mut i32,
+        d_depths: *mut i32,
+        d_masks: *mut i32,
+        x: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_glimmer_warm(
+        plan: *const SwikWarmLaunch,
+        count: i32,
+        state: *mut u64,
+        groups: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_streams_side_by_side(
+        first: *mut c_void,
+        second: *mut c_void,
+        scratch: *mut u64,
+        yes: *mut i32,
     ) -> i32;
 
     pub fn my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
@@ -720,7 +855,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_sparse_norm_store_kv_f16(
+    pub fn my_hip_nano_sparse_norm_store_kv(
         k: *const f32,
         v: *const f32,
         idx_k_raw: *const f32,
@@ -733,11 +868,12 @@ unsafe extern "C" {
         token_start: i32,
         t: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         eps: f32,
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_nano_sparse_store_kv_f16(
+    pub fn my_hip_nano_sparse_store_kv(
         k: *const f32,
         v: *const f32,
         idx_k: *const f32,
@@ -747,6 +883,7 @@ unsafe extern "C" {
         token_start: i32,
         t: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -785,6 +922,7 @@ unsafe extern "C" {
         score_stride: i32,
         n_total: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         weight_scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -811,6 +949,7 @@ unsafe extern "C" {
         n_head: i32,
         index_stride: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -826,6 +965,7 @@ unsafe extern "C" {
         n_head: i32,
         index_stride: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         scale_log2: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -839,6 +979,7 @@ unsafe extern "C" {
         score_stride: i32,
         n_total: i32,
         chunk_size: i32,
+        kv_fp8: i32,
         indexer_scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -1015,6 +1156,18 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_topk_logits_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        out_scores: *mut f32,
+        m: i32,
+        n_vocab: i32,
+        top_k: i32,
+        scale: f32,
+        softcap: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_copy_tap_f32(
         src: *const f32,
         taps: *mut f32,
@@ -1033,6 +1186,8 @@ unsafe extern "C" {
         rows: i32,
         h: i32,
         side: i32,
+        ck: i32,
+        cg: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1048,6 +1203,8 @@ unsafe extern "C" {
         side: i32,
         eps: f32,
         norm_start: i32,
+        ck: i32,
+        cg: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1108,10 +1265,14 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
+    pub fn my_hip_glimmer_attention_decode_q8_1_f32(
         q: *const f32,
-        k_cache: *const f32,
-        v_cache: *const f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
         elem_gate: *const f32,
         out_q8_1: *mut u8,
         d_pos: *const i32,
@@ -1119,6 +1280,8 @@ unsafe extern "C" {
         n_kv_heads: i32,
         head_dim: i32,
         swa_window: i32,
+        freq_base: f32,
+        eps: f32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1335,32 +1498,6 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn my_hip_matmul_quant_wmma16_i8_il_fused(
-        x_i8: *const i8,
-        x_scales: *const f32,
-        x_sum16: *const f32,
-        w0: *const u8,
-        y0: *mut f32,
-        n0: i32,
-        qt0: i32,
-        w1: *const u8,
-        y1: *mut f32,
-        n1: i32,
-        qt1: i32,
-        w2: *const u8,
-        y2: *mut f32,
-        n2: i32,
-        qt2: i32,
-        w3: *const u8,
-        y3: *mut f32,
-        n3: i32,
-        qt3: i32,
-        n_ops: i32,
-        m: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
     pub fn my_hip_matmul_quant_wmma16_f16_il(
         x_f16: *const u16,
         w_il: *const u8,
@@ -1454,8 +1591,8 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn my_hip_compact_kv_rows_f32(
-        k_cache: *mut f32,
-        v_cache: *mut f32,
+        caches: *const *mut f32,
+        n_caches: i32,
         pos_start: i32,
         host_src_idx: *const i32,
         n_keep: i32,
@@ -1555,6 +1692,8 @@ unsafe extern "C" {
         host_ids: *mut u32,
         host_flag: *mut u32,
         flag_value: u32,
+        picked: *mut u32,
+        pass: u32,
         tokens: i32,
         n_embd: i32,
         n_expert: i32,
@@ -1621,6 +1760,67 @@ unsafe extern "C" {
         block_bytes: i32,
         down_offset: i32,
         up_act: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_plan(
+        ids: *const u32,
+        probs: *const f32,
+        table: *const u64,
+        weights: *mut f32,
+        plan: *mut c_void,
+        scratch: u64,
+        scratch_stride: u64,
+        scratch_slots: i32,
+        down_offset: u32,
+        host_down_offset: u32,
+        tokens: i32,
+        used: i32,
+        norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_fetch(
+        plan: *const c_void,
+        bytes: u32,
+        offset: u32,
+        host_offset: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_pass_fetch(
+        board: *mut c_void,
+        late: *mut u32,
+        ids: *const u32,
+        scratch_stride: u64,
+        items: i32,
+        pass: u32,
+        n_layers: i32,
+        tables: *const *const u64,
+        shapes: *const u32,
+        scratch_bases: *const u64,
+        scratch_slots: *const i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_fetch_probe(board: *mut c_void, seen: *mut u32, stream: *mut c_void) -> i32;
+
+    pub fn my_hip_nano_expert_planned(
+        q8_blocks: *const u8,
+        out: *mut c_void,
+        plan: *const c_void,
+        max_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        up_act: i32,
+        copied: *const u32,
+        lost: *mut u32,
+        late: *mut u32,
+        want: u32,
+        host_offset: u32,
         stream: *mut c_void,
     ) -> i32;
 

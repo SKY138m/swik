@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -132,7 +132,56 @@ impl HttpServer {
 struct HttpRequest {
     method: String,
     path: String,
+    host: Option<String>,
+    origin: Option<String>,
     body: Vec<u8>,
+}
+
+/// Write half of a connection, with the browser origin that may read the response.
+struct Responder {
+    stream: TcpStream,
+    allow_origin: Option<String>,
+}
+
+impl Responder {
+    fn cors_headers(&self) -> String {
+        match &self.allow_origin {
+            Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+            None => String::new(),
+        }
+    }
+}
+
+/// Split `host[:port]`, dropping the brackets of an IPv6 address.
+fn host_name(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// Whether a browser page from `origin` may use the server.
+///
+/// Pages served from this computer may, and so may desktop apps and browser
+/// extensions, which have their own URL schemes. Every other web page may not,
+/// including sandboxed ones, which send `null`. A page opened through an IP
+/// address may also call that same address. Host names do not get this
+/// exception because a page can point its own name at this computer.
+fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    let name = host_name(authority).to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    let Ok(ip) = name.parse::<IpAddr>() else {
+        return false;
+    };
+    ip.is_loopback() || host.and_then(|h| host_name(h).parse::<IpAddr>().ok()) == Some(ip)
 }
 
 enum ReadRequestError {
@@ -147,7 +196,10 @@ fn handle_connection(stream: TcpStream, engine: EngineHandle) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
 
     let mut write_stream = match stream.try_clone() {
-        Ok(s) => s,
+        Ok(stream) => Responder {
+            stream,
+            allow_origin: None,
+        },
         Err(_) => return,
     };
 
@@ -176,6 +228,18 @@ fn handle_connection(stream: TcpStream, engine: EngineHandle) {
 
     // Clear read timeout before streaming/waiting so idle peers don't trip it.
     let _ = stream.set_read_timeout(None);
+
+    if let Some(origin) = &req.origin {
+        if !origin_allowed(origin, req.host.as_deref()) {
+            let body = build_error_response(
+                "requests from other websites are not allowed",
+                "invalid_request_error",
+            );
+            let _ = write_json_response(&mut write_stream, 403, "Forbidden", &body);
+            return;
+        }
+        write_stream.allow_origin = Some(origin.clone());
+    }
 
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
@@ -213,7 +277,7 @@ fn handle_connection(stream: TcpStream, engine: EngineHandle) {
 
 fn read_http_request(
     read_stream: &TcpStream,
-    write_stream: &mut TcpStream,
+    write_stream: &mut Responder,
 ) -> Result<HttpRequest, ReadRequestError> {
     let mut reader = BufReader::new(read_stream);
     let mut request_line = String::new();
@@ -261,8 +325,8 @@ fn read_http_request(
         .get("expect")
         .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
     {
-        let _ = write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = write_stream.flush();
+        let _ = write_stream.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = write_stream.stream.flush();
     }
 
     let is_chunked = headers
@@ -289,7 +353,13 @@ fn read_http_request(
         Vec::new()
     };
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        host: headers.remove("host"),
+        origin: headers.remove("origin"),
+        body,
+    })
 }
 
 fn read_chunked_body(reader: &mut BufReader<&TcpStream>) -> Result<Vec<u8>, ReadRequestError> {
@@ -338,7 +408,7 @@ fn read_chunked_body(reader: &mut BufReader<&TcpStream>) -> Result<Vec<u8>, Read
 
 fn handle_chat_completions(
     peer_stream: &TcpStream,
-    write_stream: &mut TcpStream,
+    write_stream: &mut Responder,
     body_bytes: &[u8],
     engine: &EngineHandle,
 ) {
@@ -394,7 +464,7 @@ fn handle_chat_completions(
 
 fn handle_non_streaming_response(
     peer_stream: &TcpStream,
-    write_stream: &mut TcpStream,
+    write_stream: &mut Responder,
     model_id: &str,
     created: u64,
     job: crate::server::engine::SubmittedJob,
@@ -436,7 +506,7 @@ fn handle_non_streaming_response(
 
 fn handle_streaming_response(
     peer_stream: &TcpStream,
-    write_stream: &mut TcpStream,
+    write_stream: &mut Responder,
     model_id: &str,
     created: u64,
     wire_opts: OpenAiWireOptions,
@@ -533,7 +603,7 @@ fn error_type(err: &EngineError) -> &'static str {
     }
 }
 
-fn write_engine_error(stream: &mut TcpStream, err: &EngineError) -> io::Result<()> {
+fn write_engine_error(stream: &mut Responder, err: &EngineError) -> io::Result<()> {
     let (status, reason) = match err.kind {
         ErrorKind::InvalidRequest => (400, "Bad Request"),
         ErrorKind::Internal => (500, "Internal Server Error"),
@@ -544,7 +614,7 @@ fn write_engine_error(stream: &mut TcpStream, err: &EngineError) -> io::Result<(
 }
 
 /// End a stream whose 200 headers are already out with an error chunk.
-fn write_sse_error(stream: &mut TcpStream, err: &EngineError) -> io::Result<()> {
+fn write_sse_error(stream: &mut Responder, err: &EngineError) -> io::Result<()> {
     let body = build_error_response(&err.message, error_type(err));
     write_sse_bytes(stream, format_sse_data(&body).as_bytes())?;
     write_sse_bytes(stream, SSE_DONE.as_bytes())
@@ -568,20 +638,22 @@ fn is_peer_disconnected(stream: &TcpStream) -> bool {
     disconnected
 }
 
-fn write_cors_preflight(stream: &mut TcpStream) -> io::Result<()> {
-    stream.write_all(
-        b"HTTP/1.1 204 No Content\r\n\
-          Access-Control-Allow-Origin: *\r\n\
-          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-          Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-          Content-Length: 0\r\n\
-          Connection: close\r\n\r\n",
-    )?;
-    stream.flush()
+fn write_cors_preflight(stream: &mut Responder) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         {}\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+        stream.cors_headers()
+    );
+    stream.stream.write_all(header.as_bytes())?;
+    stream.stream.flush()
 }
 
 fn write_json_response(
-    stream: &mut TcpStream,
+    stream: &mut Responder,
     status: u16,
     reason: &str,
     body: &Value,
@@ -590,29 +662,164 @@ fn write_json_response(
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         {}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
+        stream.cors_headers(),
         payload.len()
     );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&payload)?;
-    stream.flush()
+    stream.stream.write_all(header.as_bytes())?;
+    stream.stream.write_all(&payload)?;
+    stream.stream.flush()
 }
 
-fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
-    stream.write_all(
-        b"HTTP/1.1 200 OK\r\n\
-          Content-Type: text/event-stream; charset=utf-8\r\n\
-          Cache-Control: no-cache\r\n\
-          Connection: close\r\n\
-          X-Accel-Buffering: no\r\n\
-          Access-Control-Allow-Origin: *\r\n\r\n",
-    )?;
-    stream.flush()
+fn write_sse_headers(stream: &mut Responder) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         {}\
+         Connection: close\r\n\
+         X-Accel-Buffering: no\r\n\r\n",
+        stream.cors_headers()
+    );
+    stream.stream.write_all(header.as_bytes())?;
+    stream.stream.flush()
 }
 
-fn write_sse_bytes(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    stream.write_all(data)?;
-    stream.flush()
+fn write_sse_bytes(stream: &mut Responder, data: &[u8]) -> io::Result<()> {
+    stream.stream.write_all(data)?;
+    stream.stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::engine::ServerEngine;
+    use crate::server::fake::{FakeBehavior, FakeChatBackend, FakeTrace};
+
+    const CHAT: &str = r#"{"messages":[{"role":"user","content":"hi"}],"stream":STREAM}"#;
+
+    /// Send one request to a fresh server; return the response and how many
+    /// requests reached the model.
+    fn send(method: &str, path: &str, headers: &[&str], body: &str) -> (String, usize) {
+        let trace = Arc::new(FakeTrace::default());
+        let backend =
+            FakeChatBackend::new("nano-fake", 4096, FakeBehavior::Fixed("hello there".into()))
+                .with_trace(Arc::clone(&trace));
+        let engine = ServerEngine::spawn(Box::new(backend));
+        let server = HttpServer::bind("127.0.0.1:0", engine.handle())
+            .unwrap()
+            .spawn();
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        let mut request = format!("{method} {path} HTTP/1.1\r\n");
+        for header in headers {
+            request.push_str(header);
+            request.push_str("\r\n");
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let started = trace.requests_started.lock().unwrap().len();
+        (response, started)
+    }
+
+    #[test]
+    fn origins_from_this_computer_and_apps_are_allowed() {
+        for origin in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://LOCALHOST:3000",
+            "http://ui.localhost:5173",
+            "http://127.0.0.1:8080",
+            "http://[::1]:3000",
+            "app://obsidian.md",
+            "vscode-webview://1a2b3c",
+            "chrome-extension://abcdef",
+        ] {
+            assert!(origin_allowed(origin, Some("127.0.0.1:8080")), "{origin}");
+        }
+    }
+
+    #[test]
+    fn origins_from_other_websites_are_refused() {
+        for origin in [
+            "https://example.com",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://notlocalhost",
+            "http://192.168.0.9:3000",
+            "null",
+            "",
+        ] {
+            assert!(!origin_allowed(origin, Some("127.0.0.1:8080")), "{origin}");
+        }
+        // A name that its owner pointed at this computer matches its own Host.
+        assert!(!origin_allowed("http://example.com:8080", Some("example.com:8080")));
+    }
+
+    #[test]
+    fn a_page_opened_by_ip_may_call_the_same_ip() {
+        let origin = "http://192.168.0.5:3000";
+        assert!(origin_allowed(origin, Some("192.168.0.5:8080")));
+        assert!(!origin_allowed(origin, Some("192.168.0.6:8080")));
+        assert!(!origin_allowed(origin, None));
+    }
+
+    #[test]
+    fn another_website_never_reaches_the_model() {
+        let headers = ["Host: 127.0.0.1:8080", "Origin: https://example.com"];
+        for stream in ["false", "true"] {
+            let (response, started) = send(
+                "POST",
+                "/v1/chat/completions",
+                &headers,
+                &CHAT.replace("STREAM", stream),
+            );
+            assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+            assert!(!response.contains("Access-Control-Allow-Origin"));
+            assert_eq!(started, 0);
+        }
+        for (method, path) in [("OPTIONS", "/v1/chat/completions"), ("GET", "/v1/models")] {
+            let (response, _) = send(method, path, &headers, "");
+            assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+            assert!(!response.contains("Access-Control-Allow-Origin"));
+        }
+    }
+
+    #[test]
+    fn a_local_page_can_read_json_and_streams() {
+        let headers = ["Host: localhost:8080", "Origin: http://localhost:3000"];
+        let allow = "Access-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\n";
+        for stream in ["false", "true"] {
+            let (response, started) = send(
+                "POST",
+                "/v1/chat/completions",
+                &headers,
+                &CHAT.replace("STREAM", stream),
+            );
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.contains(allow), "{response}");
+            assert_eq!(started, 1);
+        }
+        let (response, _) = send("OPTIONS", "/v1/chat/completions", &headers, "");
+        assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
+        assert!(response.contains(allow), "{response}");
+    }
+
+    #[test]
+    fn programs_that_send_no_origin_still_work() {
+        for host in ["Host: 127.0.0.1:8080", "Host: host.docker.internal:8080"] {
+            let (response, started) = send(
+                "POST",
+                "/v1/chat/completions",
+                &[host],
+                &CHAT.replace("STREAM", "false"),
+            );
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(!response.contains("Access-Control-Allow-Origin"));
+            assert_eq!(started, 1);
+        }
+    }
 }

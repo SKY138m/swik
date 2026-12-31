@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main, nightly]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, nightly]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+# Keep the names "CPU tests" and "Type check": CONTRIBUTING.md and branch rules
+# refer to them.
+jobs:
+  cpu:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: CPU tests
+            os: ubuntu-24.04
+          - name: CPU tests (Windows)
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --locked --no-default-features
+
+  type-check:
+    name: Type check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the oldest supported Rust, from Cargo.toml
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - run: cargo check --locked --all-targets --no-default-features
+      # `cargo check` never links, so the kernels do not have to be real here.
+      - run: cargo check --locked --all-targets
+        env:
+          HIPCC: "true"
+          AR: "true"
+
+  hip:
+    name: HIP release (${{ matrix.gpu }})
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [gfx1200, gfx1201]
+    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 keeps the glibc requirement of the released binaries low.
+    container: rocm/dev-ubuntu-22.04:7.1.1
+    timeout-minutes: 45
+    env:
+      HIP_ARCHS: ${{ matrix.gpu }}
+      # Lets the binaries find libamdhip64 in the standard ROCm location.
+      RUSTFLAGS: -C link-arg=-Wl,-rpath,/opt/rocm/lib
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo build --release --locked
+      # The unit tests of the `hip` feature do not need a GPU.
+      - run: cargo test --release --locked --lib
+      - name: Package
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          name="swik-$VERSION-linux-x86_64-$HIP_ARCHS"
+          mkdir -p "dist/$name"
+          cp target/release/{swik,nano_run} LICENSE THIRD_PARTY.md "dist/$name/"
+          "dist/$name/swik" --help > /dev/null
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: swik-linux-x86_64-${{ matrix.gpu }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [cpu, type-check, hip]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # A release drafted on the website already exists when its tag arrives.
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --generate-notes "${flags[@]}"
+          gh release upload "$TAG" --clobber -- *.tar.gz SHA256SUMS

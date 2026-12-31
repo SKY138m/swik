@@ -175,6 +175,18 @@ int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void
     return static_cast<int32_t>(hipMemcpy(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice));
 }
 
+// ROCm shares its few hardware queues among all ordinary streams and hands them
+// out anew while they are in use.  Streams of another priority have queues of
+// their own, so this one never sits behind a launch that waits for it.
+int32_t my_hip_stream_create_apart(void** stream_out) {
+    int least = 0, greatest = 0;
+    hipError_t err = hipDeviceGetStreamPriorityRange(&least, &greatest);
+    if (err != hipSuccess) return static_cast<int32_t>(err);
+    if (greatest >= 0) return static_cast<int32_t>(hipErrorNotSupported);
+    return static_cast<int32_t>(
+        hipStreamCreateWithPriority(reinterpret_cast<hipStream_t*>(stream_out), 0, greatest));
+}
+
 int32_t my_hip_stream_create(void** stream_out) {
     hipStream_t s = nullptr;
     hipError_t err = hipStreamCreate(&s);

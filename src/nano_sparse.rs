@@ -1,21 +1,26 @@
 //! NemoChonk (Nano) sparse-attention support.
 //!
 //! This module starts with the chunked KV cache used by the eight
-//! sparse-attention layers.  Each layer has three independent FP16 caches:
-//! K (256), V (256) and indexer K (128).  Rows are allocated in chunks of
-//! 4096 tokens; the device address of every chunk is written into a small
-//! table so kernels can follow the table instead of a contiguous allocation.
+//! sparse-attention layers.  Each layer has three independent caches: K (256),
+//! V (256) and indexer K (128).  Rows are allocated in chunks of 4096 tokens;
+//! the device address of every chunk is written into a small table so kernels
+//! can follow the table instead of a contiguous allocation.
+//!
+//! Rows are FP8 or FP16 ([`KvFormat`]).  An FP8 chunk holds the E4M3 rows of all
+//! its tokens, then one scale byte per 128 values of every row; `KvRows` in
+//! `hip/nano_sparse.hip` describes the bytes.
 //!
 //! The cache is lazy: a chunk is allocated only when a token first lands in
-//! it.  This keeps 262K-token capacity within about 2.5 GiB for all eight
-//! layers while allowing short contexts to use only the first chunk per
-//! layer.  FP16 is the default format; the FP8 slot is reserved.
+//! it.  Capacity for 262K tokens takes about 1.3 GiB for all eight layers in
+//! FP8 and 2.5 GiB in FP16, while short contexts use only the first chunk per
+//! layer.
 
 use crate::gpu::{self, DeviceBuf, GpuStream, HostPinnedBuf, PinnedUpload};
 use crate::gguf::GgufFile;
 use crate::glimmer_gpu::GpuQuantMatrix;
 use crate::nano::cpu::NanoCpuModel;
-use crate::nano::config::{KvFormat, NanoConfig};
+use crate::nano::config::{FP8_KV_GROUP, KvFormat, NanoConfig};
+use crate::nano::fp8;
 use crate::nano_gpu::NanoNormed;
 use crate::nano_profile;
 use half::f16;
@@ -33,7 +38,7 @@ struct SparseVerifyIdx {
     nsel_dev: DeviceBuf<i32>,
 }
 
-/// One sparse-attention layer's chunked FP16 cache.
+/// One sparse-attention layer's chunked cache.
 pub struct SparseKvLayerCache {
     key_length: usize,
     value_length: usize,
@@ -46,9 +51,9 @@ pub struct SparseKvLayerCache {
     /// True when the chunk storage is owned by the shared KV/expert arena
     /// instead of this cache.
     external: bool,
-    k_chunks: Vec<DeviceBuf<u16>>,
-    v_chunks: Vec<DeviceBuf<u16>>,
-    idx_chunks: Vec<DeviceBuf<u16>>,
+    k_chunks: Vec<DeviceBuf<u8>>,
+    v_chunks: Vec<DeviceBuf<u8>>,
+    idx_chunks: Vec<DeviceBuf<u8>>,
     k_addrs: Vec<u64>,
     v_addrs: Vec<u64>,
     idx_addrs: Vec<u64>,
@@ -120,11 +125,6 @@ impl SparseKvLayerCache {
                 "unsupported sparse cache widths: key={key_length}, value={value_length}, indexer={indexer_length}"
             ));
         }
-        if format != KvFormat::F16 {
-            return Err(
-                "FP8 sparse KV cache is reserved but not implemented yet; use F16".into(),
-            );
-        }
         if max_tokens == 0 {
             return Err("sparse KV capacity must be positive".into());
         }
@@ -179,6 +179,11 @@ impl SparseKvLayerCache {
         self.format
     }
 
+    /// Bytes of one chunk of rows of `width` values.
+    fn chunk_bytes(&self, width: usize) -> usize {
+        self.chunk_size * self.format.row_bytes(width)
+    }
+
     pub fn k_table(&self) -> &DeviceBuf<u64> {
         &self.k_table
     }
@@ -216,11 +221,11 @@ impl SparseKvLayerCache {
         }
         for _ in self.k_chunks.len()..need_chunks {
             self.k_chunks
-                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.key_length)?);
+                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.key_length))?);
             self.v_chunks
-                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.value_length)?);
+                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.value_length))?);
             self.idx_chunks
-                .push(DeviceBuf::<u16>::alloc(self.chunk_size * self.indexer_length)?);
+                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.indexer_length))?);
         }
 
         self.refresh_tables(stream)
@@ -335,7 +340,7 @@ impl SparseKvLayerCache {
 
     /// Append `t` tokens.  `k`, `v` and `idx_k` are FP32 device rows, each
     /// `[t, width]`.  `idx_k` must already be the LayerNormed indexer key.
-    /// The kernel rounds them to FP16 and stores them at the absolute token
+    /// The kernel rounds them to the cache format and stores them at the token
     /// positions `self.tokens .. self.tokens + t`.
     pub fn append_device(
         &mut self,
@@ -345,7 +350,7 @@ impl SparseKvLayerCache {
         stream: &GpuStream,
     ) -> Result<(), String> {
         let (t, new_tokens) = self.append_begin(k, v, idx_k, stream)?;
-        gpu::nano_sparse_store_kv_f16(
+        gpu::nano_sparse_store_kv(
             k,
             v,
             idx_k,
@@ -355,6 +360,7 @@ impl SparseKvLayerCache {
             self.tokens,
             t,
             self.chunk_size,
+            self.format,
             Some(stream),
         )?;
         self.tokens = new_tokens;
@@ -376,7 +382,7 @@ impl SparseKvLayerCache {
         stream: &GpuStream,
     ) -> Result<(), String> {
         let (t, new_tokens) = self.append_begin(k, v, idx_k_raw, stream)?;
-        gpu::nano_sparse_norm_store_kv_f16(
+        gpu::nano_sparse_norm_store_kv(
             k,
             v,
             idx_k_raw,
@@ -389,6 +395,7 @@ impl SparseKvLayerCache {
             self.tokens,
             t,
             self.chunk_size,
+            self.format,
             eps,
             Some(stream),
         )?;
@@ -450,61 +457,30 @@ impl SparseKvLayerCache {
             return Ok(());
         }
         let first = self.tokens - tail;
-        let cs = self.chunk_size;
+        let (cs, format) = (self.chunk_size, self.format);
         for (chunks, width) in [
             (&mut self.k_chunks, self.key_length),
             (&mut self.v_chunks, self.value_length),
             (&mut self.idx_chunks, self.indexer_length),
         ] {
-            let mut tmp =
-                DeviceBuf::<u16>::alloc(tail.checked_mul(width).ok_or("cache size overflow")?)?;
-            let mut done = 0usize;
-            while done < tail {
-                let pos = first + done;
-                let chunk = pos / cs;
-                let off = pos - chunk * cs;
-                let take = (cs - off).min(tail - done);
-                gpu::memcpy_d2d(
-                    &mut tmp,
-                    done * width,
-                    &chunks[chunk],
-                    off * width,
-                    take * width,
-                    Some(stream),
-                )?;
-                done += take;
-            }
-            let mut done = 0usize;
-            while done < tail {
-                let dst_pos = sink + done;
-                let chunk = dst_pos / cs;
-                let off = dst_pos - chunk * cs;
-                let take = (cs - off).min(tail - done);
-                gpu::memcpy_d2d(
-                    &mut chunks[chunk],
-                    off * width,
-                    &tmp,
-                    done * width,
-                    take * width,
-                    Some(stream),
-                )?;
-                done += take;
+            for (base, stride) in row_parts(format, cs, width) {
+                move_rows(chunks, base, stride, cs, first, sink, tail, stream)?;
             }
         }
         self.tokens = total_keep;
         Ok(())
     }
 
-    /// Read one token's raw FP16 Q-word for a cache kind.  This copies the
-    /// whole chunk and is intended for checks, not the hot path.
-    fn read_token_raw(
+    /// Read the stored bytes of one token's row: its values, then its FP8 scale
+    /// bytes.  This is intended for checks, not the hot path.
+    fn read_row(
         &self,
-        chunks: &[DeviceBuf<u16>],
+        chunks: &[DeviceBuf<u8>],
         addrs: &[u64],
         width: usize,
         token: usize,
         stream: &GpuStream,
-    ) -> Result<Vec<u16>, String> {
+    ) -> Result<Vec<u8>, String> {
         if token >= self.tokens {
             return Err(format!(
                 "sparse cache token {token} is outside {} stored tokens",
@@ -513,69 +489,126 @@ impl SparseKvLayerCache {
         }
         let chunk = token / self.chunk_size;
         let off = token - chunk * self.chunk_size;
-        if self.external {
-            let addr = *addrs
-                .get(chunk)
-                .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
-            let mut out = vec![0u16; width];
+        let base = if self.external {
+            addrs.get(chunk).copied()
+        } else {
+            chunks.get(chunk).map(|c| c.device_ptr() as u64)
+        }
+        .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
+        let mut out = vec![0u8; self.format.row_bytes(width)];
+        let mut done = 0;
+        for (part, stride) in row_parts(self.format, self.chunk_size, width) {
+            let to = &mut out[done..done + stride];
             gpu::memcpy_d2h_async(
-                out.as_mut_ptr() as *mut std::ffi::c_void,
-                (addr + (off * width * 2) as u64) as *const std::ffi::c_void,
-                width * 2,
+                to.as_mut_ptr() as *mut std::ffi::c_void,
+                (base + (part + off * stride) as u64) as *const std::ffi::c_void,
+                stride,
                 Some(stream),
             )?;
-            stream.sync()?;
-            Ok(out)
-        } else {
-            let raw = chunks
-                .get(chunk)
-                .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?
-                .to_vec(Some(stream))?;
-            Ok(raw[off * width..(off + 1) * width].to_vec())
+            done += stride;
+        }
+        stream.sync()?;
+        Ok(out)
+    }
+
+    fn decode_row(&self, row: &[u8], width: usize) -> Vec<f32> {
+        match self.format {
+            KvFormat::F16 => row
+                .chunks_exact(2)
+                .map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect(),
+            KvFormat::Fp8 => {
+                let (codes, scales) = row.split_at(width);
+                let groups = codes.chunks(FP8_KV_GROUP).zip(scales);
+                groups
+                    .flat_map(|(group, &scale)| group.iter().map(move |&c| fp8::decode(c, scale)))
+                    .collect()
+            }
         }
     }
 
-    pub fn read_k_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
-        self.read_token_raw(&self.k_chunks, &self.k_addrs, self.key_length, token, stream)
+    pub fn read_k_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
+        self.read_row(&self.k_chunks, &self.k_addrs, self.key_length, token, stream)
     }
 
-    pub fn read_v_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
-        self.read_token_raw(&self.v_chunks, &self.v_addrs, self.value_length, token, stream)
+    pub fn read_v_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
+        self.read_row(&self.v_chunks, &self.v_addrs, self.value_length, token, stream)
     }
 
-    pub fn read_idx_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u16>, String> {
-        self.read_token_raw(
-            &self.idx_chunks,
-            &self.idx_addrs,
-            self.indexer_length,
-            token,
-            stream,
-        )
+    pub fn read_idx_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
+        self.read_row(&self.idx_chunks, &self.idx_addrs, self.indexer_length, token, stream)
     }
 
     pub fn read_k(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
-        Ok(self
-            .read_k_raw(token, stream)?
-            .into_iter()
-            .map(|bits| f16::from_bits(bits).to_f32())
-            .collect())
+        Ok(self.decode_row(&self.read_k_raw(token, stream)?, self.key_length))
     }
 
     pub fn read_v(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
-        Ok(self
-            .read_v_raw(token, stream)?
-            .into_iter()
-            .map(|bits| f16::from_bits(bits).to_f32())
-            .collect())
+        Ok(self.decode_row(&self.read_v_raw(token, stream)?, self.value_length))
     }
 
     pub fn read_idx(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
-        Ok(self
-            .read_idx_raw(token, stream)?
-            .into_iter()
-            .map(|bits| f16::from_bits(bits).to_f32())
-            .collect())
+        Ok(self.decode_row(&self.read_idx_raw(token, stream)?, self.indexer_length))
     }
+}
+
+/// Where the rows of a chunk lie: `(first byte, bytes per row)` of the values,
+/// and for FP8 of the scale bytes behind them.
+fn row_parts(format: KvFormat, chunk_size: usize, width: usize) -> Vec<(usize, usize)> {
+    match format {
+        KvFormat::F16 => vec![(0, width * 2)],
+        KvFormat::Fp8 => vec![(0, width), (chunk_size * width, width.div_ceil(FP8_KV_GROUP))],
+    }
+}
+
+/// Copy `count` rows from position `from` to position `to` in one part of a
+/// chunk list, through a temporary buffer.
+#[allow(clippy::too_many_arguments)]
+fn move_rows(
+    chunks: &mut [DeviceBuf<u8>],
+    base: usize,
+    stride: usize,
+    chunk_size: usize,
+    from: usize,
+    to: usize,
+    count: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    let mut tmp =
+        DeviceBuf::<u8>::alloc(count.checked_mul(stride).ok_or("cache size overflow")?)?;
+    // Runs of rows that stay inside one chunk: (chunk, first byte, row, rows).
+    let runs = |start: usize| {
+        let mut done = 0;
+        std::iter::from_fn(move || {
+            let pos = start + done;
+            let off = pos % chunk_size;
+            let take = (chunk_size - off).min(count - done);
+            let run = (pos / chunk_size, base + off * stride, done, take);
+            done += take;
+            (take > 0).then_some(run)
+        })
+    };
+    for (chunk, byte, row, rows) in runs(from) {
+        gpu::memcpy_d2d(
+            &mut tmp,
+            row * stride,
+            &chunks[chunk],
+            byte,
+            rows * stride,
+            Some(stream),
+        )?;
+    }
+    for (chunk, byte, row, rows) in runs(to) {
+        gpu::memcpy_d2d(
+            &mut chunks[chunk],
+            byte,
+            &tmp,
+            row * stride,
+            rows * stride,
+            Some(stream),
+        )?;
+    }
+    Ok(())
 }
 
 /// Sparse-attention KV caches for all sparse layers of a model.
@@ -589,7 +622,10 @@ pub struct SparseKvCache {
 impl SparseKvCache {
     /// Bytes of one shared 4,096-token chunk across every sparse layer.
     pub fn shared_chunk_bytes(cfg: &NanoConfig) -> usize {
-        let row = (cfg.key_length + cfg.value_length + cfg.indexer_head_size) * 2;
+        let row: usize = [cfg.key_length, cfg.value_length, cfg.indexer_head_size]
+            .map(|width| cfg.kv_format.row_bytes(width))
+            .iter()
+            .sum();
         (0..cfg.n_layer)
             .filter(|&il| !cfg.is_gdp(il))
             .count()
@@ -681,13 +717,10 @@ impl SparseKvCache {
         let mut off = base;
         for layer in self.layers.iter_mut().flatten() {
             let k = off;
-            let v = k
-                + (layer.chunk_size * layer.key_length * 2) as u64;
-            let idx = v
-                + (layer.chunk_size * layer.value_length * 2) as u64;
+            let v = k + layer.chunk_bytes(layer.key_length) as u64;
+            let idx = v + layer.chunk_bytes(layer.value_length) as u64;
             layer.install_chunk(chunk, k, v, idx, stream)?;
-            off = idx
-                + (layer.chunk_size * layer.indexer_length * 2) as u64;
+            off = idx + layer.chunk_bytes(layer.indexer_length) as u64;
         }
         Ok(())
     }
@@ -782,7 +815,7 @@ fn check_shape(
 }
 
 /// Diagnostic outputs of one sparse layer call.  `k`/`v`/`idx_k` are the F32
-/// projection/normalization values before the cache stores them in FP16.
+/// projection/normalization values before the cache rounds them.
 pub struct SparseForwardDebug {
     pub q: DeviceBuf<f32>,
     pub k: DeviceBuf<f32>,
@@ -1137,6 +1170,7 @@ impl NanoSparseModel {
                 n_total,
                 n_total,
                 cache.chunk_size(),
+                cache.format(),
                 self.indexer_scale,
                 Some(stream),
             )?;
@@ -1243,6 +1277,7 @@ impl NanoSparseModel {
             n_head,
             top_k,
             cache.chunk_size(),
+            cache.format(),
             self.attention_scale,
             Some(stream),
         )?;
@@ -1473,6 +1508,7 @@ impl NanoSparseModel {
                     n_total,
                     n_total,
                     cache.chunk_size(),
+                    cache.format(),
                     self.indexer_scale,
                     Some(stream),
                 )?;
@@ -1533,6 +1569,7 @@ impl NanoSparseModel {
             n_head,
             top_k,
             cache.chunk_size(),
+            cache.format(),
             scale_log2,
             Some(stream),
         )?;

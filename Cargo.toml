@@ -2,6 +2,7 @@
 name = "swik"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "Clean, readable RDNA4 (HIP C++ / Rust) inference engine for Glimmer 1.5 30B"
 
@@ -71,6 +72,11 @@ required-features = ["hip"]
 [[bin]]
 name = "nano_kernel_check"
 path = "src/bin/nano_kernel_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_dflash_check"
+path = "src/bin/nano_dflash_check.rs"
 required-features = ["hip"]
 
 [[bin]]

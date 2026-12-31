@@ -3,7 +3,8 @@
 //! For every supported quantization type:
 //!   1. repack a real tensor slice into Tile16 and into IL,
 //!   2. unpack IL back to Tile16 and require byte-exact equality,
-//!   3. compare the IU8 and FP16 verify matmuls over Tile16 vs IL.
+//!   3. compare the IU8 and FP16 verify matmuls over Tile16 vs IL,
+//!   4. compare the draft verify kernel (`glimmer_gemm_x16`) with FP16.
 //!
 //! RP2_IQ1 is an exec-time repack of IQ1_S/IQ1_M, so it is converted first and
 //! then checked the same way.
@@ -112,6 +113,74 @@ fn check_il(
         .fold(0.0f32, f32::max);
     println!("           f16_tile16_vs_f16_il max_abs={f16_max_abs:.3e}");
     assert!(f16_max_abs < 1e-4, "{tag}: IL f16 matmul differs: max_abs={f16_max_abs}");
+
+    // The kernel that drafts are verified with, on int8 activations, against FP16.
+    if m == 16 {
+        let mut d_x16 = DeviceBuf::<u8>::alloc(cols / 256 * gpu::X16_BYTES)?;
+        gpu::glimmer_to_x16(&d_x, None, &mut d_x16, cols, Some(stream))?;
+        let mut y_gemm = DeviceBuf::<f32>::alloc(m * n_rows)?;
+        let mut parts = [gpu::GemvPart { w: &d_il, y: &mut y_gemm, ggml_type: exec_type, n: n_rows }];
+        gpu::glimmer_gemm_x16(&d_x16, &mut parts, cols, &mut gpu::GlimmerWarmer::new(16, 4)?, Some(stream))?;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (a, b) in h_yf16.iter().zip(y_gemm.to_vec(Some(stream))?) {
+            num += ((a - b) as f64).powi(2);
+            den += (*a as f64).powi(2);
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        println!("           f16_tile16_vs_gemm_x16 rel_l2={rel:.3e}");
+        assert!(rel < 0.02, "{tag}: gemm over X16 differs: rel_l2={rel}");
+    }
+    Ok(())
+}
+
+/// The best tokens by the high bits of the output matrix, against its full product.
+fn check_short_head(gguf: &GgufFile, stream: &GpuStream) -> Result<(), Box<dyn std::error::Error>> {
+    let info = gguf.tensor_info("output.weight")?;
+    if info.dtype != GgmlType::IQ4XS {
+        return Ok(());
+    }
+    let (cols, n) = (info.dims[0] as usize, info.dims[1] as usize);
+    let raw = DeviceBuf::from_slice(gguf.tensor_bytes(info), Some(stream))?;
+    let mut w = DeviceBuf::<u8>::alloc(raw.len())?;
+    gpu::repack_il(&raw, &mut w, info.dtype.to_u32(), n, cols, Some(stream))?;
+    let high = gpu::glimmer_high_bits(&w, n, cols, Some(stream))?;
+    // Vectors near rows of the matrix itself, so that a few tokens stand out.
+    let picks: Vec<usize> = (0..16).map(|t| (t * 12_345 + 777) % n).collect();
+    let row_bytes = cols / 256 * 136;
+    let mut x = vec![0.0f32; 16 * cols];
+    for (t, x) in x.chunks_exact_mut(cols).enumerate() {
+        let at = picks[t] * row_bytes;
+        swik::nano::quant::dequantize_row(info.dtype, &gguf.tensor_bytes(info)[at..at + row_bytes], x)?;
+        let most = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, v) in x.iter_mut().enumerate() {
+            *v += most * (((i * 7 + t * 13) as u64).wrapping_mul(2654435761) & 0xFFFF) as f32 / 65536.0;
+        }
+    }
+    let mut x16 = DeviceBuf::<u8>::alloc(cols / 256 * gpu::X16_BYTES)?;
+    gpu::glimmer_to_x16(&DeviceBuf::from_slice(&x, Some(stream))?, None, &mut x16, cols, Some(stream))?;
+    let mut warmer = gpu::GlimmerWarmer::new(16, 4)?;
+    let mut y = DeviceBuf::<f32>::alloc(16 * n)?;
+    let mut parts = [gpu::GemvPart { w: &w, y: &mut y, ggml_type: info.dtype.to_u32(), n }];
+    gpu::glimmer_gemm_x16(&x16, &mut parts, cols, &mut warmer, Some(stream))?;
+    let full = y.to_vec(Some(stream))?;
+    let mut io = gpu::GlimmerStepIo::new(16, gpu::GlimmerShortHead::WORDS)?;
+    let mut head = gpu::GlimmerShortHead::new(n)?;
+    let short = head.record(&x16, &w, &high, [n, cols], 16, &io, 0, &mut warmer, Some(stream))?.to_vec(Some(stream))?;
+    let list = io.results(stream)?;
+    let len = gpu::GlimmerShortHead::row_len();
+    let tiles = short[..len].iter().filter(|v| **v > f32::MIN).count() / 16;
+    let mut missed = 0;
+    for t in 0..16 {
+        let (full, short) = (&full[t * n..(t + 1) * n], &short[t * len..t * len + tiles * 16]);
+        for (i, v) in short.iter().enumerate() {
+            assert_eq!(v.to_bits(), full[gpu::GlimmerStepIo::short_token(list, i)].to_bits(), "short head: other logits");
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.select_nth_unstable_by(16, |a, b| full[*b].total_cmp(&full[*a]));
+        missed += order[..16].iter().filter(|&&i| !list[..tiles].contains(&(i as u32 / 16))).count();
+    }
+    println!("  short head: {tiles} of {} tiles, {missed} of 256 best tokens missed", n / 16);
+    assert!((16..=1024).contains(&tiles) && missed <= 8, "short head misses tokens");
     Ok(())
 }
 
@@ -171,6 +240,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let d_raw = DeviceBuf::from_slice(slice, Some(&stream))?;
         check_il(&tag, name, &d_raw, n_rows, cols, m, qt.to_u32(), &stream)?;
     }
+
+    check_short_head(&gguf, &stream)?;
 
     // RP2_IQ1: convert a 16-row IQ1_S slice and check exec type 50 the same way.
     let mut iq1s: Option<(usize, String)> = None;
