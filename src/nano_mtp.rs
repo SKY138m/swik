@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glimmer_gpu::GpuQuantMatrix;
-use crate::sampling::TokenSampler;
+use crate::sampling::{SampledDist, TokenSampler};
 use crate::shortlist::Shortlist;
 use crate::gpu::{self, DeviceBuf, GpuEvent, GpuStream, HostPinnedBuf};
 use crate::nano::config::{KvFormat, NanoConfig};
@@ -1200,7 +1200,7 @@ impl NanoMtpModel {
         head_rows: usize,
         sampler: Option<&mut TokenSampler>,
         stream: &GpuStream,
-    ) -> Result<(u32, f32), String> {
+    ) -> Result<(u32, f32, Option<SampledDist>), String> {
         if self.calibration {
             return Err("calibration runs whole MTP steps".into());
         }
@@ -1365,9 +1365,18 @@ impl NanoMtpModel {
         self.calls += 1;
 
         let short = window.and_then(|_| self.shortlist.as_ref()?.row(0));
-        let next_id = match (sampler, short) {
-            (None, _) => unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
-            (Some(sampler), Some(candidates)) => sampler.sample_candidates(candidates)?,
+        let (next_id, distribution) = match (sampler, short) {
+            (None, _) => (
+                unsafe { *(self.next_idx_pinned.as_ptr() as *const i32) as u32 },
+                None,
+            ),
+            (Some(sampler), Some(candidates)) => {
+                let distribution = sampler
+                    .distribution_candidates(candidates)
+                    .unwrap_or_else(|| SampledDist::delta(0));
+                let next = sampler.sample_distribution(&distribution);
+                (next, Some(distribution))
+            }
             (Some(sampler), None) => {
                 let host = match self.logits_pinned.as_mut() {
                     Some(host) => host,
@@ -1384,13 +1393,19 @@ impl NanoMtpModel {
                 stream.sync()?;
                 // SAFETY: the buffer holds `n_vocab >= rows` floats and the
                 // copy has ended.
-                sampler.sample_logits(unsafe {
-                    std::slice::from_raw_parts(host.as_ptr() as *const f32, rows)
-                })?
+                let logits =
+                    unsafe { std::slice::from_raw_parts(host.as_ptr() as *const f32, rows) };
+                if sampler.params().is_greedy() {
+                    (sampler.sample_logits(logits)?, None)
+                } else {
+                    let distribution = sampler.distribution_logits(logits)?;
+                    let next = sampler.sample_distribution(&distribution);
+                    (next, Some(distribution))
+                }
             }
         };
         let margin = unsafe { *(self.margin_pinned.as_ptr() as *const f32) };
-        Ok((next_id, margin))
+        Ok((next_id, margin, distribution))
     }
 
     /// Like [`Self::forward_step`], allowing greedy `next_token` via GPU

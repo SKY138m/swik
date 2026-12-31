@@ -81,6 +81,53 @@ smoke prompt used by the examples above.
 Generated files under `runs/` and `smoke/` are local and ignored by git. See
 [THIRD_PARTY.md](../../THIRD_PARTY.md) for llama.cpp and model notices.
 
+## Official Nano quant formats
+
+The runtime reads routed-expert geometry from the GGUF tensor table.  The
+probe no longer substitutes a fixed IQ2_S expert total when the model is
+absent or unreadable; the runtime's placement budget and expert map always use
+the file's expert tensor sizes.  The routed-expert GPU and CPU kernels support
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+
+The three official NemoChonk preview files in IQ2_S, IQ3_XXS and IQ3_S run
+through the normal `nano_run generate` and `eval-tokens` paths without a
+format switch.  `swik budget` read their GGUF expert totals directly (for
+example 29,909,581,824, 32,740,737,024 and 35,609,640,960 bytes) and all
+placement checks passed.  A minimal
+`nano_run generate --model PATH --prompt Hello --n-gen 2` completed for each
+file.
+
+When the RAM budget plus VRAM slot capacity cannot hold every expert, startup
+prints one line and continues, reading the missing experts from the model file
+on demand:
+
+```
+[warehouse] RAM+VRAM capacity 23.648 of 33.164 GiB of experts; 9.516 GiB will be read from SSD on demand
+```
+
+The example is the default 1,000-slot IQ3_S run; the exact values depend on
+the free RAM and slot count.
+
+### Logits against the CPU reference
+
+`nano_cpu` and `nano_run eval-tokens` evaluated the same 32-token sequence.
+The per-format routed-expert kernels and down-copy path are bitwise equal to
+the CPU implementation: `nano_cpu_expert_check random` reported 0 GPU or
+kernel mismatches over 967,680 f32 values for all six formats.  The full-model
+logits below still differ; the routed-expert kernels themselves are bitwise,
+and the remaining difference is consistent with the existing GPU arithmetic
+order and FP16 paths:
+
+| Format | Argmax equal | Max abs | Mean abs | Mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_S | 30/32 | 3.736 | 0.121 | 0.0291 |
+| IQ3_XXS | 32/32 | 3.781 | 0.098 | 0.0199 |
+| IQ3_S | 30/32 | 1.832 | 0.082 | 0.0119 |
+
+The IQ2_S baseline has the same kind of GPU/CPU spread (30/32 argmax equal;
+max abs 3.736), so the IQ3_XXS/IQ3_S results are not a new quant-kernel
+regression.  The full-model comparison is not a bitwise-answer claim.
+
 ## Task 17: Kernel fusion and HIP graphs
 
 Task 17's first cut found that the router was the largest GPU group, not the
@@ -1943,32 +1990,96 @@ The experiment was therefore not adopted and no output kernel was changed.
 
 `nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting
 loop.  The target model decides every token; what follows only changes how many
-of them one round confirms and what a round costs.  These parts were written
-without a GPU at hand: unit tests cover the host logic and the kernels compile,
-but **neither speed nor GPU output has been measured yet**.
+of them one round confirms and what a round costs.
 
 - Copies of repeated text grow up to 31 tokens per round while they are right.
 - After an edit inside a copy, 3 matching tokens nearby restart it.
 - An MTP draft whose last 5 tokens match earlier text continues with that text.
+  Among matching occurrences, the extension prefers the occurrence with the
+  best measured accepted-token rate, then more accepted tokens and more uses;
+  ties go to the history, then the latest position.
 - Up to 7 MTP tokens per round, chosen by measured acceptance and cost.
-  The first draft of a round and later ones have their own acceptance tables.
+  Every draft position has its own acceptance table, and greedy and sampled
+  decoding keep separate tables.  A position with little data is shrunk toward
+  the pooled later-position estimate until it has observations of its own.
   The server keeps them, and the measured costs, for its next answer.
-- That cost includes the experts a token is expected to miss; uncertain last
-  drafts that would need many copies are dropped before the verification.
-- The draft KV of all kept tokens, and of the prompt, is filled in one pass.
+- That cost includes the experts a token is expected to miss.  Greedy
+  verification drops uncertain last drafts that would need many copies;
+  sampled verification keeps every draft it proposed, because its decision
+  must not depend on the drawn tokens.
+- Prompt hidden rows are collected across prefill chunks (`PromptHidden`) and
+  the draft KV of all kept tokens, and of the prompt, is filled in one pass.
+- After a round that copies text (a suffix draft or an MTP extension), its
+  target rows are queued and appended to the MTP KV at the next MTP draft
+  round, so a stretch of copy-only rounds does not rebuild the draft KV after
+  every round.
+- The rolling MTP KV defaults to 4096 tokens (`--mtp-kv`); prefill fills up to
+  2048 recent prompt pairs by default (`--mtp-prefill`).
 - SSD experts of drafted tokens are read while drafting.
 - Missed experts of the first 4 verified tokens may stay in VRAM.
 - Files that the prompt lists with line numbers are also copied without the
   numbers, and passages of the prompt in the escaped form of a JSON string, as
   tool calls write them.
-- A draft step scores the first 131,072 rows of the output head, or all of
-  them while more than 2% of the last 256 tokens lie outside.
-- When the answer is sampled, a draft token is drawn from the draft logits with
-  the random number that will pick the target token at that position.
+- A draft step starts with the first 32,768 rows of the output head and
+  escalates to 65,536, 131,072, or the whole head while more than 2% of the
+  last 256 tokens lie outside the current tier.  A draft missing from the
+  scored part only costs acceptance.
+- Greedy verification keeps the target's argmax exact.  For sampled answers,
+  all proposed drafts are verified, drafts use an independent random stream,
+  and verification uses standard speculative rejection:
+  accept a draft token `x` with probability `min(1, p(x)/q(x))`, and after a
+  rejection draw the replacement from the normalized `max(p - q, 0)`.  The
+  bonus token after all accepted drafts is drawn from the target `p`.  Greedy
+  and sampled acceptance are logged and learned separately, including
+  per-position counts.
 - For sampled answers with min-p the GPU lists the tokens that may be drawn, so
   the 262,144 logits of a row are neither copied nor searched on the host.
+- With `--pinned-ram` and a RAM budget that holds the experts VRAM lacks, the
+  GPU runs all layers of a round without waiting for the host: it groups the
+  router's picks and copies missed experts from RAM itself, beside its other
+  work.  The host reads the picks after the round and moves frequent experts into
+  VRAM.
 - With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
   would not stay in VRAM are divided between PCIe copies and the CPU so that
   both finish together.  The copy speed is measured at start-up and the CPU
   speed while running.  CPU and GPU expert results are not bitwise identical on
   every input, so greedy answers can differ from decoding without MTP.
+
+### MTP improvement checks
+
+All checks used the official IQ2_S model and the MXFP4 MTP file.
+
+- Unit tests: `cargo test --lib` passed 204 tests with 2 ignored.  The sampled
+  rejection test checks 200,000 draws against the target distribution.
+- Greedy answers: 128 generated tokens matched no-draft for the code (`code-02`),
+  English (`en-03`), and Korean (`ko-03`) questions.  `nano_run generate` used
+  `--mtp-auto --n-gen 128 --ignore-eos --no-warm-start`; the same prompt and
+  token budget without `--mtp-model` was the baseline.
+- Decode time (`[generate] decode_time`) with MTP auto versus no draft:
+
+| Question | No draft | MTP auto | Speedup |
+| --- | ---: | ---: | ---: |
+| code-02 | 7.723 s | 4.404 s | 1.75x |
+| en-03 | 7.129 s | 4.336 s | 1.64x |
+| ko-03 | 5.703 s | 4.071 s | 1.40x |
+
+These are single runs on this PC; load and thermal state add noise.
+
+- MTP KV window: a 3,606-token prompt and 512 generated tokens, fixed MTP width
+  3, suffix drafting off, and 2048 prompt pairs prefilled into both windows:
+
+| MTP KV | Rounds | Accepted | Emitted | Round time | Round tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 221 | 290/662 (43.8%) | 511 | 21.383 s | 23.898 |
+| 4096 | 214 | 298/640 (46.6%) | 512 | 20.613 s | 24.838 |
+
+The 4096 window was 3.6% faster in round time and had higher acceptance, so it
+remains the default.  Round time includes drafting, verification, and draft-KV
+refreshes.  This run filled the 2048 window partway through, while the 4096
+window was not filled.
+- `nano_mtp_check mxfp4`, `verify`, `observe`, `fresh`, and `heads` passed;
+  `fresh` matched the target next token with margin 6.730.
+- A seeded server request (temperature 1.0, min-p 0.005, 64 tokens) completed
+  through the sampled MTP path and logged sampled acceptance separately
+  (`35/54` drafts, positions 0:18/26, 1:7/11, 2:2/3, 3:1/2, 4:0/1) plus one
+  suffix round (`2/7`).

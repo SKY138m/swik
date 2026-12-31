@@ -69,6 +69,7 @@ unsafe extern "C" {
     ) -> i32;
 
     pub fn my_hip_stream_create(stream_out: *mut *mut c_void) -> i32;
+    pub fn my_hip_stream_create_apart(stream_out: *mut *mut c_void) -> i32;
     pub fn my_hip_stream_destroy(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_sync(stream: *mut c_void) -> i32;
     pub fn my_hip_stream_query(stream: *mut c_void) -> i32;
@@ -1669,6 +1670,8 @@ unsafe extern "C" {
         host_ids: *mut u32,
         host_flag: *mut u32,
         flag_value: u32,
+        picked: *mut u32,
+        pass: u32,
         tokens: i32,
         n_embd: i32,
         n_expert: i32,
@@ -1735,6 +1738,67 @@ unsafe extern "C" {
         block_bytes: i32,
         down_offset: i32,
         up_act: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_plan(
+        ids: *const u32,
+        probs: *const f32,
+        table: *const u64,
+        weights: *mut f32,
+        plan: *mut c_void,
+        scratch: u64,
+        scratch_stride: u64,
+        scratch_slots: i32,
+        down_offset: u32,
+        host_down_offset: u32,
+        tokens: i32,
+        used: i32,
+        norm: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_expert_fetch(
+        plan: *const c_void,
+        bytes: u32,
+        offset: u32,
+        host_offset: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_pass_fetch(
+        board: *mut c_void,
+        late: *mut u32,
+        ids: *const u32,
+        scratch_stride: u64,
+        items: i32,
+        pass: u32,
+        n_layers: i32,
+        tables: *const *const u64,
+        shapes: *const u32,
+        scratch_bases: *const u64,
+        scratch_slots: *const i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_fetch_probe(board: *mut c_void, seen: *mut u32, stream: *mut c_void) -> i32;
+
+    pub fn my_hip_nano_expert_planned(
+        q8_blocks: *const u8,
+        out: *mut c_void,
+        plan: *const c_void,
+        max_groups: i32,
+        rows: i32,
+        n_blocks: i32,
+        weight_type: i32,
+        block_bytes: i32,
+        up_act: i32,
+        copied: *const u32,
+        lost: *mut u32,
+        late: *mut u32,
+        want: u32,
+        host_offset: u32,
         stream: *mut c_void,
     ) -> i32;
 

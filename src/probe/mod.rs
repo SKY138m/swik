@@ -28,7 +28,7 @@ pub use startup::{Overrides, StartupValues};
 use cpu::{CpuMeasurement, CpuProbeOptions};
 use gpu::{GpuInfo, LatencyMeasurement, PcieMeasurement, PcieOptions};
 use model::ModelInfo;
-use rules::{EXPERT_AVG_BYTES, GIB, NANO_EXPERT_TOTAL_BYTES};
+use rules::{EXPERT_AVG_BYTES, GIB};
 use ssd::{SsdMeasurement, SsdOptions};
 
 pub const PROBE_BUFFER_BYTES: usize = 512 << 20;
@@ -179,7 +179,6 @@ pub fn run(opts: &RunOptions) -> Result<ProbeOutcome, String> {
         skipped.push("model has no MoE experts: expert measurements skipped".to_string());
     }
     let ram_budget_pre = rules::choose_ram_experts(
-        ram_info.total_bytes,
         ram_info.available_bytes,
         model_info.expert_total_bytes,
     );
@@ -534,7 +533,6 @@ pub fn run(opts: &RunOptions) -> Result<ProbeOutcome, String> {
         pcie_group.as_ref(),
         &model_info,
         &cpu_info,
-        ram_info.total_bytes,
         ram_info.available_bytes,
         &opts.overrides,
         all_in_vram,
@@ -604,8 +602,4 @@ pub fn ensure_startup(opts: &RunOptions) -> Result<ProbeOutcome, String> {
 /// For unit-style checks and reports: the expected Nano expert size.
 pub fn expert_avg_bytes() -> u64 {
     EXPERT_AVG_BYTES
-}
-
-pub fn nano_expert_total_bytes() -> u64 {
-    NANO_EXPERT_TOTAL_BYTES
 }

@@ -19,7 +19,7 @@ constexpr int kLines = 32;  // most lines of one instruction
 // Never ask for more lines than the kernel has.
 template <int Lines, int From = 0>
 __device__ __forceinline__ void code_more() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(EMU)
     if constexpr (From < Lines) {
         constexpr int n = Lines - From < kLines ? Lines - From : kLines;
         asm volatile("s_prefetch_inst_pc_rel %0, null, %1" : : "n"(From * kLine), "n"(n - 1));
@@ -31,7 +31,7 @@ __device__ __forceinline__ void code_more() {
 // The same as the first call of a kernel, which also turns prefetch on.
 template <int Lines>
 __device__ __forceinline__ void code() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(EMU)
     asm volatile("s_setreg_imm32_b32 hwreg(1, 24, 1), 1");
 #endif
     code_more<Lines>();
@@ -40,7 +40,7 @@ __device__ __forceinline__ void code() {
 // 4 KB of data, into the L2 cache.  `p` is the same in the whole wave, and the
 // kernel has called code().
 __device__ __forceinline__ void data(const void* p) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(EMU)
     const uint64_t a = reinterpret_cast<uint64_t>(p);
     const uint64_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32)));
     const uint64_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a)));

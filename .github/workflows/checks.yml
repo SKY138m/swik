@@ -1,0 +1,39 @@
+name: Checks
+
+on:
+  pull_request:
+    branches: [main, nightly]
+  push:
+    branches: [main, nightly]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The branch rules refer to the job names. Renaming a job blocks every merge.
+jobs:
+  cpu-tests:
+    name: CPU tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --locked --no-default-features
+
+  type-check:
+    name: Type check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # `cargo check` never links, so the kernels do not have to be built.
+      - run: cargo check --locked --all-targets
+        env:
+          HIPCC: "true"
+          AR: "true"

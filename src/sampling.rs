@@ -153,6 +153,22 @@ impl TokenSampler {
         self.params
     }
 
+    /// A sampler for draft proposals with an independent random stream.  The
+    /// verification must not reuse the uniforms that drew the draft tokens:
+    /// acceptance probability `p/q` would then be correlated with the proposal
+    /// and the target distribution would be biased.  The new seed mixes the
+    /// answer stream's current state with `salt`, so each round's draft stream
+    /// is distinct and does not reuse a small offset of the answer stream.
+    pub fn fork_draft(&self, salt: u64) -> Self {
+        let mut mix =
+            SplitMix64::new(self.rng.state ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let seed = mix.next_u64();
+        Self {
+            params: self.params,
+            rng: SplitMix64::new(seed),
+        }
+    }
+
     /// How far below the best logit a token may be and still be drawn; `None`
     /// when the choice depends on the whole vocabulary.
     pub fn window(&self) -> Option<f32> {
@@ -171,6 +187,10 @@ impl TokenSampler {
             return Ok(argmax_logits(logits));
         }
 
+        self.sample_candidates(self.logit_candidates(logits))
+    }
+
+    fn logit_candidates(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         let mut max_logit = f32::NEG_INFINITY;
         for &v in logits {
             if v.is_finite() && v > max_logit {
@@ -183,24 +203,107 @@ impl TokenSampler {
             // Slightly below the threshold; the min-p step applies it exactly.
             max_logit - w - 1e-3 * (1.0 + max_logit.abs())
         });
-        let candidates: Vec<(u32, f32)> = logits
+        logits
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite() && **v >= floor)
             .map(|(i, &v)| (i as u32, v))
-            .collect();
-        self.sample_candidates(candidates)
+            .collect()
+    }
+
+    /// The post-temperature/min-p/top-p distribution over `candidates`, in
+    /// token-id order.  `None` when there are no candidates.
+    pub fn distribution_candidates(&self, candidates: Vec<(u32, f32)>) -> Option<SampledDist> {
+        Self::build_distribution(&self.params, candidates)
+    }
+
+    /// The distribution that [`Self::sample_logits`] would draw from.
+    pub fn distribution_logits(&self, logits: &[f32]) -> Result<SampledDist, String> {
+        if logits.is_empty() {
+            return Err("cannot sample from empty logits".into());
+        }
+        if self.params.is_greedy() {
+            return Ok(SampledDist::delta(argmax_logits(logits)));
+        }
+        Ok(self
+            .distribution_candidates(self.logit_candidates(logits))
+            .unwrap_or_else(|| SampledDist::delta(0)))
+    }
+
+    /// Draw a token from an already filtered distribution.
+    pub fn sample_distribution(&mut self, distribution: &SampledDist) -> u32 {
+        distribution.sample(&mut self.rng)
+    }
+
+    /// Standard speculative acceptance: accept a drafted token with probability
+    /// `min(1, p(token) / q(token))`.
+    pub fn accept_draft(
+        &mut self,
+        target: &SampledDist,
+        draft: &SampledDist,
+        token: u32,
+    ) -> bool {
+        let p = target.prob(token);
+        let q = draft.prob(token);
+        if p <= 0.0 {
+            return false;
+        }
+        if p >= q {
+            return true;
+        }
+        self.rng.next_f64() < p / q
+    }
+
+    /// Distribution `max(p - q, 0)` renormalized, for the token after a
+    /// rejected draft.
+    pub fn residual_distribution(
+        &self,
+        target: &SampledDist,
+        draft: &SampledDist,
+    ) -> SampledDist {
+        let mut entries = Vec::new();
+        let mut total = 0.0f64;
+        for &(id, p) in &target.entries {
+            let weight = p - draft.prob(id);
+            if weight > 0.0 {
+                entries.push((id, weight));
+                total += weight;
+            }
+        }
+        if total <= 0.0 {
+            return target.clone();
+        }
+        for (_, p) in &mut entries {
+            *p /= total;
+        }
+        SampledDist { entries }
+    }
+
+    /// Draw the replacement token after a draft was rejected.
+    pub fn sample_residual(&mut self, target: &SampledDist, draft: &SampledDist) -> u32 {
+        self.sample_distribution(&self.residual_distribution(target, draft))
     }
 
     /// Sample from tokens and their logits, which must include every token
     /// inside [`Self::window`].
-    pub fn sample_candidates(&mut self, mut candidates: Vec<(u32, f32)>) -> Result<u32, String> {
+    pub fn sample_candidates(&mut self, candidates: Vec<(u32, f32)>) -> Result<u32, String> {
         if candidates.is_empty() {
             return Ok(0);
         }
+        let distribution = Self::build_distribution(&self.params, candidates)
+            .unwrap_or_else(|| SampledDist::delta(0));
+        Ok(distribution.sample(&mut self.rng))
+    }
 
+    fn build_distribution(
+        params: &SamplingParams,
+        mut candidates: Vec<(u32, f32)>,
+    ) -> Option<SampledDist> {
+        if candidates.is_empty() {
+            return None;
+        }
         // 1. Optional top-k before softmax (using partial selection for speed).
-        let top_k = self.params.top_k;
+        let top_k = params.top_k;
         if top_k > 0 && top_k < candidates.len() {
             candidates.select_nth_unstable_by(top_k - 1, |a, b| {
                 b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -213,7 +316,7 @@ impl TokenSampler {
         candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // 3. Temperature-scaled unnormalized weights in f64 for stability.
-        let inv_temp = 1.0f64 / (self.params.temperature as f64);
+        let inv_temp = 1.0f64 / (params.temperature as f64);
         let top_logit = candidates[0].1 as f64;
         let mut probs: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
         let mut sum_exp = 0.0f64;
@@ -225,15 +328,15 @@ impl TokenSampler {
             }
         }
         if probs.is_empty() || sum_exp <= 0.0 {
-            return Ok(candidates[0].0);
+            return Some(SampledDist::delta(candidates[0].0));
         }
         for (_, p) in &mut probs {
             *p /= sum_exp;
         }
 
         // 4. min-p filter: keep tokens with p >= min_p * p_max (always keep >= 1).
-        if self.params.min_p > 0.0 {
-            let threshold = (self.params.min_p as f64) * probs[0].1;
+        if params.min_p > 0.0 {
+            let threshold = (params.min_p as f64) * probs[0].1;
             let mut keep = 1usize;
             while keep < probs.len() && probs[keep].1 >= threshold {
                 keep += 1;
@@ -243,13 +346,13 @@ impl TokenSampler {
 
         // 5. top-p (nucleus) filter: keep shortest prefix whose cumulative
         //    probability reaches top_p (always keep >= 1).
-        if self.params.top_p < 1.0 {
+        if params.top_p < 1.0 {
             let mut cum = 0.0f64;
             let mut keep = 0usize;
             for &(_, p) in &probs {
                 cum += p;
                 keep += 1;
-                if cum >= self.params.top_p as f64 {
+                if cum >= params.top_p as f64 {
                     break;
                 }
             }
@@ -259,21 +362,56 @@ impl TokenSampler {
         // 6. Renormalize and draw one token.
         let total: f64 = probs.iter().map(|&(_, p)| p).sum();
         if total <= 0.0 {
-            return Ok(probs[0].0);
+            return Some(SampledDist::delta(probs[0].0));
         }
         // In token order rather than by probability, so that two similar
         // distributions with the same random number mostly pick the same token
         // even when they rank the candidates differently.
         probs.sort_unstable_by_key(|&(id, _)| id);
-        let target = self.rng.next_f64() * total;
+        Some(SampledDist {
+            entries: probs
+                .into_iter()
+                .map(|(id, p)| (id, p / total))
+                .collect(),
+        })
+    }
+}
+
+/// A normalized token distribution in token-id order.
+#[derive(Clone, Debug)]
+pub struct SampledDist {
+    entries: Vec<(u32, f64)>,
+}
+
+impl SampledDist {
+    /// A distribution that always picks `token`.
+    pub fn delta(token: u32) -> Self {
+        Self {
+            entries: vec![(token, 1.0)],
+        }
+    }
+
+    pub fn prob(&self, token: u32) -> f64 {
+        match self.entries.binary_search_by_key(&token, |&(id, _)| id) {
+            Ok(i) => self.entries[i].1,
+            Err(_) => 0.0,
+        }
+    }
+
+    fn sample(&self, rng: &mut SplitMix64) -> u32 {
+        let total: f64 = self.entries.iter().map(|&(_, p)| p).sum();
+        if total <= 0.0 {
+            return self.entries.first().map_or(0, |&(id, _)| id);
+        }
+        let target = rng.next_f64() * total;
         let mut acc = 0.0f64;
-        for &(id, p) in &probs {
+        for &(id, p) in &self.entries {
             acc += p;
             if target < acc {
-                return Ok(id);
+                return id;
             }
         }
-        Ok(probs.last().map(|&(id, _)| id).unwrap_or(0))
+        self.entries.last().map_or(0, |&(id, _)| id)
     }
 }
 
@@ -532,5 +670,109 @@ mod tests {
         let seq_a: Vec<u32> = (0..32).map(|_| a.sample_logits(&logits).unwrap()).collect();
         let seq_b: Vec<u32> = (0..32).map(|_| b.sample_logits(&logits).unwrap()).collect();
         assert_eq!(seq_a, seq_b);
+    }
+
+    #[test]
+    fn distributions_draw_like_direct_sampling() {
+        let logits = [1.2, 0.8, 1.5, 0.4, 1.1];
+        let params = SamplingParams {
+            temperature: 0.9,
+            top_p: 0.95,
+            top_k: 4,
+            min_p: 0.005,
+            seed: Some(17),
+        };
+        let mut direct = TokenSampler::new(params).unwrap();
+        let mut filtered = direct.clone();
+        let candidates: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        let distribution = filtered.distribution_candidates(candidates.clone()).unwrap();
+        let logits_distribution = filtered.distribution_logits(&logits).unwrap();
+        for _ in 0..32 {
+            assert_eq!(
+                direct.sample_candidates(candidates.clone()).unwrap(),
+                filtered.sample_distribution(&distribution)
+            );
+            assert_eq!(
+                direct.sample_logits(&logits).unwrap(),
+                filtered.sample_distribution(&logits_distribution)
+            );
+        }
+    }
+
+    #[test]
+    fn rejection_sampling_preserves_the_target_distribution() {
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: Some(99),
+        };
+        let target_logits = [1.0f32, 0.0, 0.0, 0.0];
+        let draft_logits = [0.0f32, 1.0, 0.0, 0.0];
+        let mut sampler = TokenSampler::new(params).unwrap();
+        let target = sampler.distribution_logits(&target_logits).unwrap();
+        let draft = sampler.distribution_logits(&draft_logits).unwrap();
+        let mut counts = [0usize; 4];
+        let mut rejected = 0usize;
+        const TRIALS: usize = 200_000;
+        for _ in 0..TRIALS {
+            let proposed = sampler.sample_distribution(&draft);
+            let accepted = sampler.accept_draft(&target, &draft, proposed);
+            if !accepted {
+                rejected += 1;
+            }
+            let token = if accepted {
+                proposed
+            } else {
+                sampler.sample_residual(&target, &draft)
+            };
+            counts[token as usize] += 1;
+        }
+        assert!(rejected > 0);
+        for (id, &count) in counts.iter().enumerate() {
+            let expected = target.prob(id as u32) * TRIALS as f64;
+            let error = (count as f64 - expected).abs();
+            assert!(
+                error < 0.02 * TRIALS as f64,
+                "token {id}: {count} vs {expected:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn greedy_distribution_is_a_delta() {
+        let sampler = TokenSampler::new(SamplingParams::greedy()).unwrap();
+        let dist = sampler.distribution_logits(&[0.0, 2.0, 4.0, 3.0]).unwrap();
+        assert_eq!(dist.prob(2), 1.0);
+        assert_eq!(dist.prob(3), 0.0);
+    }
+
+    #[test]
+    fn draft_forks_leave_the_answer_stream_alone() {
+        let params = SamplingParams {
+            seed: Some(31),
+            ..SamplingParams::nano_default()
+        };
+        let base = TokenSampler::new(params).unwrap();
+        let mut answer = base.clone();
+        let mut other_answer = base.clone();
+        let mut draft_a = base.fork_draft(9);
+        let mut draft_b = base.fork_draft(9);
+        let logits = [0.2, 1.1, 0.8, 1.4, -0.3];
+        for _ in 0..16 {
+            assert_eq!(
+                draft_a.sample_logits(&logits).unwrap(),
+                draft_b.sample_logits(&logits).unwrap()
+            );
+            assert_eq!(
+                answer.sample_logits(&logits).unwrap(),
+                other_answer.sample_logits(&logits).unwrap()
+            );
+        }
     }
 }

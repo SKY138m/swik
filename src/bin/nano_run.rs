@@ -27,7 +27,8 @@ use swik::nano::layout::NanoLayout;
 use swik::nano_full::{FullTimings, NanoFullModel};
 use swik::nano_mtp::{DEFAULT_MTP_EXPERTS, MtpLoadOptions, NanoMtpModel};
 use swik::nano_spec::{
-    mtp_top_ids, MtpSource, PromptHidden, SpecConfig, SpecSession,
+    mtp_top_ids, MtpSource, PromptHidden, SpecConfig, SpecModeStats, SpecSession,
+    AUTO_SPEC_WIDTH,
 };
 use swik::tokenizer::Tokenizer;
 use swik::warehouse::{
@@ -94,8 +95,8 @@ fn parse_f64_opt(args: &[String], name: &str) -> Result<Option<f64>, String> {
 
 /// Build the warehouse configuration from the CLI options and the PC probe
 /// cache.  Pinned RAM is opt-in through the measured startup decision; direct
-/// I/O defaults to on.  The RAM limit defaults to the budget rule
-/// (bounded by the value stored by `swik probe`).
+/// I/O defaults to on.  The RAM limit defaults to the current budget rule,
+/// which leaves 4 GiB of available RAM free.
 fn warehouse_config(
     args: &[String],
     cpu: &NanoCpuModel,
@@ -104,8 +105,7 @@ fn warehouse_config(
     let cache = load_cache(&default_cache_path()).0;
     let startup = cache.as_ref().and_then(|c| c.startup.as_ref());
     let ram_info = swik::probe::system::ram_info();
-    let (ram_low_water_bytes, ram_target_bytes) =
-        default_ram_pressure_thresholds(ram_info.total_bytes);
+    let (ram_low_water_bytes, ram_target_bytes) = default_ram_pressure_thresholds();
     if has_flag(args, "--pinned-ram") && has_flag(args, "--no-pinned-ram") {
         return Err("give only one of --pinned-ram and --no-pinned-ram".into());
     }
@@ -131,17 +131,10 @@ fn warehouse_config(
         Some(gib) => (gib * GIB as f64).round() as u64,
         None => {
             let layout = swik::nano::layout::NanoLayout::from_gguf(&cpu.gguf)?;
-            let mut limit = default_ram_expert_limit(
-                ram_info.total_bytes,
+            default_ram_expert_limit(
                 ram_info.available_bytes,
                 layout.expert_total_bytes,
-            );
-            if let Some(s) = startup {
-                if s.ram_experts_bytes > 0 {
-                    limit = limit.min(s.ram_experts_bytes);
-                }
-            }
-            limit
+            )
         }
     };
     let replace = match get_opt(args, "--replace")? {
@@ -1272,10 +1265,10 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 (after.staging_wait_s - before.staging_wait_s).max(0.0),
                 after.ram_evictions.saturating_sub(before.ram_evictions),
             );
-            let (rw, eh, mg, mi) = model.moe.verify_prof_stats();
+            let (launch, rw, eh, mg, mi) = model.moe.verify_prof_stats();
             if mg > 0 || rw > 0.0 {
                 println!(
-                    "[decode-verify-prof] router_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
+                    "[decode-verify-prof] launch={launch:.3}s gpu_wait={:.3}s ensure_host={:.3}s miss_groups={} miss_items={} cpu_experts={}",
                     rw, eh, mg, mi, model.moe.verify_cpu_computed()
                 );
             }
@@ -1290,6 +1283,26 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut mtp_report = serde_json::Value::Null;
     if let (Some(mtp), Some(session)) = (model.mtp.as_ref(), spec.as_ref()) {
         let s = &session.stats;
+        let mode_report = |m: &SpecModeStats| {
+            serde_json::json!({
+                "rounds": m.rounds,
+                "drafted": m.drafted,
+                "accepted": m.accepted,
+                "acceptance_rate": m.acceptance(),
+                "emitted": m.emitted,
+                "time_s": m.time_s,
+                "positions": (0..AUTO_SPEC_WIDTH)
+                    .filter(|&i| m.position_seen[i] > 0)
+                    .map(|i| serde_json::json!({
+                        "position": i,
+                        "seen": m.position_seen[i],
+                        "accepted": m.position_accepted[i],
+                        "acceptance_rate": m.position_accepted[i] as f64
+                            / m.position_seen[i].max(1) as f64,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        };
         let acceptance = if s.drafted > 0 {
             s.accepted as f64 / s.drafted as f64
         } else {
@@ -1377,6 +1390,22 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             mtp_time_s,
             mtp_round_tok_s
         );
+        for (name, mode) in [("greedy", &s.mtp_by_mode[0]), ("sampled", &s.mtp_by_mode[1])]
+        {
+            if mode.rounds > 0 {
+                println!(
+                    "[mtp] {name} rounds={} drafted={} accepted={} acceptance={:.4} confirmed_per_round={:.3} emitted={} round_time={:.3}s positions={}",
+                    mode.rounds,
+                    mode.drafted,
+                    mode.accepted,
+                    mode.acceptance(),
+                    mode.emitted as f64 / mode.rounds as f64,
+                    mode.emitted,
+                    mode.time_s,
+                    mode.position_summary()
+                );
+            }
+        }
         println!(
             "[mtp] resident_experts={} calls={} vram_bytes={} own_head_bytes={}",
             mtp.expert_ids.len(),
@@ -1451,6 +1480,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "auto_suffix_disable_rate_tok_s": s.auto_suffix_disable_rate_tok_s,
             "auto_suffix_disable_baseline_tok_s": s.auto_suffix_disable_baseline_tok_s,
             "suffix_baseline_tok_s": s.suffix_baseline_tok_s,
+            "greedy": mode_report(&s.mtp_by_mode[0]),
+            "sampled": mode_report(&s.mtp_by_mode[1]),
             "widths": (1..s.by_width.len()).map(|w| {
                 let ws = &s.by_width[w];
                 serde_json::json!({

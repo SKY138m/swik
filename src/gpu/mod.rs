@@ -12,6 +12,8 @@
 
 mod beside;
 pub use beside::*;
+mod expert_plan;
+pub use expert_plan::*;
 mod ffi;
 mod nano_fused;
 pub use nano_fused::*;
@@ -334,6 +336,19 @@ pub fn memcpy_d2d<T: GpuScalar>(
     )
 }
 
+/// Copy raw device memory on `stream` (or synchronously when it is `None`).
+pub fn memcpy_d2d_async(
+    dst_dev: *mut c_void,
+    src_dev: *const c_void,
+    bytes: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_memcpy_d2d(dst_dev, src_dev, bytes, stream_ptr(stream)) },
+        "memcpy_d2d",
+    )
+}
+
 pub fn memcpy_d2h_async(
     dst_host: *mut c_void,
     src_dev: *const c_void,
@@ -472,8 +487,21 @@ impl GpuStream {
         Ok(self.beside.get().cloned().flatten())
     }
 
+    /// A stream with a hardware queue of its own, so that it can wait for
+    /// launches of other streams.  None if the system has none.
+    pub fn apart() -> Option<Self> {
+        let mut raw = ptr::null_mut();
+        let created = unsafe { ffi::my_hip_stream_create_apart(&mut raw) };
+        (created == 0).then_some(Self { raw, beside: OnceCell::new() })
+    }
+
     pub fn sync(&self) -> Result<(), String> {
         check_hip(unsafe { ffi::my_hip_stream_sync(self.raw) }, "stream_sync")
+    }
+
+    /// Wait for all streams on the current device.
+    pub fn sync_all() -> Result<(), String> {
+        check_hip(unsafe { ffi::my_hip_stream_sync(ptr::null_mut()) }, "device_sync")
     }
 
     pub fn begin_capture(&self) -> Result<(), String> {

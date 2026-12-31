@@ -23,6 +23,9 @@ extern "C" int32_t my_hip_take_beside(void* stream);
 #undef hipLaunchKernelGGL
 #define hipLaunchKernelGGL(...) (emu::beside_aware = true, emu_launch(__VA_ARGS__))
 
+// A launch on a stream of its own that waits for launches of other streams.
+#define SWIK_LAUNCH_APART(...) emu_launch_apart(__VA_ARGS__)
+
 #else
 
 #include <tuple>
@@ -62,5 +65,8 @@ inline void beside(
             kernel<<<grid, block, lds, stream>>>(__VA_ARGS__);                             \
         }                                                                                  \
     } while (0)
+
+#define SWIK_LAUNCH_APART(kernel, grid, block, stream, ...) \
+    kernel<<<grid, block, 0, stream>>>(__VA_ARGS__)
 
 #endif

@@ -24,6 +24,7 @@ fn build_hip() {
         "hip/nano_ffn.hip",
         "hip/nano_expert.hip",
         "hip/nano_expert_batch.hip",
+        "hip/nano_expert_plan.hip",
         "hip/nano_router.hip",
         "hip/nano_gdp_core.hip",
         "hip/nano_gdp.hip",
@@ -48,6 +49,7 @@ fn build_hip() {
     println!("cargo:rerun-if-changed=hip/wmma_common.h");
     println!("cargo:rerun-if-changed=hip/nano_act.h");
     println!("cargo:rerun-if-changed=hip/nano_expert.h");
+    println!("cargo:rerun-if-changed=hip/nano_expert_plan.h");
     println!("cargo:rerun-if-changed=hip/quant_gemv.h");
     println!("cargo:rerun-if-changed=hip/launch.h");
     println!("cargo:rerun-if-changed=hip/glimmer_rows.h");
@@ -160,6 +162,12 @@ fn build_hip_target(sources: &[&str]) {
         }
         println!("cargo:rustc-link-lib=dylib=amdhip64");
     } else {
+        // ROCm packages install outside the linker's default search path.
+        let rocm = find_hip_path(windows).unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+        let rocm_lib = rocm.join("lib");
+        if rocm_lib.join("libamdhip64.so").is_file() {
+            println!("cargo:rustc-link-search=native={}", rocm_lib.display());
+        }
         println!("cargo:rustc-link-lib=dylib=amdhip64");
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
