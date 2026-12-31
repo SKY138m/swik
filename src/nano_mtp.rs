@@ -44,6 +44,9 @@ const MTP_BYTES_PER_EXPERT: u64 = 3_342_336;
 const MTP_ROUTER_BYTES_PER_EXPERT: u64 = 3072 * 4 + 4;
 const MTP_KV_CHUNK_TOKENS: usize = 4096;
 const MTP_KV_BYTES_PER_TOKEN: u64 = (256 + 256 + 128) * 2;
+/// The draft block was trained without an FP8 K/V cache (`mtp.dsa.fp8_kv_cache`
+/// is false in the model's `params.json`), and its window is one small chunk.
+const MTP_KV_FORMAT: KvFormat = KvFormat::F16;
 const MTP_OWN_OUTPUT_VRAM_BYTES: u64 = 855_638_016;
 
 /// Estimate total MTP VRAM in bytes for `n_experts` resident experts with
@@ -662,7 +665,7 @@ impl NanoMtpModel {
             vd,
             idx_dim,
             options.kv_tokens,
-            KvFormat::F16,
+            MTP_KV_FORMAT,
             stream,
         )?;
         let attention_scale = 1.0 / (kd as f32).sqrt();
@@ -846,7 +849,7 @@ impl NanoMtpModel {
             self.cfg.value_length,
             self.cfg.indexer_head_size,
             self.kv_window,
-            KvFormat::F16,
+            MTP_KV_FORMAT,
             stream,
         )?;
         Ok(())
@@ -1003,6 +1006,7 @@ impl NanoMtpModel {
                 n_total,
                 n_total,
                 self.cache.chunk_size(),
+                self.cache.format(),
                 self.indexer_scale,
                 Some(stream),
             )?;
@@ -1032,6 +1036,7 @@ impl NanoMtpModel {
             cfg.n_head,
             top_k,
             self.cache.chunk_size(),
+            self.cache.format(),
             self.attention_scale,
             Some(stream),
         )?;

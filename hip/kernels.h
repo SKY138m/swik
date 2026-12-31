@@ -1058,9 +1058,9 @@ int32_t my_hip_nano_sparse_layernorm_q8_f32(
     void*        stream
 );
 
-/// LayerNorm of the raw indexer keys and `my_hip_nano_sparse_store_kv_f16` in
+/// LayerNorm of the raw indexer keys and `my_hip_nano_sparse_store_kv` in
 /// one launch.  `idx_out` receives the F32 normalized keys and may be NULL.
-int32_t my_hip_nano_sparse_norm_store_kv_f16(
+int32_t my_hip_nano_sparse_norm_store_kv(
     const float* k,
     const float* v,
     const float* idx_k_raw,
@@ -1073,13 +1073,15 @@ int32_t my_hip_nano_sparse_norm_store_kv_f16(
     int32_t      token_start,
     int32_t      T,
     int32_t      chunk_size,
+    int32_t      kv_fp8,
     float        eps,
     void*        stream
 );
 
-/// Convert K/V/indexer-key rows to FP16 and store them at absolute token
-/// positions through the supplied chunk-pointer tables.
-int32_t my_hip_nano_sparse_store_kv_f16(
+/// Convert K/V/indexer-key rows to FP16, or to FP8 with `kv_fp8` = 1, and store
+/// them at absolute token positions through the supplied chunk-pointer tables.
+/// The readers below take the same `kv_fp8`.
+int32_t my_hip_nano_sparse_store_kv(
     const float* k,
     const float* v,
     const float* idx_k,
@@ -1089,6 +1091,7 @@ int32_t my_hip_nano_sparse_store_kv_f16(
     int32_t      token_start,
     int32_t      T,
     int32_t      chunk_size,
+    int32_t      kv_fp8,
     void*        stream
 );
 
@@ -1136,6 +1139,7 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float weight_scale,
     void* stream
 );
@@ -1166,6 +1170,7 @@ int32_t my_hip_nano_sparse_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale,
     void* stream
 );
@@ -1184,12 +1189,13 @@ int32_t my_hip_nano_sparse_prompt_attention_f32(
     int32_t n_head,
     int32_t index_stride,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float scale_log2,
     void* stream
 );
 
 /// Read-only WMMA indexer scores for one 16-query tile.  `scores` is
-/// [queries][score_stride]; `idx_table` is the FP16 indexer-key chunk table.
+/// [queries][score_stride]; `idx_table` is the indexer-key chunk table.
 int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     const float* iq,
     const float* iw,
@@ -1199,6 +1205,7 @@ int32_t my_hip_nano_sparse_indexer_scores_prompt_wmma_f32(
     int32_t score_stride,
     int32_t n_total,
     int32_t chunk_size,
+    int32_t kv_fp8,
     float indexer_scale,
     void* stream
 );

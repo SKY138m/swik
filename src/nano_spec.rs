@@ -19,7 +19,6 @@ use std::time::Instant;
 
 use crate::dflash::SuffixDrafter;
 use crate::gpu::{self, GpuStream};
-use crate::nano::config::KvFormat;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::layout::NanoLayout;
 use crate::nano_full::{FullTimings, NanoFullModel, VERIFY_MAX_TOKENS};
@@ -182,7 +181,7 @@ impl MtpSource {
         {
             let avg_expert = layout.expert_total_bytes / layout.expert_count().max(1) as u64;
             let kv_tokens = max_tokens.max(1).div_ceil(4096) * 4096;
-            let kv_bytes = cpu.cfg.kv_bytes_per_token(KvFormat::F16) * kv_tokens as u64;
+            let kv_bytes = cpu.cfg.kv_bytes_per_token(cpu.cfg.kv_format) * kv_tokens as u64;
             let main_fixed =
                 layout.other_weights_file_bytes() + cpu.cfg.gdp_state_bytes() + kv_bytes;
             let min_main_slots = main_slots.min(1000) as u64 * avg_expert;

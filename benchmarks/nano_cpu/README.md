@@ -653,6 +653,9 @@ events, nested/top-only spans, host notes).
 
 ## Sharing spare KV chunks with experts
 
+This section was measured with the FP16 KV cache (`--kv f16`).  With the FP8
+cache, now the default, a chunk takes 20.2 MiB instead of 40.
+
 ### Result
 
 `--share-kv` reserves the maximum-context sparse KV cache as 40 MiB chunks

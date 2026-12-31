@@ -519,6 +519,7 @@ pub(crate) fn release_config() -> NanoConfig {
         n_head_kv,
         key_length: 256,
         value_length: 256,
+        kv_format: Default::default(),
         n_expert: 512,
         n_expert_used: 10,
         n_expert_shared: 1,

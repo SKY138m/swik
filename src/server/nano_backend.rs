@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::file_copy::FileCopies;
 use crate::gpu::{self, GpuStream};
+use crate::nano::KvFormat;
 use crate::nano::cpu::NanoCpuModel;
 use crate::nano::expert::CpuKernel;
 use crate::nano::layout::NanoLayout;
@@ -36,6 +37,7 @@ pub struct NanoBackendConfig {
     pub served_model_name: Option<String>,
     pub device: i32,
     pub ctx_size: usize,
+    pub kv_format: KvFormat,
     pub expert_slots: usize,
     pub prefill_chunk: usize,
     pub no_prefill_batch: bool,
@@ -112,7 +114,8 @@ impl NanoChatBackend {
         let dev = gpu::init_device(cfg.device)?;
         let stream = GpuStream::new()?;
         let t_load = Instant::now();
-        let cpu = NanoCpuModel::open(&cfg.model_path)?;
+        let mut cpu = NanoCpuModel::open(&cfg.model_path)?;
+        cpu.cfg.kv_format = cfg.kv_format;
         let tokenizer = Tokenizer::from_gguf(&cpu.gguf)?;
         let ctx_size = cfg.ctx_size.min(cpu.cfg.context_length);
         if ctx_size < 64 {

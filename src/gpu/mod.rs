@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use crate::nano::config::KvFormat;
+
 /// Upper bound for device buffers kept for reuse.  Per-layer activations are
 /// small; model weights and expert slots are much larger than this and are
 /// freed normally.
@@ -3231,10 +3233,10 @@ pub fn nano_sparse_layernorm_q8_f32(
     )
 }
 
-/// [`nano_sparse_store_kv_f16`] for indexer keys that still need their
+/// [`nano_sparse_store_kv`] for indexer keys that still need their
 /// LayerNorm.  `idx_out` receives the normalized F32 keys.
 #[allow(clippy::too_many_arguments)]
-pub fn nano_sparse_norm_store_kv_f16(
+pub fn nano_sparse_norm_store_kv(
     k: &DeviceBuf<f32>,
     v: &DeviceBuf<f32>,
     idx_k_raw: &DeviceBuf<f32>,
@@ -3247,6 +3249,7 @@ pub fn nano_sparse_norm_store_kv_f16(
     token_start: usize,
     t: usize,
     chunk_size: usize,
+    format: KvFormat,
     eps: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
@@ -3270,12 +3273,12 @@ pub fn nano_sparse_norm_store_kv_f16(
             .any(|table| table.len() <= (last - 1) / chunk_size)
     {
         return Err(format!(
-            "nano_sparse_norm_store_kv_f16 buffer size mismatch (start={token_start}, t={t})"
+            "nano_sparse_norm_store_kv buffer size mismatch (start={token_start}, t={t})"
         ));
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_sparse_norm_store_kv_f16(
+            ffi::my_hip_nano_sparse_norm_store_kv(
                 k.as_ptr(),
                 v.as_ptr(),
                 idx_k_raw.as_ptr(),
@@ -3288,18 +3291,19 @@ pub fn nano_sparse_norm_store_kv_f16(
                 i32::try_from(token_start).map_err(|_| "token_start overflow")?,
                 i32::try_from(t).map_err(|_| "t overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 eps,
                 stream_ptr(stream),
             )
         },
-        "nano_sparse_norm_store_kv_f16",
+        "nano_sparse_norm_store_kv",
     )
 }
 
-/// Store `t` tokens of FP16 K/V/indexer keys at absolute positions starting
-/// at `token_start`.  The three tables contain device addresses of 4096-token
+/// Store `t` tokens of K/V/indexer keys in `format` at absolute positions
+/// starting at `token_start`.  The three tables contain device addresses of 4096-token
 /// chunks; see `SparseKvLayerCache`.
-pub fn nano_sparse_store_kv_f16(
+pub fn nano_sparse_store_kv(
     k: &DeviceBuf<f32>,
     v: &DeviceBuf<f32>,
     idx_k: &DeviceBuf<f32>,
@@ -3309,6 +3313,7 @@ pub fn nano_sparse_store_kv_f16(
     token_start: usize,
     t: usize,
     chunk_size: usize,
+    format: KvFormat,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     const KD: usize = 256;
@@ -3321,7 +3326,7 @@ pub fn nano_sparse_store_kv_f16(
         || idx_k.len() < t * ID
     {
         return Err(format!(
-            "nano_sparse_store_kv_f16 buffer size mismatch (t={t})"
+            "nano_sparse_store_kv buffer size mismatch (t={t})"
         ));
     }
     let last = token_start
@@ -3333,12 +3338,12 @@ pub fn nano_sparse_store_kv_f16(
         || idx_table.len() <= last_chunk
     {
         return Err(format!(
-            "nano_sparse_store_kv_f16 chunk table too short (last chunk {last_chunk})"
+            "nano_sparse_store_kv chunk table too short (last chunk {last_chunk})"
         ));
     }
     check_hip(
         unsafe {
-            ffi::my_hip_nano_sparse_store_kv_f16(
+            ffi::my_hip_nano_sparse_store_kv(
                 k.as_ptr(),
                 v.as_ptr(),
                 idx_k.as_ptr(),
@@ -3348,10 +3353,11 @@ pub fn nano_sparse_store_kv_f16(
                 i32::try_from(token_start).map_err(|_| "token_start overflow")?,
                 i32::try_from(t).map_err(|_| "t overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 stream_ptr(stream),
             )
         },
-        "nano_sparse_store_kv_f16",
+        "nano_sparse_store_kv",
     )
 }
 
@@ -3498,6 +3504,7 @@ pub fn nano_sparse_indexer_scores_f32(
     score_stride: usize,
     n_total: usize,
     chunk_size: usize,
+    format: KvFormat,
     weight_scale: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
@@ -3531,6 +3538,7 @@ pub fn nano_sparse_indexer_scores_f32(
                 i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
                 i32::try_from(n_total).map_err(|_| "n_total overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 weight_scale,
                 stream_ptr(stream),
             )
@@ -3602,6 +3610,7 @@ pub fn nano_sparse_attention_f32<'a>(
     n_head: usize,
     index_stride: usize,
     chunk_size: usize,
+    format: KvFormat,
     scale: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
@@ -3650,6 +3659,7 @@ pub fn nano_sparse_attention_f32<'a>(
                 i32::try_from(n_head).map_err(|_| "n_head overflow")?,
                 i32::try_from(index_stride).map_err(|_| "index_stride overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 scale,
                 stream_ptr(stream),
             )
@@ -3671,6 +3681,7 @@ pub fn nano_sparse_prompt_attention_f32(
     n_head: usize,
     index_stride: usize,
     chunk_size: usize,
+    format: KvFormat,
     scale: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
@@ -3707,6 +3718,7 @@ pub fn nano_sparse_prompt_attention_f32(
                 i32::try_from(n_head).map_err(|_| "n_head overflow")?,
                 i32::try_from(index_stride).map_err(|_| "index_stride overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 scale,
                 stream_ptr(stream),
             )
@@ -3725,6 +3737,7 @@ pub fn nano_sparse_indexer_scores_prompt_wmma_f32(
     score_stride: usize,
     n_total: usize,
     chunk_size: usize,
+    format: KvFormat,
     indexer_scale: f32,
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
@@ -3758,6 +3771,7 @@ pub fn nano_sparse_indexer_scores_prompt_wmma_f32(
                 i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
                 i32::try_from(n_total).map_err(|_| "n_total overflow")?,
                 i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
                 indexer_scale,
                 stream_ptr(stream),
             )
