@@ -125,7 +125,7 @@ Using a card other than the RX 9070? [Tell me how it went](https://github.com/SK
 
 ## Docs
 
-[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
+[How a token is made](docs/flow.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
 
 ## Credits
 
