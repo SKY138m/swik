@@ -51,6 +51,7 @@ pub struct NanoBackendConfig {
     pub preload_ram: bool,
     pub replace: ReplacePolicy,
     pub freeze_placement: bool,
+    pub slot_rebalance: bool,
     pub counts_file: Option<PathBuf>,
     pub default_counts: Option<PathBuf>,
     pub warm_start: bool,
@@ -92,6 +93,20 @@ impl NanoChatBackend {
         }
         if cfg.prefill_chunk == 0 {
             return Err("--prefill-chunk must be >= 1".into());
+        }
+        if cfg.slot_rebalance {
+            if cfg.cpu_experts {
+                return Err(
+                    "--slot-rebalance needs the GPU-only expert path; disable --cpu-experts"
+                        .into(),
+                );
+            }
+            if cfg.freeze_placement {
+                return Err("--slot-rebalance cannot be combined with --freeze-placement".into());
+            }
+            if cfg.mtp_model.is_some() {
+                return Err("--slot-rebalance cannot be combined with --mtp-model".into());
+            }
         }
 
         let dev = gpu::init_device(cfg.device)?;
@@ -324,6 +339,7 @@ impl ChatBackend for NanoChatBackend {
         let _ = self.model.moe.prompt_boundary(&self.stream)?;
 
         prompt_hidden.prefill(&mut self.model, &prompt_u32, &self.stream)?;
+        self.model.moe.set_answer_phase(true);
 
         let prompt_secs = t_pre.elapsed().as_secs_f64();
         let mut current = first_token.ok_or("prompt produced no next token")? as usize;
@@ -484,6 +500,7 @@ fn build_warehouse_config(
         psi_some_limit_pct: 10.0,
         replace: cfg.replace,
         freeze_placement: cfg.freeze_placement,
+        slot_rebalance: cfg.slot_rebalance,
         counts,
         kv_share: None,
     })

@@ -418,6 +418,12 @@ impl NanoFullModel {
     /// Reset the GDP and KV state for a new sequence without reloading weights.
     pub fn reset_state(&mut self, stream: &GpuStream) -> Result<(), String> {
         self.moe.wait_promotions()?;
+        if self.moe.warehouse.config().slot_rebalance {
+            self.moe
+                .warehouse
+                .sync_copies(stream, "pre-restore GPU sync failed")?;
+            self.moe.restore_slot_rebalance()?;
+        }
         if self.kv_shared {
             let released = self.moe.warehouse.release_kv_chunks(Some(stream))?;
             self.moe.slot_total = self.moe.warehouse.slot_total();
@@ -511,7 +517,8 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        self.forward_token_impl(token, want_logits, want_next, false, timing, stream)
+        let result = self.forward_token_impl(token, want_logits, want_next, false, timing, stream);
+        self.finish_pass_result("token forward failed", result)
     }
 
     /// Like [`Self::forward_token`], but also returns the final normalized
@@ -524,7 +531,21 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        self.forward_token_impl(token, want_logits, want_next, true, timing, stream)
+        let result = self.forward_token_impl(token, want_logits, want_next, true, timing, stream);
+        self.finish_pass_result("token forward failed", result)
+    }
+
+    /// If a pass failed while copies were still pending, make the warehouse
+    /// fail closed so a later successful sync cannot hide the earlier error.
+    fn finish_pass_result<T>(
+        &mut self,
+        context: &str,
+        result: Result<T, String>,
+    ) -> Result<T, String> {
+        if result.is_err() {
+            self.moe.note_pass_error(context);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -807,6 +828,7 @@ impl NanoFullModel {
             moe.end_token();
         }
         nano_profile::end_token(stream);
+        moe.warehouse.note_answer_step();
         Ok(FullStep {
             next_token,
             logits,
@@ -829,14 +851,15 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullStep, String> {
-        let (step, _) = self.forward_prompt_chunk_impl(
+        let result = self.forward_prompt_chunk_impl(
             tokens,
             want_logits,
             want_next,
             timing,
             0,
             stream,
-        )?;
+        );
+        let (step, _) = self.finish_pass_result("prompt forward failed", result)?;
         Ok(step)
     }
 
@@ -853,14 +876,15 @@ impl NanoFullModel {
         hidden_tail: usize,
         stream: &GpuStream,
     ) -> Result<(FullStep, Vec<f32>), String> {
-        self.forward_prompt_chunk_impl(
+        let result = self.forward_prompt_chunk_impl(
             tokens,
             want_logits,
             want_next,
             timing,
             hidden_tail,
             stream,
-        )
+        );
+        self.finish_pass_result("prompt forward failed", result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1169,13 +1193,16 @@ impl NanoFullModel {
         tokens: &[u32],
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, stream)?;
-        let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
-        for row in 0..tokens.len() {
-            logits.extend_from_slice(self.verify_logits(&plan, row)?);
-        }
-        plan.logits = logits;
-        Ok(plan)
+        let result = (|| -> Result<FullVerifyPlan, String> {
+            let mut plan = self.forward_verify_impl(tokens, KeepLogits::All, false, stream)?;
+            let mut logits = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
+            for row in 0..tokens.len() {
+                logits.extend_from_slice(self.verify_logits(&plan, row)?);
+            }
+            plan.logits = logits;
+            Ok(plan)
+        })();
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Speculative verification for sampled decoding.  `window` is
@@ -1189,7 +1216,8 @@ impl NanoFullModel {
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
         let keep = window.map_or(KeepLogits::All, KeepLogits::Window);
-        self.forward_verify_impl(tokens, keep, timing, stream)
+        let result = self.forward_verify_impl(tokens, keep, timing, stream);
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Draw the token that follows one row of the latest verification.
@@ -1254,7 +1282,8 @@ impl NanoFullModel {
         timing: bool,
         stream: &GpuStream,
     ) -> Result<FullVerifyPlan, String> {
-        self.forward_verify_impl(tokens, KeepLogits::No, timing, stream)
+        let result = self.forward_verify_impl(tokens, KeepLogits::No, timing, stream);
+        self.finish_pass_result("verify forward failed", result)
     }
 
     /// Allow verify batches of up to `tokens` tokens (at most

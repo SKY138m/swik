@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::gpu::{CombineWeights, ExpertItems, ExpertMatrix, HostMail, HostPicks};
-use crate::warehouse::GpuPromotion;
+use crate::warehouse::{GpuPromotion, SLOT_REBALANCE_BUDGET};
 
 /// Router buffers and copy events for up to `tokens` tokens per batch.
 pub(super) struct PickBufs {
@@ -595,6 +595,7 @@ impl NanoMoeModel {
     /// End what the last forward pass left running.  Everything that moves
     /// experts or starts another pass comes after this.
     pub(crate) fn start_pass(&mut self) -> Result<(), String> {
+        self.warehouse.ensure_copy_ok()?;
         self.gpu_pass.on = false;
         self.settle_copies()
     }
@@ -618,11 +619,24 @@ impl NanoMoeModel {
 
     /// Wait on the host for the promotion copies of the last pass.
     pub(crate) fn wait_promotions(&mut self) -> Result<(), String> {
+        self.warehouse.ensure_copy_ok()?;
         if self.gpu_pass.promoting {
-            self.router_stream.sync()?;
+            self.warehouse
+                .sync_copies(&self.router_stream, "promotion or slot-move copy sync failed")?;
             self.gpu_pass.promoting = false;
         }
         Ok(())
+    }
+
+    /// A pass that returns an error while copies are still pending must not
+    /// let a later successful sync make the caller trust that state.
+    pub(crate) fn note_pass_error(&mut self, context: &str) {
+        if self.gpu_pass.promoting || self.copies_open {
+            self.warehouse.fail_closed(
+                context,
+                "copy completion was not confirmed before the error",
+            );
+        }
     }
 
     fn try_begin_gpu_pass(
@@ -863,8 +877,18 @@ impl NanoMoeModel {
     pub(crate) fn finish_gpu_pass(&mut self, stream: &GpuStream) -> Result<(), String> {
         let result = self.finish_gpu_pass_inner(stream);
         if result.is_err() {
+            let pending_copies = self.gpu_pass.promoting || self.copies_open;
             // Some layers may already have queued copies.
-            let _ = self.router_stream.sync();
+            let _ = self.warehouse.sync_copies(
+                &self.router_stream,
+                "cleanup after failed GPU pass sync failed",
+            );
+            if pending_copies {
+                self.warehouse.fail_closed(
+                    "GPU pass failed with queued expert copies",
+                    "copy completion was not trusted after the pass error",
+                );
+            }
             self.gpu_pass.promoting = false;
         }
         result
@@ -873,6 +897,9 @@ impl NanoMoeModel {
     fn finish_gpu_pass_inner(&mut self, stream: &GpuStream) -> Result<(), String> {
         if !std::mem::take(&mut self.gpu_pass.on) {
             return Ok(());
+        }
+        if !self.gpu_pass.verify && self.warehouse.config().slot_rebalance {
+            self.warehouse.maybe_update_slot_targets();
         }
         stream.sync()?;
         let per_layer_scratch = self.gpu_pass.per_layer_scratch;
@@ -903,12 +930,33 @@ impl NanoMoeModel {
         let t = Instant::now();
         let used = self.cfg.n_expert_used;
         let (tokens, room) = (self.gpu_pass.tokens, self.gpu_pass.mail_tokens);
+        self.gpu_pass.promoting = false;
         const PROMO_BUDGET: usize = 24;
         let mut promo_left = PROMO_BUDGET;
         if !self.gpu_pass.verify {
             self.warehouse.begin_deferred_observe();
         }
+        let rebalance =
+            !self.gpu_pass.verify && self.warehouse.config().slot_rebalance;
+        let mut protected_by_block = if rebalance {
+            vec![Vec::new(); self.layers.len()]
+        } else {
+            Vec::new()
+        };
+        let mut promoted_blocks = if rebalance {
+            vec![false; self.layers.len()]
+        } else {
+            Vec::new()
+        };
+        struct LayerPlan {
+            layer: u32,
+            unique_ids: Vec<u32>,
+            promotions: Vec<GpuPromotion>,
+        }
+        let mut plans: Vec<LayerPlan> = Vec::with_capacity(self.layers.len());
         let mut moe_layers = 0;
+        let mut prof_miss_groups = 0u64;
+        let mut prof_miss_items = 0u64;
         for il in 0..self.layers.len() {
             if self.layers[il].is_none() {
                 continue;
@@ -960,20 +1008,64 @@ impl NanoMoeModel {
                         .find_map(|&(id, addr)| (id == expert).then_some(addr)),
                 })
                 .collect();
-            let moved = self.warehouse.settle_gpu_layer(
-                layer,
-                &groups.group_expert_ids,
-                &per_token,
-                &promotions,
+            let unique_ids = groups.group_expert_ids;
+            if rebalance {
+                self.warehouse.record_gpu_layer_observations(
+                    layer,
+                    &unique_ids,
+                    &per_token,
+                    promotions.len(),
+                )?;
+                protected_by_block[il] = unique_ids.clone();
+                promoted_blocks[il] = !promotions.is_empty();
+                plans.push(LayerPlan { layer, unique_ids, promotions });
+            } else {
+                let moved = self.warehouse.settle_gpu_layer(
+                    layer,
+                    &unique_ids,
+                    &per_token,
+                    &promotions,
+                    Some(&self.router_stream),
+                    promo_left,
+                )?;
+                promo_left = promo_left.saturating_sub(moved);
+                self.gpu_pass.promoting |= moved > 0;
+            }
+            prof_miss_groups += miss.group_expert_ids.len() as u64;
+            prof_miss_items += miss.item_token.len() as u64;
+        }
+        if moe_layers > 0 && self.verify.is_none() {
+            return Err("verify buffers are missing".into());
+        }
+        if rebalance {
+            let (moved, changed_blocks) = self.warehouse.rebalance_slots_pass(
+                &promoted_blocks,
+                &protected_by_block,
+                Some(&self.router_stream),
+                SLOT_REBALANCE_BUDGET,
+            )?;
+            if moved > 0 {
+                let changed_tables = changed_blocks.len();
+                self.gpu_pass.promoting = true;
+                eprintln!(
+                    "[slot-rebalance] moved {moved} slots, {changed_tables} donor tables"
+                );
+            }
+        }
+        for plan in plans {
+            if plan.promotions.is_empty() {
+                continue;
+            }
+            let moved = self.warehouse.apply_gpu_layer_promotions(
+                plan.layer,
+                &plan.unique_ids,
+                &plan.promotions,
                 Some(&self.router_stream),
                 promo_left,
             )?;
             promo_left = promo_left.saturating_sub(moved);
-            let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
-            v.prof_miss_groups += miss.group_expert_ids.len() as u64;
-            v.prof_miss_items += miss.item_token.len() as u64;
+            self.gpu_pass.promoting |= moved > 0;
         }
-        self.gpu_pass.promoting = promo_left < PROMO_BUDGET;
         if self.gpu_pass.promoting {
             if self.gpu_pass.promoted.is_none() {
                 self.gpu_pass.promoted = Some(GpuEvent::new()?);
@@ -983,6 +1075,10 @@ impl NanoMoeModel {
         }
         if !self.gpu_pass.verify {
             self.warehouse.apply_deferred_observe_tokens(1, moe_layers)?;
+        }
+        if let Some(v) = self.verify.as_mut() {
+            v.prof_miss_groups += prof_miss_groups;
+            v.prof_miss_items += prof_miss_items;
         }
         let host_s = t.elapsed().as_secs_f64();
         nano_profile::note_host("ensure_experts", host_s);
@@ -1030,7 +1126,8 @@ impl NanoMoeModel {
     /// they read or write may be given back afterwards.
     pub(crate) fn settle_copies(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.copies_open) {
-            self.router_stream.sync()?;
+            self.warehouse
+                .sync_copies(&self.router_stream, "queued expert copy sync failed")?;
         }
         Ok(())
     }
