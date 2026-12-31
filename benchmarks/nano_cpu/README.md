@@ -1943,9 +1943,7 @@ The experiment was therefore not adopted and no output kernel was changed.
 
 `nano_run generate --mtp-auto` and `swik serve --mtp-model` share one drafting
 loop.  The target model decides every token; what follows only changes how many
-of them one round confirms and what a round costs.  These parts were written
-without a GPU at hand: unit tests cover the host logic and the kernels compile,
-but **neither speed nor GPU output has been measured yet**.
+of them one round confirms and what a round costs.
 
 - Copies of repeated text grow up to 31 tokens per round while they are right.
 - After an edit inside a copy, 3 matching tokens nearby restart it.
@@ -1967,6 +1965,11 @@ but **neither speed nor GPU output has been measured yet**.
   the random number that will pick the target token at that position.
 - For sampled answers with min-p the GPU lists the tokens that may be drawn, so
   the 262,144 logits of a row are neither copied nor searched on the host.
+- With `--pinned-ram` and a RAM budget that holds the experts VRAM lacks, the
+  GPU runs all layers of a round without waiting for the host: it groups the
+  router's picks and copies missed experts from RAM itself, beside its other
+  work.  The host reads the picks after the round and moves frequent experts into
+  VRAM.
 - With `--mtp-cpu-share` (off by default), missed experts that are in RAM and
   would not stay in VRAM are divided between PCIe copies and the CPU so that
   both finish together.  The copy speed is measured at start-up and the CPU

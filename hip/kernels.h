@@ -47,6 +47,8 @@ int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void
 int32_t my_hip_wmma_gfx12_supported();
 
 int32_t my_hip_stream_create(void** stream_out);
+/// A stream that never shares a hardware queue with the ones above.
+int32_t my_hip_stream_create_apart(void** stream_out);
 int32_t my_hip_stream_destroy(void* stream);
 int32_t my_hip_stream_sync(void* stream);
 /// 0 when `stream` is idle, 1 when it still works, negative on an error.
@@ -1681,6 +1683,8 @@ int32_t my_hip_nano_router_f32(
     uint32_t*    host_ids,
     uint32_t*    host_flag,
     uint32_t     flag_value,
+    uint32_t*    picked,
+    uint32_t     pass,
     int32_t      tokens,
     int32_t      n_embd,
     int32_t      n_expert,
@@ -1720,6 +1724,46 @@ int32_t my_hip_nano_expert_batch(
     int32_t         up_act,
     void*           stream
 );
+
+/// Group the router's picks by expert into `plan` (8 KB) and compute the
+/// combine weights.  `table` has the address of every expert of the layer, with
+/// bit 0 set for host memory.
+int32_t my_hip_nano_expert_plan(
+    const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
+    uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
+    uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale, void* stream
+);
+
+/// Copy one matrix of the plan's host-resident experts into its scratch slots: the
+/// `bytes` at `host_offset` of an expert go to `offset` of its slot.
+int32_t my_hip_nano_expert_fetch(
+    const void* plan, uint32_t bytes, uint32_t offset, uint32_t host_offset, void* stream
+);
+
+/// my_hip_nano_expert_batch for the experts of a plan.  `up_act` 1 writes the
+/// activations of item i to slot i, 0 reads them there.  With `copied`, missed
+/// experts are there once that word has reached `want`; `late` gets 1 if never.
+int32_t my_hip_nano_expert_planned(
+    const uint8_t* q8_blocks, void* out, const void* plan, int32_t max_groups, int32_t rows,
+    int32_t n_blocks, int32_t weight_type, int32_t block_bytes_arg, int32_t up_act,
+    const uint32_t* copied, uint32_t* lost, uint32_t* late, uint32_t want, uint32_t host_offset,
+    void* stream
+);
+
+/// Copy the missed experts of all layers of a pass, on a stream of its own.  A
+/// layer starts when the router has raised its word of `board` to `pass`; `late`
+/// gets 1 if that takes too long.
+/// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
+/// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
+int32_t my_hip_nano_pass_fetch(
+    void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch, uint64_t scratch_stride,
+    int32_t scratch_slots, int32_t items, uint32_t pass, int32_t n_layers,
+    const uint64_t* const* tables, const uint32_t* shapes, void* stream
+);
+
+/// With `seen`: wait for the first word of `board`, then set `seen`.  Without:
+/// write that word.
+int32_t my_hip_nano_fetch_probe(void* board, uint32_t* seen, void* stream);
 
 /// Copy `n` floats into host-visible memory, then store `flag_value` there.
 int32_t my_hip_nano_publish_f32(

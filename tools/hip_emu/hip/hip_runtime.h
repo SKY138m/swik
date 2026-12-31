@@ -10,6 +10,7 @@
 #include <vector>
 #include <algorithm>
 #include <math.h>
+#include <sched.h>
 #define EMU 1
 #define __HIP_PLATFORM_AMD__ 1
 #define __global__
@@ -18,7 +19,7 @@
 #define __forceinline__ inline __attribute__((always_inline))
 #define __launch_bounds__(...)
 #define __constant__
-#define __shared__ static
+#define __shared__ static thread_local
 #define __managed__
 typedef _Float16 __half; struct __half2{_Float16 x,y;};
 inline __half2 __floats2half2_rn(float a,float b){return {(_Float16)a,(_Float16)b};}
@@ -32,9 +33,11 @@ inline hipError_t hipGetLastError(){return 0;}
 namespace emu{
 enum{RUN,WAVE,BAR,DONE};
 struct Fiber{void*sp;char*stk;int st;dim3 t;unsigned seq;uint64_t v[2];};
-extern Fiber*cur;extern dim3 g_block,g_grid,g_dim;extern std::vector<Fiber>fb;extern void*main_sp;
+extern thread_local Fiber*cur;extern thread_local dim3 g_block,g_grid,g_dim;extern thread_local std::vector<Fiber>fb;extern thread_local void*main_sp;
 extern "C" void emu_switch(void**from,void*to);
 void run(dim3 grid,dim3 block,std::function<void()>*f);void flush();
+// Runs on a host thread of its own, beside everything else.
+void run_apart(dim3 grid,dim3 block,void*stream,std::function<void()>f);
 // Set by hip/launch.h before each launch that can start beside earlier ones.
 extern thread_local bool beside_aware;
 inline void yield(int st){Fiber*c=cur;c->st=st;emu_switch(&c->sp,main_sp);}
@@ -79,6 +82,8 @@ inline int __builtin_amdgcn_mul_i24(int a,int b){auto x=[](int v){return (int)((
 using std::min; using std::max;
 template<class F,class...A>void emu_launch(F k,dim3 g,dim3 b,size_t,hipStream_t,A...a){std::function<void()>f=[=]{k(a...);};emu::run(g,b,&f);}
 #define hipLaunchKernelGGL(...) emu_launch(__VA_ARGS__)
+template<class F,class...A>void emu_launch_apart(F k,dim3 g,dim3 b,hipStream_t s,A...a){emu::run_apart(g,b,s,[=]{k(a...);});}
+#define __builtin_amdgcn_s_sleep(n) sched_yield()
 #define __threadfence() ((void)0)
 #undef __hip_atomic_fetch_add
 #define __hip_atomic_fetch_add(p,v,o,s) __atomic_fetch_add(p,v,__ATOMIC_SEQ_CST)

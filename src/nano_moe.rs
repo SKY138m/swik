@@ -52,6 +52,7 @@ use crate::warehouse::{
 };
 
 mod run;
+use run::GpuPass;
 use run::PickBufs;
 
 /// Leading tokens of a verify batch whose missed experts may stay in VRAM.
@@ -448,6 +449,7 @@ struct VerifyRuntime {
     /// Latent rows for the CPU and the CPU's expert outputs per output slot.
     cpu_latent: gpu::HostMail,
     cpu_down_pinned: HostPinnedBuf,
+    prof_launch_s: f64,
     prof_router_wait_s: f64,
     prof_ensure_host_s: f64,
     prof_miss_groups: u64,
@@ -471,6 +473,7 @@ impl VerifyRuntime {
             scratch_init: false,
             cpu_latent: gpu::HostMail::new(tokens * d * 4)?,
             cpu_down_pinned: HostPinnedBuf::alloc(tokens * used * d * 4, false)?,
+            prof_launch_s: 0.0,
             prof_router_wait_s: 0.0,
             prof_ensure_host_s: 0.0,
             prof_miss_groups: 0,
@@ -514,6 +517,8 @@ pub struct NanoMoeModel {
     router_prefetch: Option<RouterPrefetch>,
     /// Router buffers of the one-token path.
     decode_picks: PickBufs,
+    /// Picks of the layers of a forward pass that needs no host in between.
+    gpu_pass: GpuPass,
     /// Expert copies were queued that no host wait has covered yet.
     copies_open: bool,
     /// Stream of the expert copies, and of the router prefetch that still
@@ -897,8 +902,10 @@ impl NanoMoeModel {
                 actual_slots
             );
         }
+        let mut placed = warehouse.config().counts.as_ref().is_some_and(|cc| !cc.warm_start);
         if let Some(cc) = warehouse.config().counts.clone() {
             let loaded = warehouse.warm_start(Some(stream))?;
+            placed |= loaded > 0;
             if loaded > 0 {
                 if cc.warm_start {
                     eprintln!(
@@ -910,6 +917,11 @@ impl NanoMoeModel {
                     );
                 }
             }
+        }
+        if !placed && !preload && warehouse.config().ram_limit_bytes > 0 {
+            // Nothing says which experts matter, but any that is in VRAM or
+            // RAM saves the first answer an SSD read.
+            warehouse.replan_after_prompt(Some(stream))?;
         }
         if preload {
             let loaded = warehouse.preload_all_to_ram(Some(stream))?;
@@ -954,6 +966,7 @@ impl NanoMoeModel {
                 pending_layer: None,
             }),
             decode_picks: PickBufs::new(1, used, n_expert, stream)?,
+            gpu_pass: GpuPass::default(),
             copies_open: false,
             router_stream: GpuStream::new()?,
             router_start_event: GpuEvent::new()?,
@@ -992,6 +1005,7 @@ impl NanoMoeModel {
     /// After reading a prompt, replan VRAM/RAM once from the counts
     /// observed so far and save them.  No-op when placement is frozen.
     pub fn prompt_boundary(&mut self, stream: &GpuStream) -> Result<usize, String> {
+        self.start_pass()?;
         let changed = self.warehouse.replan_after_prompt(Some(stream))?;
         self.warehouse.save_counts()?;
         Ok(changed)
@@ -1003,6 +1017,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillPlan, String> {
+        self.start_pass()?;
         self.warehouse.begin_prompt_refill(Some(stream))
     }
 
@@ -1014,6 +1029,7 @@ impl NanoMoeModel {
         max_ram: usize,
         budget: Duration,
     ) -> Result<PromptRefillProgress, String> {
+        self.start_pass()?;
         self.warehouse
             .prompt_refill_step(Some(stream), max_vram, max_ram, Some(budget))
     }
@@ -1023,6 +1039,7 @@ impl NanoMoeModel {
         &mut self,
         stream: &GpuStream,
     ) -> Result<PromptRefillProgress, String> {
+        self.start_pass()?;
         self.warehouse.finish_prompt_refill(Some(stream))
     }
 
@@ -1376,6 +1393,8 @@ impl NanoMoeModel {
             probs: pf.mail.device_at(used * 4) as *mut f32,
             flag,
             value,
+            picked: std::ptr::null_mut(),
+            pass: 0,
         };
         gpu::nano_router_flagged_f32(
             routed,
@@ -2496,25 +2515,41 @@ impl NanoMoeModel {
         Ok(out)
     }
 
-    /// Cumulative speculative-verify host profiling counters (router event
-    /// wait, `ensure_experts_verify_*` host time, miss groups, miss items).
-    pub fn verify_prof_stats(&self) -> (f64, f64, u64, u64) {
+    /// Note how long the host took to queue a pass and then waited for it.
+    pub(crate) fn note_gpu_pass(&mut self, launch_s: f64, wait_s: f64) {
+        if !self.gpu_pass_on() {
+            return;
+        }
+        nano_profile::note_host("launch", launch_s);
+        nano_profile::note_host("wait_for_gpu", wait_s);
+        if let Some(v) = self.verify.as_mut() {
+            v.prof_launch_s += launch_s;
+            v.prof_router_wait_s += wait_s;
+        }
+    }
+
+    /// Cumulative speculative-verify host profiling counters (queueing of
+    /// GPU-only passes, waits for the GPU, `ensure_experts_verify_*` host time,
+    /// miss groups, miss items).
+    pub fn verify_prof_stats(&self) -> (f64, f64, f64, u64, u64) {
         self.verify
             .as_ref()
             .map(|v| {
                 (
+                    v.prof_launch_s,
                     v.prof_router_wait_s,
                     v.prof_ensure_host_s,
                     v.prof_miss_groups,
                     v.prof_miss_items,
                 )
             })
-            .unwrap_or((0.0, 0.0, 0, 0))
+            .unwrap_or((0.0, 0.0, 0.0, 0, 0))
     }
 
     /// Drain the expert copies.  Called on verify error cleanup before discarding deferred observations.
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
         self.copies_open = false;
+        self.gpu_pass.on = false;
         self.router_stream.sync()
     }
 
@@ -2586,6 +2621,7 @@ impl NanoMoeModel {
         v.scratch_slots = old.scratch_slots;
         v.scratch_cap = old.scratch_cap;
         v.scratch_init = true;
+        v.prof_launch_s = old.prof_launch_s;
         v.prof_router_wait_s = old.prof_router_wait_s;
         v.prof_ensure_host_s = old.prof_ensure_host_s;
         v.prof_miss_groups = old.prof_miss_groups;

@@ -350,6 +350,9 @@ pub struct HostPicks {
     /// Gets `value` once the picks are complete; null for no flag.
     pub flag: *mut u32,
     pub value: u32,
+    /// The same in VRAM, for launches of another stream.
+    pub picked: *mut u32,
+    pub pass: u32,
 }
 
 /// Router scores and top-k for `tokens` rows.  `host` optionally receives a
@@ -369,7 +372,7 @@ pub fn nano_router_f32(
     stream: Option<&GpuStream>,
 ) -> Result<(), String> {
     let (ids, probs) = host.unwrap_or((ptr::null_mut(), ptr::null_mut()));
-    let host = HostPicks { ids, probs, flag: ptr::null_mut(), value: 0 };
+    let host = HostPicks { ids, probs, flag: ptr::null_mut(), value: 0, picked: ptr::null_mut(), pass: 0 };
     nano_router_flagged_f32(
         x, gate, bias, scratch, topk_probs, topk_ids, host, tokens, used, bias_on_logits, stream,
     )
@@ -421,6 +424,8 @@ pub fn nano_router_flagged_f32(
                 host.ids,
                 host.flag,
                 host.value,
+                host.picked,
+                host.pass,
                 dim(tokens, "tokens")?,
                 dim(gate.n_embd, "n_embd")?,
                 dim(n_expert, "n_expert")?,

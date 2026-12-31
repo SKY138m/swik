@@ -18,6 +18,20 @@
 //! The host reads the picks while the GPU is still in the first three lines, so
 //! it never waits with an empty queue.  Missed experts are copied on their own
 //! stream meanwhile and computed after the shared expert.
+//!
+//! When every expert is in VRAM or in mapped RAM, the host does not take part at
+//! all (`NanoMoeModel::begin_gpu_pass`) and all layers are queued at once:
+//!
+//! | attention chain              | expert chain                    |
+//! |------------------------------|---------------------------------|
+//! | projections + latent down    | router                          |
+//! | GDP core                     | Q8_K, picks grouped by expert   |
+//! | output projection            | missed up matrices from RAM     |
+//! | stream update, FFN input     | experts up, missed down matrices|
+//! | shared expert up + activation| experts down                    |
+//! | shared expert down           | combine, norm                   |
+//! | latent up                                                      |
+//! | stream update, inputs of the next layer                        |
 
 use crate::gpu::{self, Beside, DeviceBuf, GpuStream};
 use crate::nano::config::NanoConfig;
@@ -56,6 +70,7 @@ impl Chain<'_> {
         let _beside = Beside::begin(stream);
         let (shortcut, attn_x) = split_reads(normed)?;
         let shortcut = shortcut.ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
+        let gpu_pass = self.moe.gpu_pass_on();
         let mut run = self.moe.begin_run(il, &shortcut, tokens, self.verify, stream)?;
 
         let mut plan = None;
@@ -73,15 +88,23 @@ impl Chain<'_> {
             self.gdp.core_run(&mut attn, gdp_state, self.verify, stream)?;
             gpu::beside_next(stream);
             self.moe.quant_latent(&mut run, stream)?;
+            if gpu_pass {
+                gpu::beside_next(stream);
+                self.moe.plan_experts(&mut run, stream)?;
+            }
             let out = self.gdp.output_run(&mut attn, stream)?;
             if self.verify {
                 plan = Some(attn.into_plan(out)?);
             } else {
                 own = Some(out);
             }
-            self.moe.take_picks(&mut run, stream)?;
-            self.moe.hits_up(&mut run, true, stream)?;
-            self.moe.start_copies(&mut run)?;
+            if gpu_pass {
+                self.moe.fetch_planned(&run, stream)?;
+            } else {
+                self.moe.take_picks(&mut run, stream)?;
+                self.moe.hits_up(&mut run, true, stream)?;
+                self.moe.start_copies(&mut run)?;
+            }
         } else {
             let cache = self
                 .state
@@ -99,21 +122,37 @@ impl Chain<'_> {
             // Beside the output projection; the latent rows ended long before.
             gpu::beside_next(stream);
             self.moe.quant_latent(&mut run, stream)?;
-            self.moe.take_picks(&mut run, stream)?;
-            self.moe.start_copies(&mut run)?;
+            if gpu_pass {
+                gpu::beside_next(stream);
+                self.moe.plan_experts(&mut run, stream)?;
+            } else {
+                self.moe.take_picks(&mut run, stream)?;
+                self.moe.start_copies(&mut run)?;
+            }
         }
 
         let update = plan.as_ref().map(|p| &p.updates).or(own.as_ref()).ok_or("no attention update")?;
         let write = Some(NanoWrite::attn(il, update));
         let mut ffn = self.gpu.step(streams, write, &after_attention(self.cfg, il), tokens, stream)?;
-        if !self.cfg.is_gdp(il) {
+        if gpu_pass {
+            if self.cfg.is_gdp(il) {
+                gpu::beside_next(stream);
+                self.moe.planned_up(&mut run, stream)?;
+            } else {
+                self.moe.fetch_planned(&run, stream)?;
+            }
+        } else if !self.cfg.is_gdp(il) {
             // The latent rows were quantized one launch later than above.
             self.moe.hits_up(&mut run, true, stream)?;
         } else {
             self.moe.hits_down(&mut run, true, stream)?;
         }
         let ffn_x = ffn.pop().ok_or("missing FFN input")?;
-        let (update, _) = self.moe.finish_run(self.gpu, run, &ffn_x.q8, stream)?;
+        let update = if gpu_pass {
+            self.moe.finish_planned(self.gpu, run, &ffn_x.q8, stream)?
+        } else {
+            self.moe.finish_run(self.gpu, run, &ffn_x.q8, stream)?.0
+        };
         let write = Some(NanoWrite::ffn(il, &update));
         let next = self.gpu.step(streams, write, &layer_reads(self.cfg, il + 1), tokens, stream)?;
         Ok((next, plan))

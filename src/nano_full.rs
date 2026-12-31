@@ -559,6 +559,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.moe.start_pass()?;
         self.ensure_kv_shared(self.state.pos + 1, stream)?;
 
         let NanoFullModel {
@@ -578,7 +579,10 @@ impl NanoFullModel {
         }
         let token_start = Instant::now();
         nano_profile::begin_token();
-        moe.begin_token();
+        let gpu_pass = !timing && moe.begin_gpu_pass(1, false, stream)?;
+        if !gpu_pass {
+            moe.begin_token();
+        }
         let mut timings = FullTimings::default();
         let overlap = moe.overlap_enabled();
         if overlap {
@@ -747,7 +751,11 @@ impl NanoFullModel {
             // One wait for all results.
             match &logits_dev {
                 Some(logits_dev) if want_logits => logits = Some(logits_dev.to_vec(Some(stream))?),
-                _ => stream.sync()?,
+                _ => {
+                    let (launch_s, wait) = (token_start.elapsed().as_secs_f64(), Instant::now());
+                    stream.sync()?;
+                    moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
+                }
             }
             if want_hidden {
                 token_io.hidden.wait(stream)?;
@@ -792,7 +800,11 @@ impl NanoFullModel {
         } else {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
-        moe.end_token();
+        if gpu_pass {
+            moe.finish_gpu_pass(stream)?;
+        } else {
+            moe.end_token();
+        }
         nano_profile::end_token(stream);
         Ok(FullStep {
             next_token,
@@ -888,6 +900,7 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        self.moe.start_pass()?;
         self.ensure_kv_shared(self.state.pos + n_tokens, stream)?;
 
         let NanoFullModel {
@@ -1280,6 +1293,7 @@ impl NanoFullModel {
                 start_pos, n_tokens, cfg.context_length
             ));
         }
+        self.moe.start_pass()?;
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
@@ -1357,6 +1371,9 @@ impl NanoFullModel {
             // commit only a prefix.  Record selections until commit_verify
             // tells us how many tokens were accepted.
             moe.warehouse.begin_deferred_observe();
+            if !timing {
+                moe.begin_gpu_pass(n_tokens, true, stream)?;
+            }
             let mut plans: Vec<Option<GdpVerifyPlan>> = (0..cfg.n_layer).map(|_| None).collect();
 
             let mut normed =
@@ -1488,7 +1505,9 @@ impl NanoFullModel {
                     Some(stream),
                 )?;
             }
+            let (launch_s, wait) = (batch_start.elapsed().as_secs_f64(), Instant::now());
             stream.sync()?;
+            moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
             vrt.hidden.wait(stream)?;
             let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();
             let argmax_ids: Vec<u32> = unsafe {
@@ -1508,6 +1527,7 @@ impl NanoFullModel {
             let t_p = Instant::now();
             moe.settle_copies()?;
             let _ = moe.warehouse.apply_memory_pressure()?;
+            moe.finish_gpu_pass(stream)?;
             if timing {
                 timings.other_s += t_p.elapsed().as_secs_f64();
                 timings.total_s = batch_start.elapsed().as_secs_f64();

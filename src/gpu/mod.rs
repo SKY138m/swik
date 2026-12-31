@@ -12,6 +12,8 @@
 
 mod beside;
 pub use beside::*;
+mod expert_plan;
+pub use expert_plan::*;
 mod ffi;
 mod nano_fused;
 pub use nano_fused::*;
@@ -432,6 +434,14 @@ impl GpuStream {
         let mut raw = ptr::null_mut();
         check_hip(unsafe { ffi::my_hip_stream_create(&mut raw) }, "stream_create")?;
         Ok(Self { raw })
+    }
+
+    /// A stream with a hardware queue of its own, so that it can wait for
+    /// launches of other streams.  None if the system has none.
+    pub fn apart() -> Option<Self> {
+        let mut raw = ptr::null_mut();
+        let created = unsafe { ffi::my_hip_stream_create_apart(&mut raw) };
+        (created == 0).then_some(Self { raw })
     }
 
     pub fn sync(&self) -> Result<(), String> {
