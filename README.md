@@ -103,13 +103,15 @@ for the current status, known limits, and verification checklist.
 
 ## Hardware
 
+swik runs on RDNA 4 cards only for now. RDNA 3 is planned for later.
+
 | Graphics card | Status |
 | --- | --- |
-| **RX 9070** | Tested |
-| **RX 9070 XT, other gfx1201 cards** | Not tested |
-| **RX 9060 XT 16 GB (gfx1200)** | Not tested |
+| **RX 9070** | Works (used for development) |
+| **RX 9070 XT, other gfx1201 cards** | Works |
+| **RX 9060 XT 16 GB (gfx1200)** | Builds, not run yet |
 
-Have one of the untested cards? [Tell me how it went](https://github.com/SKY138m/swik/issues).
+Using a card other than the RX 9070? [Tell me how it went](https://github.com/SKY138m/swik/issues).
 
 ## Options
 
@@ -125,7 +127,7 @@ Have one of the untested cards? [Tell me how it went](https://github.com/SKY138m
 
 ## Docs
 
-[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
+[How a token is made](docs/flow.md) · [Glimmer 1.5 inside](docs/glimmer.md) · [Performance notes](docs/speed.md) · [Experiments](docs/experiments.md) · [Windows](docs/windows.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Report a bug](https://github.com/SKY138m/swik/issues)
 
 ## Credits
 
