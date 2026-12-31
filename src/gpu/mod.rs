@@ -1530,7 +1530,7 @@ pub fn glimmer_gemm_x16(
     // Waves enough to keep VRAM busy.
     let tiles: usize = parts.iter().map(|p| p.n / 16).sum();
     let mut slices = 1;
-    while tiles * slices < 768 && slices < 8 {
+    while tiles * slices < 900 && slices < 8 {
         slices *= 2;
     }
     let raw = warmer.plan_launch(parts)?;
