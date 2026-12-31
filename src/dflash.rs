@@ -210,53 +210,77 @@ impl DFlashModel {
         state: &mut DFlashState,
         stream: &GpuStream,
     ) -> Result<(), String> {
-        if n_tok == 0 {
-            return Ok(());
-        }
         let s = Some(stream);
-        let h = self.cfg.n_embd;
-        let tap_dim = self.cfg.target_layers.len() * h;
-        let n_kv = self.cfg.n_head_kv;
-        let hd = self.cfg.head_dim;
-        let kv_dim = n_kv * hd;
-        let eps = self.cfg.rms_eps;
-
-        // The kernels take 16 rows.  Rows past `n_tok` do no harm: the next
-        // proposal starts at the position after it.
-        let mut done = 0;
-        while done < n_tok {
-            let m = (n_tok - done).min(16);
-            let rows = if done == 0 && taps.len() >= 16 * tap_dim {
-                taps
-            } else {
-                gpu::copy_f32(taps, &mut state.taps_chunk, done * tap_dim, m * tap_dim, s)?;
-                &state.taps_chunk
-            };
+        let tap_dim = self.cfg.target_layers.len() * self.cfg.n_embd;
+        for done in (0..n_tok).step_by(16) {
+            state.context_pos.copy_from_host(&[(pos0 + done) as i32; 16], s)?;
             state.unplanned.clear(stream)?;
-            gpu::glimmer_to_x16(rows, &mut state.x16, tap_dim, s)?;
-            gpu::glimmer_gemm_x16(&state.x16, &mut [self.fc_weight.part(&mut state.df_ctx)], tap_dim, &mut state.unplanned, s)?;
-            gpu::rms_norm_f32_inplace(&mut state.df_ctx, &self.enc_output_norm, 16, h, eps, s)?;
-            gpu::glimmer_to_x16(&state.df_ctx, &mut state.x16, h, s)?;
-            for (il, layer) in self.layers.iter().enumerate() {
-                let mut kv = [layer.attn_k.part(&mut state.k), layer.attn_v.part(&mut state.v)];
-                gpu::glimmer_gemm_x16(&state.x16, &mut kv, h, &mut state.unplanned, s)?;
-                gpu::rms_norm_f32_inplace(&mut state.k, &layer.attn_k_norm, m * n_kv, hd, eps, s)?;
-                gpu::rope_neox_f32(&mut state.k, None, m, n_kv, hd, hd, pos0 + done, self.cfg.rope_freq_base, s)?;
-                gpu::kv_cache_write_batch_f32(
-                    &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il], pos0 + done, m, kv_dim, s,
-                )?;
+            if done == 0 && taps.len() >= 16 * tap_dim {
+                self.ingest_rows(Some(taps), false, state, stream)?;
+            } else {
+                let m = (n_tok - done).min(16);
+                gpu::copy_f32(taps, &mut state.taps_chunk, done * tap_dim, m * tap_dim, s)?;
+                self.ingest_rows(None, false, state, stream)?;
             }
-            done += m;
         }
         Ok(())
     }
 
+    /// K/V of 16 rows of `taps` (or of `state.taps_chunk`) for the positions from
+    /// `state.context_pos` on.  Rows past the last token do no harm: the next
+    /// proposal starts at the position after it.  `planned`: as part of the proposal
+    /// graph, with the rows of `state.context_rows`.
+    fn ingest_rows(
+        &self,
+        taps: Option<&DeviceBuf<f32>>,
+        planned: bool,
+        state: &mut DFlashState,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let (st, s, h) = (state, Some(stream), self.cfg.n_embd);
+        let tap_dim = self.cfg.target_layers.len() * h;
+        let warmer = if planned { &mut st.warmer } else { &mut st.unplanned };
+        gpu::glimmer_to_x16(taps.unwrap_or(&st.taps_chunk), planned.then_some(&st.context_rows), &mut st.x16, tap_dim, s)?;
+        gpu::glimmer_gemm_x16(&st.x16, &mut [self.fc_weight.part(&mut st.df_ctx)], tap_dim, warmer, s)?;
+        gpu::rms_norm_f32_inplace(&mut st.df_ctx, &self.enc_output_norm, 16, h, self.cfg.rms_eps, s)?;
+        gpu::glimmer_to_x16(&st.df_ctx, None, &mut st.x16, h, s)?;
+        for (il, layer) in self.layers.iter().enumerate() {
+            let mut kv = [layer.attn_k.part(&mut st.k), layer.attn_v.part(&mut st.v)];
+            gpu::glimmer_gemm_x16(&st.x16, &mut kv, h, warmer, s)?;
+            gpu::glimmer_context_kv(
+                [&st.k, &st.v],
+                &layer.attn_k_norm,
+                &mut st.k_caches[il],
+                &mut st.v_caches[il],
+                &st.context_pos,
+                self.cfg.n_head_kv,
+                self.cfg.rope_freq_base,
+                self.cfg.rms_eps,
+                s,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Take in the accepted tokens now, if no proposal has done it.
+    pub fn flush_accepted(&self, taps: &mut DeviceBuf<f32>, state: &mut DFlashState, stream: &GpuStream) -> Result<(), String> {
+        let Some((pos, path)) = state.accepted.take() else { return Ok(()) };
+        gpu::compact_rows_f32(taps, &path, self.cfg.target_layers.len() * self.cfg.n_embd, Some(stream))?;
+        self.ingest_taps(taps, path.len(), pos, state, stream)
+    }
+
     /// Record the graph that proposes, unless it is there.
-    pub fn prepare(&self, target: &GlimmerGpuModel, state: &mut DFlashState, stream: &GpuStream) -> Result<(), String> {
+    pub fn prepare(
+        &self,
+        target: &GlimmerGpuModel,
+        taps: &DeviceBuf<f32>,
+        state: &mut DFlashState,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
         if !target.output_weight.is_interleaved {
             return Err("the target model is not loaded for drafts".into());
         }
-        let key = (self as *const Self as usize, target.output_weight.data.as_ptr() as usize);
+        let key = (self as *const Self as usize, target.output_weight.data.as_ptr() as usize, taps.as_ptr() as usize);
         if state.propose_graph.is_some() && state.propose_graph_key == key {
             return Ok(());
         }
@@ -280,9 +304,10 @@ impl DFlashModel {
         let st = &mut *state;
 
         gpu::copy_f32(&self.block_input, &mut st.df_x, 0, m * h, s)?;
-        st.io.record_input(&mut st.propose_pos, None, &mut st.df_x, s)?;
+        st.io.record_input(&mut st.propose_pos, Some([&mut st.context_rows, &mut st.context_pos]), &mut st.df_x, s)?;
+        self.ingest_rows(Some(taps), true, st, stream)?;
         gpu::rms_norm_f32(&st.df_x, &self.layers[0].attn_norm, &mut st.df_norm, m, h, eps, s)?;
-        gpu::glimmer_to_x16(&st.df_norm, &mut st.x16, h, s)?;
+        gpu::glimmer_to_x16(&st.df_norm, None, &mut st.x16, h, s)?;
         for (il, layer) in self.layers.iter().enumerate() {
             gpu::glimmer_gemm_x16(&st.x16, &mut [layer.attn_conv_proj.part(&mut st.df_delta)], h, &mut st.warmer, s)?;
             gpu::glimmer_draft_conv(&st.df_norm, &st.df_delta, &layer.attn_conv_base, &mut st.x16, h, s)?;
@@ -350,12 +375,16 @@ impl DFlashModel {
         anchor_id: usize,
         df_pos: usize,
         target: &GlimmerGpuModel,
+        taps: &DeviceBuf<f32>,
         state: &mut DFlashState,
         stream: &GpuStream,
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<f32>), String> {
-        self.prepare(target, state, stream)?;
+        self.prepare(target, taps, state, stream)?;
         target.lookup_embeddings_host(&[anchor_id], &mut state.host_x_tmp);
-        state.io.set_input(df_pos as i32, None, &state.host_x_tmp)?;
+        // With nothing to take in, the rows go where this proposal writes its own.
+        let (pos, path) = state.accepted.take().unwrap_or((df_pos, Vec::new()));
+        let rows: Vec<i32> = (0..16).map(|i| path.get(i).copied().unwrap_or(0)).collect();
+        state.io.set_input(df_pos as i32, Some([&rows, &[pos as i32; 16]]), &state.host_x_tmp)?;
         let graph = state.propose_graph.as_ref().ok_or("propose graph was not captured")?;
         graph.launch(stream)?;
         state.warmer.launch()?;
@@ -374,11 +403,12 @@ impl DFlashModel {
         df_pos: usize,
         k_draft: usize,
         target: &GlimmerGpuModel,
+        taps: &DeviceBuf<f32>,
         state: &mut DFlashState,
         stream: &GpuStream,
     ) -> Result<Vec<usize>, String> {
         let n_rows = k_draft.min(self.cfg.block_size - 1).max(1);
-        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, state, stream)?;
+        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, taps, state, stream)?;
 
         let rank = self.cfg.selector_rank;
         let mut pred_id = anchor_id.min(self.n_vocab - 1);
@@ -420,11 +450,12 @@ impl DFlashModel {
         df_pos: usize,
         max_depth: usize,
         target: &GlimmerGpuModel,
+        taps: &DeviceBuf<f32>,
         state: &mut DFlashState,
         stream: &GpuStream,
     ) -> Result<DraftTree, String> {
         let max_d = max_depth.min(self.cfg.block_size - 1).max(1);
-        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, state, stream)?;
+        let (cand_ids, cand_scores, gates_host) = self.run_propose_gpu(anchor_id, df_pos, target, taps, state, stream)?;
         let rank = self.cfg.selector_rank;
         let checked = state.checked.as_ref();
 
@@ -561,6 +592,10 @@ fn log_softmax(v: &[f32]) -> Vec<f32> {
 
 pub struct DFlashState {
     checked: Option<CheckedTree>,
+    /// Position and tree nodes of tokens that the next proposal takes in first.
+    accepted: Option<(usize, Vec<i32>)>,
+    context_rows: DeviceBuf<i32>,
+    context_pos: DeviceBuf<i32>,
     pub max_ingest_batch: usize,
     pub host_x_tmp: Vec<f32>,
     pub taps_chunk: DeviceBuf<f32>,
@@ -586,12 +621,18 @@ pub struct DFlashState {
     warmer: gpu::GlimmerWarmer,
     io: gpu::GlimmerStepIo,
     unplanned: gpu::GlimmerWarmer,
-    pub propose_graph_key: (usize, usize),
+    pub propose_graph_key: (usize, usize, usize),
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
 }
 
 impl DFlashState {
+    /// The nodes `path` of the tree at `pos` are the text now.  Their taps have to
+    /// stay until the next proposal, or [`DFlashModel::flush_accepted`].
+    pub fn note_accepted(&mut self, pos: usize, path: &[i32]) {
+        self.accepted = Some((pos, path.to_vec()));
+    }
+
     /// Remember what the target says after every node of the draft at `pos`.
     pub fn note_checked(&mut self, tree: &DraftTree, pos: usize, answers: &[usize]) {
         self.checked = Some(CheckedTree {
@@ -619,6 +660,9 @@ impl DFlashState {
 
         Ok(Self {
             checked: None,
+            accepted: None,
+            context_rows: DeviceBuf::alloc(16)?,
+            context_pos: DeviceBuf::alloc(16)?,
             max_ingest_batch,
             host_x_tmp: Vec::with_capacity(h),
             taps_chunk: DeviceBuf::alloc(max_ingest_batch * tap_dim)?,
@@ -639,10 +683,10 @@ impl DFlashState {
             sel_gates: DeviceBuf::alloc(m * cfg.selector_rank)?,
             propose_pos: DeviceBuf::alloc(1)?,
             propose_graph: None,
-            warmer: gpu::GlimmerWarmer::new(6 * cfg.n_layer + 2, 4)?,
+            warmer: gpu::GlimmerWarmer::new(7 * cfg.n_layer + 3, 4)?,
             io: gpu::GlimmerStepIo::new(h, (m - 1) * (32 + cfg.selector_rank) + gpu::GlimmerShortHead::WORDS)?,
             unplanned: gpu::GlimmerWarmer::new(cfg.n_layer + 1, 1)?,
-            propose_graph_key: (0, 0),
+            propose_graph_key: (0, 0, 0),
             k_caches,
             v_caches,
         })

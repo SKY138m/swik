@@ -392,7 +392,19 @@ unsafe extern "C" {
         skip: i32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn my_hip_glimmer_to_x16(src: *const f32, x: *mut c_void, k: i32, stream: *mut c_void) -> i32;
+    pub fn my_hip_glimmer_context_kv(
+        k: *const f32,
+        v: *const f32,
+        k_norm: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        d_pos: *const i32,
+        n_kv_heads: i32,
+        freq_base: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_glimmer_to_x16(src: *const f32, rows: *const i32, x: *mut c_void, k: i32, stream: *mut c_void) -> i32;
     pub fn my_hip_glimmer_mul_to_x16(
         a: *const f32,
         b: *const f32,

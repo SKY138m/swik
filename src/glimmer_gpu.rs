@@ -1058,7 +1058,7 @@ impl<'a> GlimmerGpuModel<'a> {
         run("input", &[], &mut || {
             gpu::rms_norm_no_weight_f32_inplace(&mut w.x, M, n_embd, eps, s)?;
             gpu::rms_norm_f32(&w.x, &self.layers[0].attn_norm, &mut w.norm_buf, M, n_embd, eps, s)?;
-            gpu::glimmer_to_x16(&w.norm_buf, &mut w.verify_x16, n_embd, s)
+            gpu::glimmer_to_x16(&w.norm_buf, None, &mut w.verify_x16, n_embd, s)
         })?;
         for (il, layer) in self.layers.iter().enumerate() {
             let next_norm = self.layers.get(il + 1).map_or(&self.output_norm, |l| &l.attn_norm);

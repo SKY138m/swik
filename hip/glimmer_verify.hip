@@ -255,11 +255,14 @@ __global__ __launch_bounds__(256) void glimmer_high_bits_kernel(const uint8_t* _
 }
 
 // One wave per vector and block for each of the kernels below.
-__global__ __launch_bounds__(256) void glimmer_to_x16_kernel(const float* __restrict__ src, X16* __restrict__ x, int32_t k) {
+// `rows`: the rows of src to take, null for the first 16.
+__global__ __launch_bounds__(256) void glimmer_to_x16_kernel(
+    const float* __restrict__ src, const int32_t* __restrict__ rows, X16* __restrict__ x, int32_t k
+) {
     const int i = blockIdx.x * 8 + (threadIdx.x >> 5), blocks = k >> 8, lane = threadIdx.x & 31;
     if (i >= 16 * blocks) return;
     const int t = i / blocks, b = i % blocks;
-    const float4* p = reinterpret_cast<const float4*>(src + static_cast<size_t>(t) * k + b * 256 + lane * 8);
+    const float4* p = reinterpret_cast<const float4*>(src + static_cast<size_t>(rows ? rows[t] : t) * k + b * 256 + lane * 8);
     const float4 v0 = p[0], v1 = p[1];
     const float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     store_x16(x + b, t, v);
@@ -309,6 +312,12 @@ __device__ __forceinline__ Row128 load_row(const float* p) {
     #pragma unroll
     for (int i = 0; i < 16; ++i) r.v[i] = *reinterpret_cast<const float4*>(p + (i >> 1) * 16 + (i & 1) * 4);
     return r;
+}
+
+__device__ __forceinline__ void store_row(float* p, const Row128& r) {
+    p += (threadIdx.x >> 4 & 1) * 8;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) *reinterpret_cast<float4*>(p + (i >> 1) * 16 + (i & 1) * 4) = r.v[i];
 }
 
 __device__ __forceinline__ f16x8_t half8(const Row128& r, int i) {
@@ -549,6 +558,21 @@ __global__ __launch_bounds__(256) void glimmer_tree_attention_kernel(
     }
 }
 
+// Norm and RoPE of 16 keys, and their rows of the KV cache.  One wave per head.
+__global__ __launch_bounds__(256) void glimmer_context_kv_kernel(
+    const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ k_norm, float* __restrict__ k_cache,
+    float* __restrict__ v_cache, const int32_t* __restrict__ d_pos, int32_t n_kv_heads, float freq_base, float eps
+) {
+    const int c = threadIdx.x & 15, h = blockIdx.x * 8 + (threadIdx.x >> 5), stride = n_kv_heads * 128;
+    if (h >= n_kv_heads) return;
+    const int pos = *d_pos + c, from = c * stride + h * 128;
+    const size_t to = static_cast<size_t>(pos) * stride + h * 128;
+    Row128 r = load_row(k + from);
+    norm_rope(r, k_norm, eps, pos, freq_base, true);
+    store_row(k_cache + to, r);
+    store_row(v_cache + to, load_row(v + from));
+}
+
 // x += rms_norm(delta) * post_weight, then rms_norm(x) * next_weight as X16.
 __global__ __launch_bounds__(256) void glimmer_post_norm_x16_kernel(
     float* __restrict__ x, const float* __restrict__ delta, const float* __restrict__ post_weight,
@@ -772,10 +796,10 @@ extern "C" int32_t my_hip_glimmer_short_head(
     return static_cast<int32_t>(hipGetLastError());
 }
 
-extern "C" int32_t my_hip_glimmer_to_x16(const float* src, void* x, int32_t k, void* stream) {
+extern "C" int32_t my_hip_glimmer_to_x16(const float* src, const int32_t* rows, void* x, int32_t k, void* stream) {
     if (k <= 0 || k % 256 != 0) return static_cast<int32_t>(hipErrorInvalidValue);
     hipLaunchKernelGGL(
-        glimmer_to_x16_kernel, dim3(k / 128), dim3(256), 0, static_cast<hipStream_t>(stream), src, static_cast<X16*>(x), k
+        glimmer_to_x16_kernel, dim3(k / 128), dim3(256), 0, static_cast<hipStream_t>(stream), src, rows, static_cast<X16*>(x), k
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -799,6 +823,18 @@ extern "C" int32_t my_hip_glimmer_tree_attention(
     hipLaunchKernelGGL(
         glimmer_tree_attention_kernel, dim3(n_heads / 2), dim3(256), 0, static_cast<hipStream_t>(stream), q, k, v, q_norm,
         k_norm, k_cache, v_cache, gate, static_cast<X16*>(out), d_pos, d_depths, d_mask, n_heads, n_kv_heads, window, freq_base, eps
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+extern "C" int32_t my_hip_glimmer_context_kv(
+    const float* k, const float* v, const float* k_norm, float* k_cache, float* v_cache, const int32_t* d_pos,
+    int32_t n_kv_heads, float freq_base, float eps, void* stream
+) {
+    if (n_kv_heads <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        glimmer_context_kv_kernel, dim3((n_kv_heads + 7) / 8), dim3(256), 0, static_cast<hipStream_t>(stream), k, v, k_norm,
+        k_cache, v_cache, d_pos, n_kv_heads, freq_base, eps
     );
     return static_cast<int32_t>(hipGetLastError());
 }

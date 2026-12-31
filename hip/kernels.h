@@ -368,9 +368,17 @@ int32_t my_hip_glimmer_draft_post(
     int32_t dim, float eps, int32_t skip, void* stream
 );
 
-/// The kernels that make X16 blocks of 16 vectors of k floats: a copy, silu(a) * b
+/// Norm, RoPE (columns 64 apart, from position *d_pos) and KV cache rows of 16 keys
+/// and values.  head_dim is 128.
+int32_t my_hip_glimmer_context_kv(
+    const float* k, const float* v, const float* k_norm, float* k_cache, float* v_cache, const int32_t* d_pos,
+    int32_t n_kv_heads, float freq_base, float eps, void* stream
+);
+
+/// The kernels that make X16 blocks of 16 vectors of k floats: a copy (of the 16
+/// given rows, or with null rows of the first 16), silu(a) * b
 /// (mode 0) or a * sigmoid(b) (mode 1), and the norms after a branch.
-int32_t my_hip_glimmer_to_x16(const float* src, void* x, int32_t k, void* stream);
+int32_t my_hip_glimmer_to_x16(const float* src, const int32_t* rows, void* x, int32_t k, void* stream);
 int32_t my_hip_glimmer_mul_to_x16(const float* a, const float* b, void* x, int32_t k, int32_t mode, void* stream);
 int32_t my_hip_glimmer_post_norm_x16(
     float* x, const float* delta, const float* post_weight, const float* next_weight, void* out, int32_t dim, float post_eps,

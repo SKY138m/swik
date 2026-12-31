@@ -40,11 +40,11 @@ impl<'m, 'g> GlimmerModel<'m, 'g> {
         match draft {
             Some(d) => {
                 model.prepare_verify(&mut run, Some((&mut d.taps, &d.model.cfg.target_layers)), stream)?;
-                d.model.prepare(model, &mut d.state, stream)?;
+                d.model.prepare(model, &d.taps, &mut d.state, stream)?;
                 if run.session.pos == 0 {
                     // The first launch of a graph is slow; the prompt overwrites its rows.
                     let layers = &d.model.cfg.target_layers;
-                    let tree = d.model.propose_tree(0, 0, 15, model, &mut d.state, stream)?;
+                    let tree = d.model.propose_tree(0, 0, 15, model, &d.taps, &mut d.state, stream)?;
                     model.forward_verify_tree(
                         &tree.tokens, &tree.depths, &tree.masks, 0, &mut run, stream, Some((&mut d.taps, layers)),
                     )?;

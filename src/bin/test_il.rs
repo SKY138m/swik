@@ -117,7 +117,7 @@ fn check_il(
     // The kernel that drafts are verified with, on int8 activations, against FP16.
     if m == 16 {
         let mut d_x16 = DeviceBuf::<u8>::alloc(cols / 256 * gpu::X16_BYTES)?;
-        gpu::glimmer_to_x16(&d_x, &mut d_x16, cols, Some(stream))?;
+        gpu::glimmer_to_x16(&d_x, None, &mut d_x16, cols, Some(stream))?;
         let mut y_gemm = DeviceBuf::<f32>::alloc(m * n_rows)?;
         let mut parts = [gpu::GemvPart { w: &d_il, y: &mut y_gemm, ggml_type: exec_type, n: n_rows }];
         gpu::glimmer_gemm_x16(&d_x16, &mut parts, cols, &mut gpu::GlimmerWarmer::new(16, 4)?, Some(stream))?;
@@ -157,7 +157,7 @@ fn check_short_head(gguf: &GgufFile, stream: &GpuStream) -> Result<(), Box<dyn s
         }
     }
     let mut x16 = DeviceBuf::<u8>::alloc(cols / 256 * gpu::X16_BYTES)?;
-    gpu::glimmer_to_x16(&DeviceBuf::from_slice(&x, Some(stream))?, &mut x16, cols, Some(stream))?;
+    gpu::glimmer_to_x16(&DeviceBuf::from_slice(&x, Some(stream))?, None, &mut x16, cols, Some(stream))?;
     let mut warmer = gpu::GlimmerWarmer::new(16, 4)?;
     let mut y = DeviceBuf::<f32>::alloc(16 * n)?;
     let mut parts = [gpu::GemvPart { w: &w, y: &mut y, ggml_type: info.dtype.to_u32(), n }];

@@ -1737,14 +1737,49 @@ pub fn glimmer_draft_post(
     )
 }
 
-/// 16 vectors of `k` floats as X16 blocks.
-pub fn glimmer_to_x16(src: &DeviceBuf<f32>, x: &mut DeviceBuf<u8>, k: usize, stream: Option<&GpuStream>) -> Result<(), String> {
-    if src.len() < 16 * k || x.len() < k / 256 * X16_BYTES {
+/// 16 rows of `k` floats as X16 blocks: the given `rows`, or the first 16.
+pub fn glimmer_to_x16(
+    src: &DeviceBuf<f32>,
+    rows: Option<&DeviceBuf<i32>>,
+    x: &mut DeviceBuf<u8>,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if src.len() < 16 * k || x.len() < k / 256 * X16_BYTES || rows.is_some_and(|r| r.len() < 16) {
         return Err("glimmer_to_x16 buffer size mismatch".into());
     }
+    let rows = rows.map_or(ptr::null(), |r| r.as_ptr());
     check_hip(
-        unsafe { ffi::my_hip_glimmer_to_x16(src.as_ptr(), x.as_mut_ptr() as *mut _, k as i32, stream_ptr(stream)) },
+        unsafe { ffi::my_hip_glimmer_to_x16(src.as_ptr(), rows, x.as_mut_ptr() as *mut _, k as i32, stream_ptr(stream)) },
         "glimmer_to_x16",
+    )
+}
+
+/// Norm and RoPE of 16 keys from position `pos` on, and their rows of the KV cache.
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_context_kv(
+    [k, v]: [&DeviceBuf<f32>; 2],
+    k_norm: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    pos: &DeviceBuf<i32>,
+    n_kv_heads: usize,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let n = 16 * n_kv_heads * 128;
+    if k.len() < n || v.len() < n || k_norm.len() < 128 || k_cache.len() < n || v_cache.len() < n || pos.len() < 1 {
+        return Err("glimmer_context_kv buffer size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_context_kv(
+                k.as_ptr(), v.as_ptr(), k_norm.as_ptr(), k_cache.as_mut_ptr(), v_cache.as_mut_ptr(), pos.as_ptr(),
+                n_kv_heads as i32, freq_base, eps, stream_ptr(stream),
+            )
+        },
+        "glimmer_context_kv",
     )
 }
 
