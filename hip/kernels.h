@@ -1389,6 +1389,39 @@ int32_t my_hip_attention_dflash_f32(
     void*        stream
 );
 
+/// K/V write for DFlash-2 caches: position `p` goes to slot `p & ring_mask`.
+/// `d_pos` (nullable) replaces `pos_start` for captured graphs.
+int32_t my_hip_dflash_ring_write_f32(
+    const float*   k_in,
+    const float*   v_in,
+    float*         k_cache,
+    float*         v_cache,
+    int32_t        pos_start,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        kv_dim,
+    int32_t        ring_mask,
+    void*          stream
+);
+
+/// Causal DFlash-2 GQA attention: row `t` (position `block_pos + t`) sees the
+/// keys `(pos - window, pos]` of a ring cache (head_dim == 128).
+int32_t my_hip_attention_dflash_causal_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    int32_t        block_pos,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        window,
+    int32_t        ring_mask,
+    void*          stream
+);
+
 /// Logit scaling + softcap: `logits[i] = softcap * tanh((logits[i] * scale) / softcap)`.
 int32_t my_hip_logit_scale_softcap_f32(
     float*  logits,

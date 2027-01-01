@@ -296,6 +296,10 @@ impl ChatBackend for NanoChatBackend {
 
         if batch_prompt {
             let n_chunks = req.prompt_tokens.len().div_ceil(self.prefill_chunk);
+            let dflash_from = self
+                .dflash
+                .as_ref()
+                .map_or(0, |d| d.first_needed_pos(prompt_u32.len()));
             for (ci, part) in prompt_u32.chunks(self.prefill_chunk).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(BackendStats {
@@ -314,7 +318,7 @@ impl ChatBackend for NanoChatBackend {
                     prompt_u32.len(),
                 );
                 let pos0 = self.model.state.pos;
-                let (step, tail, taps) = if use_dflash {
+                let (step, tail, taps) = if use_dflash && pos0 + part.len() > dflash_from {
                     let (step, tail, taps) = self.model.forward_prompt_chunk_with_taps(
                         part,
                         want_logits,

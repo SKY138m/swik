@@ -1561,6 +1561,35 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_dflash_ring_write_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        pos_start: i32,
+        d_pos: *const i32,
+        m: i32,
+        kv_dim: i32,
+        ring_mask: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_dflash_causal_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        block_pos: i32,
+        d_pos: *const i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        window: i32,
+        ring_mask: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_rope_norm_tree_dev_f32(
         x: *mut f32,
         freq_factors: *const f32,

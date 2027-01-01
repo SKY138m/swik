@@ -6626,6 +6626,115 @@ pub fn attention_dflash_dev_f32(
     )
 }
 
+/// Where a DFlash-2 block or K/V chunk starts: a host value, or a device word
+/// that a captured graph reads at every launch.
+#[derive(Clone, Copy)]
+pub enum DflashPos<'a> {
+    Host(usize),
+    Device(&'a DeviceBuf<i32>),
+}
+
+impl DflashPos<'_> {
+    fn args(self) -> Result<(i32, *const i32), String> {
+        Ok(match self {
+            Self::Host(pos) => (
+                i32::try_from(pos).map_err(|_| "position overflow")?,
+                std::ptr::null(),
+            ),
+            Self::Device(buf) => (0, buf.as_ptr()),
+        })
+    }
+}
+
+/// Write `m` rows of K/V so that position `p` lands in slot `p & ring_mask`.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_ring_write_f32(
+    k_in: &DeviceBuf<f32>,
+    v_in: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    pos: DflashPos<'_>,
+    m: usize,
+    kv_dim: usize,
+    ring_mask: i32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    // A ring must hold every slot; a linear cache must hold the written range.
+    let slots = match (ring_mask, pos) {
+        (i32::MAX, DflashPos::Host(p)) => p + m,
+        (i32::MAX, DflashPos::Device(_)) => m,
+        _ => ring_mask as usize + 1,
+    };
+    if k_in.len() < m * kv_dim
+        || v_in.len() < m * kv_dim
+        || slots * kv_dim > k_cache.len()
+        || slots * kv_dim > v_cache.len()
+    {
+        return Err("dflash_ring_write_f32 bounds error".into());
+    }
+    let (pos_start, d_pos) = pos.args()?;
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_ring_write_f32(
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+                pos_start,
+                d_pos,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(kv_dim).map_err(|_| "kv_dim overflow")?,
+                ring_mask,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_ring_write_f32",
+    )
+}
+
+/// Causal DFlash-2 attention: row `t` of the block sits at `pos + t` and sees
+/// the keys `(pos + t - window, pos + t]` (`window == 0`: everything so far).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_dflash_causal_f32(
+    q: &DeviceBuf<f32>,
+    k_cache: &DeviceBuf<f32>,
+    v_cache: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    pos: DflashPos<'_>,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    window: usize,
+    ring_mask: i32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if q.len() < m * n_heads * head_dim || out.len() < m * n_heads * head_dim {
+        return Err("attention_dflash_causal_f32 bounds error".into());
+    }
+    let (block_pos, d_pos) = pos.args()?;
+    check_hip(
+        unsafe {
+            ffi::my_hip_attention_dflash_causal_f32(
+                q.as_ptr(),
+                k_cache.as_ptr(),
+                v_cache.as_ptr(),
+                out.as_mut_ptr(),
+                block_pos,
+                d_pos,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_heads).map_err(|_| "n_heads overflow")?,
+                i32::try_from(n_kv_heads).map_err(|_| "n_kv_heads overflow")?,
+                i32::try_from(head_dim).map_err(|_| "head_dim overflow")?,
+                i32::try_from(window).map_err(|_| "window overflow")?,
+                ring_mask,
+                stream_ptr(stream),
+            )
+        },
+        "attention_dflash_causal_f32",
+    )
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;

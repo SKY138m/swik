@@ -1418,6 +1418,104 @@ __global__ __launch_bounds__(128) void attention_dflash_d128_kernel(
     };
 }
 
+// K/V write for a DFlash-2 cache that may be a ring: position `p` lives in slot
+// `p & ring_mask` (ring_mask == INT32_MAX for a linear cache).
+__global__ void dflash_ring_write_f32_kernel(
+    const float* __restrict__   k_in,
+    const float* __restrict__   v_in,
+    float* __restrict__         k_cache,
+    float* __restrict__         v_cache,
+    int32_t                     pos_start_arg,
+    const int32_t* __restrict__ d_pos, // nullable
+    int32_t                     m,
+    int32_t                     kv_dim,
+    int32_t                     ring_mask
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= kv_dim || t >= m) return;
+    const int slot = ((d_pos ? *d_pos : pos_start_arg) + t) & ring_mask;
+    const size_t src_off = static_cast<size_t>(t) * kv_dim + i;
+    const size_t dst_off = static_cast<size_t>(slot) * kv_dim + i;
+    k_cache[dst_off] = k_in[src_off];
+    v_cache[dst_off] = v_in[src_off];
+}
+
+// Causal DFlash-2 GQA attention (head_dim == 128).  Block row `tok` sits at
+// position `block_pos + tok` and sees the keys (q_pos - window, q_pos]; with
+// window == 0 it sees every key up to q_pos.  The same 4 waves per workgroup as
+// the non-causal kernel, but each row has its own key range.
+__global__ __launch_bounds__(128) void attention_dflash_causal_d128_kernel(
+    const float* __restrict__   q,
+    const float* __restrict__   k_cache,
+    const float* __restrict__   v_cache,
+    float* __restrict__         out,
+    int32_t                     block_pos_arg,
+    const int32_t* __restrict__ d_pos, // nullable
+    int32_t                     m,
+    int32_t                     n_heads,
+    int32_t                     n_kv_heads,
+    int32_t                     window,
+    int32_t                     ring_mask
+) {
+    const int lane    = threadIdx.x & 31;
+    const int wave_id = threadIdx.x >> 5;
+    const int h       = blockIdx.x * 4 + wave_id;
+    const int tok     = blockIdx.y;
+    if (h >= n_heads || tok >= m) return;
+
+    const int gqa_ratio = n_heads / n_kv_heads;
+    const int kv_h      = h / gqa_ratio;
+    const int kv_stride = n_kv_heads * 128;
+    constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    const int end = (d_pos ? *d_pos : block_pos_arg) + tok + 1;
+    const int start = (window > 0 && end > window) ? end - window : 0;
+
+    const size_t q_off = (static_cast<size_t>(tok) * n_heads + h) * 128 + lane * 4;
+    const float4 q4    = *reinterpret_cast<const float4*>(q + q_off);
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float4 acc  = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // Four keys are loaded together so the loads overlap.
+    constexpr int STEP = 4;
+    for (int base = start; base < end; base += STEP) {
+        float4 k4[STEP];
+        float4 v4[STEP];
+        #pragma unroll
+        for (int c = 0; c < STEP; ++c) {
+            if (base + c >= end) continue;
+            const size_t kv_off = static_cast<size_t>((base + c) & ring_mask) * kv_stride
+                + static_cast<size_t>(kv_h) * 128 + lane * 4;
+            k4[c] = *reinterpret_cast<const float4*>(k_cache + kv_off);
+            v4[c] = *reinterpret_cast<const float4*>(v_cache + kv_off);
+        }
+        #pragma unroll
+        for (int c = 0; c < STEP; ++c) {
+            if (base + c >= end) continue;
+            float dot = fmaf(q4.x, k4[c].x, fmaf(q4.y, k4[c].y, fmaf(q4.z, k4[c].z, q4.w * k4[c].w)));
+            dot = wave32_allreduce_sum(dot);
+            const float score = dot * scale_log2;
+            const float m_new = fmaxf(m_max, score);
+            const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
+            const float p     = exp2f(score - m_new);
+            l_sum = l_sum * alpha + p;
+            acc.x = fmaf(p, v4[c].x, acc.x * alpha);
+            acc.y = fmaf(p, v4[c].y, acc.y * alpha);
+            acc.z = fmaf(p, v4[c].z, acc.z * alpha);
+            acc.w = fmaf(p, v4[c].w, acc.w * alpha);
+            m_max = m_new;
+        }
+    }
+
+    const float factor = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    *reinterpret_cast<float4*>(out + q_off) = float4{
+        acc.x * factor, acc.y * factor, acc.z * factor, acc.w * factor
+    };
+}
+
 int32_t my_hip_attention_batch_dev_f32(
     const float*   q,
     const float*   k_cache,
@@ -1715,6 +1813,60 @@ int32_t my_hip_attention_dflash_dev_f32(
         attention_dflash_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q, k_cache, v_cache, out, 0, d_pos, m, n_heads, n_kv_heads, swa_window
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_dflash_ring_write_f32(
+    const float*   k_in,
+    const float*   v_in,
+    float*         k_cache,
+    float*         v_cache,
+    int32_t        pos_start,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        kv_dim,
+    int32_t        ring_mask,
+    void*          stream
+) {
+    if (pos_start < 0 || m <= 0 || kv_dim <= 0 || ring_mask <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid((kv_dim + 255) / 256, m);
+    hipLaunchKernelGGL(
+        dflash_ring_write_f32_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        k_in, v_in, k_cache, v_cache, pos_start, d_pos, m, kv_dim, ring_mask
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_attention_dflash_causal_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    int32_t        block_pos,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        window,
+    int32_t        ring_mask,
+    void*          stream
+) {
+    if (block_pos < 0 || m <= 0 || head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0 ||
+        (n_heads % n_kv_heads) != 0 || ring_mask <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(128);
+    const dim3 grid((n_heads + 3) / 4, m);
+    hipLaunchKernelGGL(
+        attention_dflash_causal_d128_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q, k_cache, v_cache, out, block_pos, d_pos, m, n_heads, n_kv_heads, window, ring_mask
     );
     return static_cast<int32_t>(hipGetLastError());
 }
