@@ -685,6 +685,7 @@ impl<'a> GlimmerGpuModel<'a> {
         }
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
         for il in 0..self.cfg.n_layer {
+            let _kv = state.session.bind_kv(il);
             gpu::compact_kv_rows_f32(
                 &mut state.session.k_caches[il],
                 &mut state.session.v_caches[il],
@@ -774,6 +775,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     s,
                 )?;
 
+                let _kv = state.session.bind_kv(il);
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::glimmer_qk_norm_rope_kv_dev_f32(
@@ -1581,13 +1583,15 @@ impl<'a> GlimmerGpuModel<'a> {
 
             // KV cache write + GQA 16:1 attention
             let t0 = std::time::Instant::now();
+            let compact = state.session.is_compact();
+            let _kv = state.session.bind_kv(il);
             let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
             let swa = if layer.is_swa {
                 Some(self.cfg.swa_window)
             } else {
                 None
             };
-            if m == 1 {
+            if m == 1 && !compact {
                 gpu::kv_cache_write_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, kv_dim, s)?;
                 gpu::attention_step_f32(
                     &state.work.q,
@@ -1868,7 +1872,7 @@ impl<'a> GlimmerGpuModel<'a> {
         let eps = self.cfg.rms_eps;
         let post_eps = self.cfg.post_norm_eps;
         let s = Some(stream);
-        let kv_cap = state.session.k_caches[0].len() / kv_dim;
+        let kv_cap = state.session.max_seq;
 
         // Fast path: HIP Graph capture/replay for M == 16 (verify16) or 17..=32 (padded to 32, verify32)!
         // Keep orig_m < 16 on the exact baseline path so the final partial round is 100% bit-exact.
@@ -1979,6 +1983,7 @@ impl<'a> GlimmerGpuModel<'a> {
                         gpu::matmul_quant_wmma16_f16(&state.work.verify_x_f16, &layer.attn_gate.data, &mut state.work.attn_gate, Some(&mut state.work.verify_splitk), layer.attn_gate.exec_type, m, q_dim, n_embd, s)?;
                     }
 
+                    let _kv = state.session.bind_kv(il);
                     let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                     let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                     if head_dim == 128 {
@@ -2284,6 +2289,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.bind_kv(il);
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -2321,6 +2327,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.bind_kv(il);
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -2359,6 +2366,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.bind_kv(il);
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -2444,6 +2452,48 @@ pub struct GlimmerGpuRun<'a> {
     pub work: &'a mut GlimmerGpuWorkspace,
 }
 
+/// Element format of a KV cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    F32,
+    Q8,
+    Q4,
+}
+
+impl KvFormat {
+    /// Code shared with `hip/kv_store.h`.
+    fn code(self) -> i32 {
+        match self {
+            KvFormat::F32 => 0,
+            KvFormat::Q8 => 1,
+            KvFormat::Q4 => 2,
+        }
+    }
+
+    /// Bytes for `elems` elements, without the scales.
+    fn data_bytes(self, elems: usize) -> usize {
+        match self {
+            KvFormat::F32 => elems * 4,
+            KvFormat::Q8 => elems,
+            KvFormat::Q4 => elems / 2,
+        }
+    }
+
+    /// Bytes for `elems` elements: data plus one FP16 scale per 32 of them.
+    pub fn bytes(self, elems: usize) -> usize {
+        let scales = if self == KvFormat::F32 { 0 } else { elems / 32 * 2 };
+        self.data_bytes(elems) + scales
+    }
+}
+
+struct LayerKv {
+    fmt: KvFormat,
+    /// Ring positions, 0 when every position has its own slot.
+    cap: usize,
+    k_scale: Option<DeviceBuf<u16>>,
+    v_scale: Option<DeviceBuf<u16>>,
+}
+
 pub struct GlimmerGpuSession {
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
@@ -2451,24 +2501,125 @@ pub struct GlimmerGpuSession {
     /// Unique per process; HIP graphs capture the KV cache pointers, so graph
     /// keys include this id when a workspace is shared by multiple sessions.
     pub id: usize,
+    /// Positions the session can hold.
+    pub max_seq: usize,
+    kv: Vec<LayerKv>,
 }
 
+/// Ring positions kept beyond the sliding window and one batch, so a short
+/// rewind finds the older window entries still in place.
+const RING_SLACK: usize = 64;
+
 impl GlimmerGpuSession {
+    /// Full-length F32 KV for every layer.
     pub fn new(cfg: &GlimmerConfig, max_seq_len: usize) -> Result<Self, String> {
+        Self::build(cfg, max_seq_len, None)
+    }
+
+    /// Sliding-window layers keep only a ring over the window, and global layers
+    /// store their KV in `global` format.  `max_batch` bounds one forward.
+    pub fn new_compact(
+        cfg: &GlimmerConfig,
+        max_seq_len: usize,
+        global: KvFormat,
+        max_batch: usize,
+    ) -> Result<Self, String> {
+        if cfg.head_dim != 128 || !gpu::wmma_gfx12_supported() {
+            return Err("compact KV needs head_dim 128 on gfx1200/gfx1201".into());
+        }
+        Self::build(cfg, max_seq_len, Some((global, Self::ring_positions(cfg, max_batch))))
+    }
+
+    /// Ring length of a compact session's sliding-window layers.
+    pub fn ring_positions(cfg: &GlimmerConfig, max_batch: usize) -> usize {
+        cfg.swa_window + max_batch.max(32) + RING_SLACK
+    }
+
+    fn build(
+        cfg: &GlimmerConfig,
+        max_seq_len: usize,
+        compact: Option<(KvFormat, usize)>,
+    ) -> Result<Self, String> {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         let mut k_caches = Vec::with_capacity(cfg.n_layer);
         let mut v_caches = Vec::with_capacity(cfg.n_layer);
-        for _ in 0..cfg.n_layer {
-            k_caches.push(DeviceBuf::alloc(max_seq_len * kv_dim)?);
-            v_caches.push(DeviceBuf::alloc(max_seq_len * kv_dim)?);
+        let mut kv = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let (fmt, cap, slots) = match compact {
+                Some((_, ring)) if cfg.sw_pattern[il] && ring < max_seq_len => {
+                    (KvFormat::F32, ring, ring)
+                }
+                Some((global, _)) if !cfg.sw_pattern[il] => (global, 0, max_seq_len),
+                _ => (KvFormat::F32, 0, max_seq_len),
+            };
+            let len = fmt.data_bytes(slots * kv_dim).div_ceil(4);
+            k_caches.push(DeviceBuf::alloc(len)?);
+            v_caches.push(DeviceBuf::alloc(len)?);
+            let scale = || -> Result<Option<DeviceBuf<u16>>, String> {
+                if fmt == KvFormat::F32 {
+                    Ok(None)
+                } else {
+                    Ok(Some(DeviceBuf::alloc(slots * kv_dim / 32)?))
+                }
+            };
+            kv.push(LayerKv { fmt, cap, k_scale: scale()?, v_scale: scale()? });
         }
         Ok(Self {
             k_caches,
             v_caches,
             pos: 0,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            max_seq: max_seq_len,
+            kv,
         })
+    }
+
+    /// Any layer stored as a ring or quantized.
+    pub fn is_compact(&self) -> bool {
+        self.kv.iter().any(|l| l.cap > 0 || l.fmt != KvFormat::F32)
+    }
+
+    /// Bind layer `il`'s layout for the KV kernels launched next.
+    pub fn bind_kv(&self, il: usize) -> gpu::KvLayoutGuard {
+        let l = &self.kv[il];
+        let ptr = |b: &Option<DeviceBuf<u16>>| {
+            b.as_ref().map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut u16)
+        };
+        gpu::KvLayoutGuard::bind(ptr(&l.k_scale), ptr(&l.v_scale), l.fmt.code(), l.cap as i32)
+    }
+
+    /// Positions a caller may rewind below the newest written one without the
+    /// ring layers losing window entries.  `None` when no layer is a ring.
+    pub fn rewind_limit(&self, cfg: &GlimmerConfig) -> Option<usize> {
+        let cap = self.kv.iter().filter(|l| l.cap > 0).map(|l| l.cap).min()?;
+        Some(cap + 1 - cfg.swa_window)
+    }
+
+    /// Copy the ring layers to host memory.
+    pub fn save_rings(&self, stream: &GpuStream) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::new();
+        for (il, l) in self.kv.iter().enumerate() {
+            if l.cap > 0 {
+                out.push(self.k_caches[il].to_vec(Some(stream))?);
+                out.push(self.v_caches[il].to_vec(Some(stream))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restore what [`Self::save_rings`] returned for this session.
+    pub fn load_rings(&mut self, saved: &[Vec<f32>], stream: &GpuStream) -> Result<(), String> {
+        let mut it = saved.iter();
+        for (il, l) in self.kv.iter().enumerate() {
+            if l.cap > 0 {
+                for buf in [&mut self.k_caches[il], &mut self.v_caches[il]] {
+                    let src = it.next().ok_or("ring snapshot is short")?;
+                    gpu::copy_prefix_h2d(buf, src, Some(stream))?;
+                }
+            }
+        }
+        stream.sync()
     }
 }
 

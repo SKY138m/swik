@@ -1386,6 +1386,29 @@ pub struct DFlashState {
 }
 
 impl DFlashState {
+    /// The fast path keeps a fixed-size ring instead of a KV cache that grows
+    /// with the context.
+    fn uses_fast_ring(cfg: &DFlashConfig) -> bool {
+        cfg.n_layer == 5
+            && cfg.n_embd == 6656
+            && cfg.n_ff == 19968
+            && cfg.n_head == 32
+            && cfg.n_head_kv == 8
+            && cfg.head_dim == 128
+            && cfg.block_size == 16
+            && cfg.swa_window == 2048
+            && std::env::var("SWIK_DFLASH_FAST").map_or(true, |v| v != "0")
+    }
+
+    /// VRAM each context token adds to the draft state.
+    pub fn kv_bytes_per_token(cfg: &DFlashConfig) -> usize {
+        if Self::uses_fast_ring(cfg) {
+            0
+        } else {
+            8 * cfg.n_layer * cfg.n_head_kv * cfg.head_dim
+        }
+    }
+
     pub fn new(cfg: &DFlashConfig, n_vocab: usize, max_seq_len: usize) -> Result<Self, String> {
         let m = cfg.block_size; // 16
         let h = cfg.n_embd;
@@ -1394,15 +1417,7 @@ impl DFlashState {
         let max_ingest_batch = 64usize;
         let tap_dim = cfg.target_layers.len() * h;
 
-        let use_fast_ring = cfg.n_layer == 5
-            && cfg.n_embd == 6656
-            && cfg.n_ff == 19968
-            && cfg.n_head == 32
-            && cfg.n_head_kv == 8
-            && cfg.head_dim == 128
-            && cfg.block_size == 16
-            && cfg.swa_window == 2048
-            && std::env::var("SWIK_DFLASH_FAST").map_or(true, |v| v != "0");
+        let use_fast_ring = Self::uses_fast_ring(cfg);
 
         let mut k_caches = Vec::with_capacity(cfg.n_layer);
         let mut v_caches = Vec::with_capacity(cfg.n_layer);

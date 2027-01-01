@@ -8,6 +8,10 @@
 pub mod cli;
 pub mod engine;
 pub mod fake;
+#[cfg(feature = "hip")]
+pub mod glimmer_backend;
+pub mod glimmer_parser;
+pub mod glimmer_template;
 pub mod http;
 #[cfg(feature = "hip")]
 pub mod nano_backend;

@@ -87,6 +87,11 @@ impl GlimmerDrafter {
         }
     }
 
+    /// Hand the DFlash runtime back for the next request.
+    pub fn take_dflash(&mut self) -> Option<DFlashRuntime> {
+        self.dflash.take()
+    }
+
     pub fn suffix_rounds(&self) -> usize {
         self.suffix_rounds
     }
@@ -261,8 +266,7 @@ impl<'m, 'g> Drafter<GlimmerModel<'m, 'g>> for GlimmerDrafter {
         self.last_root_only = false;
         let use_tree = !linear_only && self.teacher_force.is_none();
 
-        let kv_dim = model.model.cfg.n_head_kv * model.model.cfg.head_dim;
-        let kv_cap = session.k_caches[0].len() / kv_dim;
+        let kv_cap = session.max_seq;
         let allow_wide = max_draft > 15
             && pos + 32 <= kv_cap
             && model.model.output_weight.is_interleaved

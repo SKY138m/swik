@@ -36,12 +36,15 @@ impl Role {
     }
 }
 
-/// Mistral 5 Nano reasoning effort level accepted by `[MODEL_SETTINGS]`.
+/// Reasoning effort level.  Nano's `[MODEL_SETTINGS]` knows `low`, `high` and
+/// `max`; Glimmer knows `low`, `medium`, `high` and `xhigh`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Low,
+    Medium,
     #[default]
     High,
+    XHigh,
     Max,
 }
 
@@ -49,21 +52,22 @@ impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
-            Self::High => "high",
-            Self::Max => "max",
+            Self::Medium | Self::High => "high",
+            Self::XHigh | Self::Max => "max",
         }
     }
 
-    /// Parse a reasoning effort string. Accepts `"low"`, `"high"`, `"max"`
-    /// directly, and maps OpenAI's `"medium"` alias to `"high"` because
-    /// NemoChonk's template defines only `low`, `high`, and `max`.
+    /// Parse a reasoning effort string.  Each template maps the levels it
+    /// does not have onto its nearest one.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "low" => Ok(Self::Low),
-            "high" | "medium" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
             "max" => Ok(Self::Max),
             other => Err(format!(
-                "invalid reasoning_effort {other:?}: expected low, high, or max"
+                "invalid reasoning_effort {other:?}: expected low, medium, high, xhigh, or max"
             )),
         }
     }

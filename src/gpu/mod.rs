@@ -4840,6 +4840,39 @@ pub fn shortconv_batch_f32(
     )
 }
 
+thread_local! {
+    static KV_LAYOUT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the KV kernels launched while it lives use a ring and/or quantized
+/// layout instead of one F32 slot per position.  `kv_cache_write_batch_*`,
+/// the batch and tree attention kernels, the fused verify writer and path
+/// compaction honour it; the other KV kernels must not run while it lives.
+pub struct KvLayoutGuard(());
+
+impl KvLayoutGuard {
+    /// `fmt`: 0 = F32, 1 = Q8, 2 = Q4; `cap`: ring positions, 0 = no ring.
+    /// The scale pointers may be null for F32.
+    pub fn bind(k_scale: *mut u16, v_scale: *mut u16, fmt: i32, cap: i32) -> Self {
+        unsafe { ffi::my_hip_set_kv_layout(k_scale, v_scale, fmt, cap) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(fmt != 0 || cap > 0));
+        Self(())
+    }
+}
+
+impl Drop for KvLayoutGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::my_hip_set_kv_layout(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(false));
+    }
+}
+
+/// Whether a buffer of `len` F32 holds positions `0..end`; always true while a
+/// non-default layout is bound, whose buffers the session sizes itself.
+fn kv_holds(len: usize, end: usize, kv_dim: usize) -> bool {
+    KV_LAYOUT_ACTIVE.with(|a| a.get()) || end * kv_dim <= len
+}
+
 /// Write `m` tokens of K and V starting at `pos_start` into the GPU KV cache.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_cache_write_batch_f32(
@@ -4854,8 +4887,8 @@ pub fn kv_cache_write_batch_f32(
 ) -> Result<(), String> {
     if k_in.len() < m * kv_dim
         || v_in.len() < m * kv_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("kv_cache_write_batch_f32 bounds error".into());
     }
@@ -4895,8 +4928,8 @@ pub fn attention_batch_f32(
     let kv_dim = n_kv_heads * head_dim;
     if q.len() < m * q_dim
         || out.len() < m * q_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("attention_batch_f32 bounds error".into());
     }
