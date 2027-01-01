@@ -2660,6 +2660,33 @@ __device__ __forceinline__ uint32_t s7_hi_nib(uint32_t s7) {
     return ((s7 >> 4) & 7u) | ((static_cast<uint32_t>(__popc(s7)) & 1u) << 3);
 }
 
+// Exact signed 24-bit multiply-accumulate into 32-bit integer vector (single-cycle on RDNA4).
+// All 9 superblock-scaled quant types have |iacc[e]| <= 516,128 (< 2^23) and |sc_i| <= 63,
+// with total sum over K256 <= 132M (< 2^31), so this is 100% overflow-free and exact.
+__device__ __forceinline__ void mad_i32_i24_vec(i32x8_t& dst, i32x8_t a, int32_t sc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        int32_t acc = dst[e];
+        int32_t av  = a[e];
+        asm("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(acc) : "v"(av), "v"(sc));
+        dst[e] = acc;
+    }
+#else
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        dst[e] += a[e] * sc;
+    }
+#endif
+}
+
+__device__ __forceinline__ void set_facc_from_isb(fp32x8_t& dst, i32x8_t isb, float d_super) {
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        dst[e] = static_cast<float>(isb[e]) * d_super;
+    }
+}
+
 __device__ __forceinline__ uint32_t iq4nl_decode4(uint32_t nibs) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const uint32_t idx = nibs & 0x07070707u;
@@ -2806,9 +2833,11 @@ __device__ __forceinline__ void il_eval_i8(
     } else if constexpr (QT == SQ_IQ3_S) {
         const float d = SF(0);
         const uint32_t sc32 = SU(5);
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
-            const float db = d * static_cast<float>(1 + 2 * ((sc32 >> (4 * ib)) & 15u));
+            const int32_t sc_i = static_cast<int32_t>(1u + 2u * ((sc32 >> (4 * ib)) & 15u));
             const uint16_t qh16 = S(1 + (ib >> 1));
             const uint32_t qh = (ib & 1) ? static_cast<uint32_t>(qh16 >> 8) : static_cast<uint32_t>(qh16 & 0xFFu);
             const uint32_t qh_h = qh >> (2 * h);
@@ -2829,18 +2858,22 @@ __device__ __forceinline__ void il_eval_i8(
                     iacc1 = wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, iacc1);
                 }
             }
-            flush_iacc_scaled(facc_sb0, iacc0, db);
-            if constexpr (NTILES == 2) flush_iacc_scaled(facc_sb1, iacc1, db);
+            mad_i32_i24_vec(isb0, iacc0, sc_i);
+            if constexpr (NTILES == 2) mad_i32_i24_vec(isb1, iacc1, sc_i);
             if constexpr (NTILES == 1) {
                 if (ib & 1) __builtin_amdgcn_sched_barrier(0);
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_IQ3_XXS) {
-        const float d = SF(0) * 0.5f;
+        const float d = SF(0) * 0.25f;
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t aux32 = SU(1 + 2 * ib);
-            const float db = d * (0.5f + static_cast<float>(aux32 >> 28));
+            const int32_t sc_i = static_cast<int32_t>(1u + 2u * (aux32 >> 28));
             const uint32_t aux_h = h ? (aux32 >> 7) : aux32;
             i32x8_t iacc0 = izero;
             i32x8_t iacc1 = izero;
@@ -2857,14 +2890,18 @@ __device__ __forceinline__ void il_eval_i8(
                     iacc1 = wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, iacc1);
                 }
             }
-            flush_iacc_scaled(facc_sb0, iacc0, db);
-            if constexpr (NTILES == 2) flush_iacc_scaled(facc_sb1, iacc1, db);
+            mad_i32_i24_vec(isb0, iacc0, sc_i);
+            if constexpr (NTILES == 2) mad_i32_i24_vec(isb1, iacc1, sc_i);
             if constexpr (NTILES == 1) {
                 if (ib & 1) __builtin_amdgcn_sched_barrier(0);
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_IQ2_S) {
-        const float d = SF(0) * 0.25f;
+        const float d = SF(0) * 0.125f;
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint16_t qh16 = S(1 + (ib >> 1));
@@ -2874,7 +2911,7 @@ __device__ __forceinline__ void il_eval_i8(
             const uint32_t qh_h = qh >> (2 * h);
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                const float dl = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15u)));
+                const int32_t sc_i = static_cast<int32_t>(1u + 2u * (p ? (sc >> 4) : (sc & 15u)));
                 const uint32_t qs = BY(4 * ib + p);
                 const uint32_t sg = BY(4 * ib + 2 + p);
                 const uint32_t gidx = qs | ((qh_h << (8 - 4 * p)) & 0x300u);
@@ -2883,24 +2920,28 @@ __device__ __forceinline__ void il_eval_i8(
                     sign_xor_add_reg(static_cast<uint32_t>(g64), lane_xor, sg & 15u),
                     sign_xor_add_reg(static_cast<uint32_t>(g64 >> 32), lane_xor, sg >> 4)
                 );
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero), dl);
+                mad_i32_i24_vec(isb0, wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero), sc_i);
                 if constexpr (NTILES == 2) {
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, izero), dl);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, izero), sc_i);
                 }
             }
             if constexpr (NTILES == 1) {
                 if (ib & 1) __builtin_amdgcn_sched_barrier(0);
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_IQ2_XS) {
-        const float d = SF(0) * 0.25f;
+        const float d = SF(0) * 0.125f;
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint16_t sc16 = S(1 + (ib >> 1));
             const uint32_t sc = (ib & 1) ? static_cast<uint32_t>(sc16 >> 8) : static_cast<uint32_t>(sc16 & 0xFFu);
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                const float db = d * (0.5f + static_cast<float>(p ? (sc >> 4) : (sc & 15u)));
+                const int32_t sc_i = static_cast<int32_t>(1u + 2u * (p ? (sc >> 4) : (sc & 15u)));
                 const uint16_t q = W(2 * ib + p);
                 const uint64_t g64 = s_u64_lut[q & 511u];
                 const uint32_t s7 = q >> 9;
@@ -2908,15 +2949,19 @@ __device__ __forceinline__ void il_eval_i8(
                     sign_xor_add_reg(static_cast<uint32_t>(g64), lane_xor, s7 & 15u),
                     sign_xor_add_reg(static_cast<uint32_t>(g64 >> 32), lane_xor, s7_hi_nib(s7))
                 );
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero), db);
+                mad_i32_i24_vec(isb0, wmma_i8_step<true>(s_x_row, ib * 2 + p, h, w8, izero), sc_i);
                 if constexpr (NTILES == 2) {
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, izero), db);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, izero), sc_i);
                 }
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_Q2_K) {
         const float d = SF(0);
         const float mn = SF(1);
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma clang loop unroll_count(NTILES == 2 ? 1 : 2)
         for (int n128 = 0; n128 < 2; ++n128) {
             const uint32_t sc_lo = SU(2 + n128 * 4);
@@ -2928,18 +2973,20 @@ __device__ __forceinline__ void il_eval_i8(
             for (int j = 0; j < 4; ++j) {
                 const uint32_t scw = (j < 2) ? (sc_lo >> (16 * j)) : (sc_hi >> (16 * (j - 2)));
                 const uint8_t s0 = scw & 0xFFu, s1 = (scw >> 8) & 0xFFu;
-                const float dl0 = d * static_cast<float>(s0 & 15u), ml0 = mn * static_cast<float>(s0 >> 4);
-                const float dl1 = d * static_cast<float>(s1 & 15u), ml1 = mn * static_cast<float>(s1 >> 4);
+                const int32_t sc0_i = static_cast<int32_t>(s0 & 15u);
+                const int32_t sc1_i = static_cast<int32_t>(s1 & 15u);
+                const float ml0 = mn * static_cast<float>(s0 >> 4);
+                const float ml1 = mn * static_cast<float>(s1 >> 4);
                 const int sh = 2 * j;
                 const int u0 = n128 * 8 + j * 2 + 0;
                 const int u1 = u0 + 1;
                 const i8x8_t q0 = pair_u32_to_i8x8((w.x >> sh) & 0x03030303u, (w.y >> sh) & 0x03030303u);
                 const i8x8_t q1 = pair_u32_to_i8x8((w.z >> sh) & 0x03030303u, (w.w >> sh) & 0x03030303u);
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<false>(s_x_row, u0, h, q0, izero), dl0);
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<false>(s_x_row, u1, h, q1, izero), dl1);
+                mad_i32_i24_vec(isb0, wmma_i8_step<false>(s_x_row, u0, h, q0, izero), sc0_i);
+                mad_i32_i24_vec(isb0, wmma_i8_step<false>(s_x_row, u1, h, q1, izero), sc1_i);
                 if constexpr (NTILES == 2) {
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<false>(s_x_row + 16 * 264, u0, h, q0, izero), dl0);
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<false>(s_x_row + 16 * 264, u1, h, q1, izero), dl1);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<false>(s_x_row + 16 * 264, u0, h, q0, izero), sc0_i);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<false>(s_x_row + 16 * 264, u1, h, q1, izero), sc1_i);
                 }
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -2957,19 +3004,23 @@ __device__ __forceinline__ void il_eval_i8(
                 }
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_Q3_K) {
         const float d = SF(0);
         const uint32_t s_lo0 = SU(1);
         const uint32_t s_lo1 = SU(3);
         const uint32_t s_hi  = SU(5);
         const uint32_t hwx = L[8], hwy = L[9], hwz = L[10], hww = L[11];
-        auto get_sc = [&](int is) -> float {
+        auto get_sc_i = [&](int is) -> int32_t {
             const uint32_t lo_w = ((is & 7) < 4) ? s_lo0 : s_lo1;
             const int bshift = 8 * (is & 3) + ((is >= 8) ? 4 : 0);
             const uint32_t sc_lo = (lo_w >> bshift) & 0x0Fu;
             const uint32_t sc_hi = (s_hi >> (8 * (is & 3) + 2 * (is >> 2))) & 0x03u;
-            return d * static_cast<float>(static_cast<int>(sc_lo | (sc_hi << 4)) - 32);
+            return static_cast<int32_t>(sc_lo | (sc_hi << 4)) - 32;
         };
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int n128 = 0; n128 < 2; ++n128) {
             const uint32_t qx = L[n128 * 4 + 0];
@@ -2978,8 +3029,8 @@ __device__ __forceinline__ void il_eval_i8(
             const uint32_t qw = L[n128 * 4 + 3];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float dl0 = get_sc(n128 * 8 + j * 2 + 0);
-                const float dl1 = get_sc(n128 * 8 + j * 2 + 1);
+                const int32_t sc0_i = get_sc_i(n128 * 8 + j * 2 + 0);
+                const int32_t sc1_i = get_sc_i(n128 * 8 + j * 2 + 1);
                 const int sh = 2 * j;
                 const int hsh = n128 * 4 + j;
                 const uint32_t za0 = ((~(hwx >> hsh)) & 0x01010101u) * 0xFCu;
@@ -2988,23 +3039,27 @@ __device__ __forceinline__ void il_eval_i8(
                 const uint32_t zb1 = ((~(hww >> hsh)) & 0x01010101u) * 0xFCu;
                 const i8x8_t w0 = pair_u32_to_i8x8(((qx >> sh) & 0x03030303u) | za0, ((qy >> sh) & 0x03030303u) | za1);
                 const i8x8_t w1 = pair_u32_to_i8x8(((qz >> sh) & 0x03030303u) | zb0, ((qw >> sh) & 0x03030303u) | zb1);
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<true>(s_x_row, n128 * 8 + j * 2 + 0, h, w0, izero), dl0);
-                flush_iacc_scaled(facc_sb0, wmma_i8_step<true>(s_x_row, n128 * 8 + j * 2 + 1, h, w1, izero), dl1);
+                mad_i32_i24_vec(isb0, wmma_i8_step<true>(s_x_row, n128 * 8 + j * 2 + 0, h, w0, izero), sc0_i);
+                mad_i32_i24_vec(isb0, wmma_i8_step<true>(s_x_row, n128 * 8 + j * 2 + 1, h, w1, izero), sc1_i);
                 if constexpr (NTILES == 2) {
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<true>(s_x_row + 16 * 264, n128 * 8 + j * 2 + 0, h, w0, izero), dl0);
-                    flush_iacc_scaled(facc_sb1, wmma_i8_step<true>(s_x_row + 16 * 264, n128 * 8 + j * 2 + 1, h, w1, izero), dl1);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<true>(s_x_row + 16 * 264, n128 * 8 + j * 2 + 0, h, w0, izero), sc0_i);
+                    mad_i32_i24_vec(isb1, wmma_i8_step<true>(s_x_row + 16 * 264, n128 * 8 + j * 2 + 1, h, w1, izero), sc1_i);
                 }
                 if constexpr (NTILES == 1) {
                     if (j & 1) __builtin_amdgcn_sched_barrier(0);
                 }
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_Q4_K) {
         const float d = SF(0);
         const float mn = SF(1);
         const uint32_t sc0 = SU(2);
         const uint32_t sc1 = SU(4);
         const uint32_t sc2 = SU(6);
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma clang loop unroll_count(NTILES == 2 ? 1 : 4)
         for (int j64 = 0; j64 < 4; ++j64) {
             const uint4 w = (NTILES == 2)
@@ -3027,27 +3082,29 @@ __device__ __forceinline__ void il_eval_i8(
                 s1 = (b1 & 0x0Fu) | ((((sc0 >> (8 * k1)) >> 6) & 3u) << 4);
                 m1 = (b1 >> 4)    | ((((sc1 >> (8 * k1)) >> 6) & 3u) << 4);
             }
-            const float dl0 = d * static_cast<float>(s0), ml0 = mn * static_cast<float>(m0);
-            const float dl1 = d * static_cast<float>(s1), ml1 = mn * static_cast<float>(m1);
+            const int32_t sc0_i = static_cast<int32_t>(s0);
+            const int32_t sc1_i = static_cast<int32_t>(s1);
+            const float ml0 = mn * static_cast<float>(m0);
+            const float ml1 = mn * static_cast<float>(m1);
             const i8x8_t q0 = pair_u32_to_i8x8(qx & 0x0F0F0F0Fu, qy & 0x0F0F0F0Fu);
             const i8x8_t q1 = pair_u32_to_i8x8(qz & 0x0F0F0F0Fu, qw & 0x0F0F0F0Fu);
             i32x8_t iacc0 = wmma_i8_step<false>(s_x_row, j64 * 4 + 0, h, q0, izero);
             iacc0         = wmma_i8_step<false>(s_x_row, j64 * 4 + 1, h, q1, iacc0);
-            flush_iacc_scaled(facc_sb0, iacc0, dl0);
+            mad_i32_i24_vec(isb0, iacc0, sc0_i);
             if constexpr (NTILES == 2) {
                 i32x8_t jacc0 = wmma_i8_step<false>(s_x_row + 16 * 264, j64 * 4 + 0, h, q0, izero);
                 jacc0         = wmma_i8_step<false>(s_x_row + 16 * 264, j64 * 4 + 1, h, q1, jacc0);
-                flush_iacc_scaled(facc_sb1, jacc0, dl0);
+                mad_i32_i24_vec(isb1, jacc0, sc0_i);
             }
             const i8x8_t q2 = pair_u32_to_i8x8((qx >> 4) & 0x0F0F0F0Fu, (qy >> 4) & 0x0F0F0F0Fu);
             const i8x8_t q3 = pair_u32_to_i8x8((qz >> 4) & 0x0F0F0F0Fu, (qw >> 4) & 0x0F0F0F0Fu);
             i32x8_t iacc1 = wmma_i8_step<false>(s_x_row, j64 * 4 + 2, h, q2, izero);
             iacc1         = wmma_i8_step<false>(s_x_row, j64 * 4 + 3, h, q3, iacc1);
-            flush_iacc_scaled(facc_sb0, iacc1, dl1);
+            mad_i32_i24_vec(isb0, iacc1, sc1_i);
             if constexpr (NTILES == 2) {
                 i32x8_t jacc1 = wmma_i8_step<false>(s_x_row + 16 * 264, j64 * 4 + 2, h, q2, izero);
                 jacc1         = wmma_i8_step<false>(s_x_row + 16 * 264, j64 * 4 + 3, h, q3, jacc1);
-                flush_iacc_scaled(facc_sb1, jacc1, dl1);
+                mad_i32_i24_vec(isb1, jacc1, sc1_i);
             }
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -3061,14 +3118,17 @@ __device__ __forceinline__ void il_eval_i8(
                 }
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_IQ4_XS) {
         const float d = SF(0);
         const uint16_t sh = S(1);
         const uint32_t sl32 = SU(2);
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
-            const int ls = static_cast<int>(((sl32 >> (4 * ib)) & 15u) | (((sh >> (2 * ib)) & 3u) << 4));
-            const float dl = d * static_cast<float>(ls - 32);
+            const int32_t sc_i = static_cast<int32_t>(((sl32 >> (4 * ib)) & 15u) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
             const uint32_t u0 = L[ib * 2 + 0];
             const uint32_t u1 = L[ib * 2 + 1];
             const i8x8_t lo = pair_u32_to_i8x8(
@@ -3081,15 +3141,19 @@ __device__ __forceinline__ void il_eval_i8(
             );
             i32x8_t iacc0 = wmma_i8_step<true>(s_x_row, ib * 2 + 0, h, lo, izero);
             iacc0         = wmma_i8_step<true>(s_x_row, ib * 2 + 1, h, hi, iacc0);
-            flush_iacc_scaled(facc_sb0, iacc0, dl);
+            mad_i32_i24_vec(isb0, iacc0, sc_i);
             if constexpr (NTILES == 2) {
                 i32x8_t iacc1 = wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + 0, h, lo, izero);
                 iacc1         = wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + 1, h, hi, iacc1);
-                flush_iacc_scaled(facc_sb1, iacc1, dl);
+                mad_i32_i24_vec(isb1, iacc1, sc_i);
             }
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_IQ2_XXS) {
-        const float d = SF(0) * 0.25f;
+        const float d = SF(0) * 0.125f;
+        i32x8_t isb0 = izero;
+        i32x8_t isb1 = izero;
         #pragma unroll
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t idx_rec = W(ib);
@@ -3098,7 +3162,7 @@ __device__ __forceinline__ void il_eval_i8(
             const uint32_t db2 = (meta >> 14) & 3u;
             const uint32_t odb2 = (oth_meta >> 14) & 3u;
             const uint32_t db = (h == 0) ? (db2 | (odb2 << 2)) : (odb2 | (db2 << 2));
-            const float db_scale = d * (0.5f + static_cast<float>(db));
+            const int32_t sc_i = static_cast<int32_t>(1u + 2u * db);
             i32x8_t iacc0 = izero;
             i32x8_t iacc1 = izero;
             #pragma unroll
@@ -3115,9 +3179,11 @@ __device__ __forceinline__ void il_eval_i8(
                     iacc1 = wmma_i8_step<true>(s_x_row + 16 * 264, ib * 2 + p, h, w8, iacc1);
                 }
             }
-            flush_iacc_scaled(facc_sb0, iacc0, db_scale);
-            if constexpr (NTILES == 2) flush_iacc_scaled(facc_sb1, iacc1, db_scale);
+            mad_i32_i24_vec(isb0, iacc0, sc_i);
+            if constexpr (NTILES == 2) mad_i32_i24_vec(isb1, iacc1, sc_i);
         }
+        set_facc_from_isb(facc_sb0, isb0, d);
+        if constexpr (NTILES == 2) set_facc_from_isb(facc_sb1, isb1, d);
     } else if constexpr (QT == SQ_RP2_IQ1) {
         const uint32_t dbits = SU(16);
         if constexpr (NTILES == 2) {
