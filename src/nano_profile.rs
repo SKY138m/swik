@@ -62,6 +62,27 @@ thread_local! {
     static DATA: RefCell<ProfileData> = RefCell::new(ProfileData::default());
 }
 
+static HOST_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Host-only decode timing, enabled by `SWIK_NANO_HOST_PROFILE`.  It never
+/// records GPU events or synchronizes a stream, so it can run without the
+/// extra end-of-token sync that the GPU profile needs.
+#[derive(Default)]
+struct HostProfileData {
+    token_active: bool,
+    token_start: Option<Instant>,
+    tokens: u64,
+    total_wall_s: f64,
+    items: BTreeMap<&'static str, (u64, f64)>,
+    spans: BTreeMap<&'static str, (u64, f64)>,
+    open_spans: Vec<(&'static str, Instant)>,
+    kernel_counts: BTreeMap<String, u64>,
+}
+
+thread_local! {
+    static HOST_DATA: RefCell<HostProfileData> = RefCell::new(HostProfileData::default());
+}
+
 fn is_kernel_name(name: &str) -> bool {
     !(name.starts_with("event_")
         || name.starts_with("stream_")
@@ -104,6 +125,131 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+fn host_enabled() -> bool {
+    HOST_ENABLED.load(Ordering::Relaxed)
+}
+
+fn host_record(name: &'static str, secs: f64) {
+    if !host_enabled() || !secs.is_finite() || secs < 0.0 {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if !data.token_active {
+            return;
+        }
+        let entry = data.items.entry(name).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += secs;
+    });
+}
+
+/// Start host-only decode timing after the same warmup as the GPU profile.
+/// The environment variable is read once; unset means every timer stays inert.
+pub fn host_profile_start() {
+    if host_enabled() {
+        return;
+    }
+    let enabled = std::env::var("SWIK_NANO_HOST_PROFILE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    HOST_DATA.with(|data| *data.borrow_mut() = HostProfileData::default());
+    HOST_ENABLED.store(true, Ordering::SeqCst);
+}
+
+/// Start one host-timed decode token.
+pub fn host_begin_token() {
+    if !host_enabled() {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        data.token_active = true;
+        data.token_start = Some(Instant::now());
+        data.open_spans.clear();
+    });
+}
+
+/// Finish one host-timed decode token.
+pub fn host_end_token() {
+    if !host_enabled() {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if let Some(start) = data.token_start.take() {
+            data.total_wall_s += start.elapsed().as_secs_f64();
+            data.tokens += 1;
+        }
+        data.token_active = false;
+        data.open_spans.clear();
+    });
+}
+
+/// Start a nested host interval.  Returns `None` when host timing is off.
+#[inline]
+pub fn host_mark() -> Option<Instant> {
+    if host_enabled() {
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
+
+/// Record one host interval started by [`host_mark`].
+pub fn host_done(name: &'static str, start: Option<Instant>) {
+    if let Some(start) = start {
+        host_record(name, start.elapsed().as_secs_f64());
+    }
+}
+
+fn host_span_begin(name: &'static str) {
+    if !host_enabled() {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if !data.token_active {
+            return;
+        }
+        data.open_spans.push((name, Instant::now()));
+    });
+}
+
+fn host_span_end() {
+    if !host_enabled() {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        let Some((name, start)) = data.open_spans.pop() else {
+            return;
+        };
+        if !data.token_active {
+            return;
+        }
+        let entry = data.spans.entry(name).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += start.elapsed().as_secs_f64();
+    });
+}
+
+fn host_kernel(name: &str) {
+    if !host_enabled() || !is_kernel_name(name) {
+        return;
+    }
+    HOST_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if !data.token_active {
+            return;
+        }
+        *data.kernel_counts.entry(name.to_string()).or_insert(0) += 1;
+    });
+}
+
 /// Start a decode token.  Called once from `forward_token_impl`.
 pub fn begin_token() {
     if !is_enabled() {
@@ -123,6 +269,7 @@ pub fn begin_token() {
 /// Start a GPU-only group span.  Spans may be nested; each pair is recorded
 /// separately so a parent group can be broken down without changing callers.
 pub fn span_begin(name: &'static str, stream: &GpuStream) {
+    host_span_begin(name);
     if !is_enabled() {
         return;
     }
@@ -148,6 +295,7 @@ pub fn span_begin(name: &'static str, stream: &GpuStream) {
 
 /// Close the current GPU-only group span.
 pub fn span_end(stream: &GpuStream) {
+    host_span_end();
     if !is_enabled() {
         return;
     }
@@ -174,6 +322,7 @@ pub fn span_end(stream: &GpuStream) {
 /// Record a host-side wait or setup interval for the current token.  This is
 /// the complement of the GPU event spans and exists only for `--gpu-profile`.
 pub fn note_host(name: &'static str, secs: f64) {
+    host_record(name, secs);
     if !is_enabled() || !secs.is_finite() || secs < 0.0 {
         return;
     }
@@ -190,6 +339,7 @@ pub fn note_host(name: &'static str, secs: f64) {
 
 /// Count one successful GPU FFI call by its `check_hip` context name.
 pub fn note_kernel(name: &str) {
+    host_kernel(name);
     if !is_enabled() || !is_kernel_name(name) {
         return;
     }
@@ -332,5 +482,84 @@ pub fn print_summary() {
     }
     println!(
         "[gpu-prof] note: ffi_calls_total counts successful FFI kernel-wrapper calls, not actual GPU dispatches; graph_launch is one call for a layer's kernels and memcpy calls are excluded. Spans are GPU-only event intervals; host gaps include router D2H, expert copies, allocations and one end-of-token sync"
+    );
+}
+
+/// Print and clear the host-only profile.  Safe to call when disabled.
+pub fn print_host_summary() {
+    if !HOST_ENABLED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let snapshot = HOST_DATA.with(|data| {
+        let data = data.borrow();
+        if data.tokens == 0 {
+            return None;
+        }
+        Some((
+            data.tokens,
+            data.total_wall_s,
+            data.items.clone(),
+            data.spans.clone(),
+            data.kernel_counts.clone(),
+        ))
+    });
+    HOST_DATA.with(|data| *data.borrow_mut() = HostProfileData::default());
+    let Some((tokens, wall_s, items, spans, kernels)) = snapshot else {
+        return;
+    };
+    let denom = tokens as f64;
+    println!(
+        "[host-prof] tokens={} avg_wall={:.3}ms",
+        tokens,
+        wall_s * 1000.0 / denom
+    );
+    let mut items: Vec<(&'static str, (u64, f64))> = items.into_iter().collect();
+    items.sort_by(|a, b| {
+        b.1.1
+            .partial_cmp(&a.1.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (name, (count, time_s)) in items {
+        println!(
+            "[host-prof] item  {:<30} calls={:>7.2}/tok time={:>8.3}ms/tok avg={:>7.3}ms",
+            name,
+            count as f64 / denom,
+            time_s * 1000.0 / denom,
+            time_s * 1000.0 / count as f64
+        );
+    }
+    let mut spans: Vec<(&'static str, (u64, f64))> = spans.into_iter().collect();
+    spans.sort_by(|a, b| {
+        b.1.1
+            .partial_cmp(&a.1.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (name, (count, time_s)) in spans {
+        println!(
+            "[host-prof] span  {:<30} spans={:>6.2}/tok time={:>8.3}ms/tok avg={:>7.3}ms",
+            name,
+            count as f64 / denom,
+            time_s * 1000.0 / denom,
+            time_s * 1000.0 / count as f64
+        );
+    }
+    let total_kernels: u64 = kernels.values().sum();
+    println!(
+        "[host-prof] ffi_calls_total={} per_token={:.2}",
+        total_kernels,
+        total_kernels as f64 / denom
+    );
+    let mut kernels: Vec<(String, u64)> = kernels.into_iter().collect();
+    kernels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (name, count) in kernels {
+        println!(
+            "[host-prof] kernel {:<48} {:>7.2}/tok  ({})",
+            name,
+            count as f64 / denom,
+            count
+        );
+    }
+    println!(
+        "[host-prof] note: host-only timings; no GPU events or extra stream syncs. Span times include nested calls where the source nests them."
     );
 }

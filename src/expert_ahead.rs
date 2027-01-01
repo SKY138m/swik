@@ -70,6 +70,25 @@ impl ExpertPredictor {
             .or_else(|| self.singles.map.get(&token))
             .cloned()
     }
+
+    /// Wider candidate set for the env-gated route-prediction measurement:
+    /// the union of the pair and singleton memories.  The predictor itself
+    /// has no scores to expand a single prediction to 2k candidates.
+    pub fn predict_wide(&self, prev: u32, token: u32) -> Option<Arc<[u32]>> {
+        let mut out: Vec<u32> = Vec::new();
+        if let Some(pair) = self.pairs.map.get(&(prev, token)) {
+            out.extend_from_slice(pair);
+        }
+        if let Some(single) = self.singles.map.get(&token) {
+            out.extend_from_slice(single);
+        }
+        if out.is_empty() {
+            return None;
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out.into())
+    }
 }
 
 /// Reads `bytes` at a file offset; `None` when the read failed.

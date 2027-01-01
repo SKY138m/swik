@@ -1048,6 +1048,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             model.moe.enable_verify_cpu(&stream)?;
         }
     }
+    if swik::nano_moe::route_predict_enabled() && !model.moe.warehouse.reads_ahead() {
+        model.moe.warehouse.enable_read_ahead()?;
+    }
     let mut dflash = if use_dflash {
         let path = dflash_model_path.as_deref().unwrap();
         let t_df = Instant::now();
@@ -1211,6 +1214,10 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         eprintln!("[counts] --defer-prompt-refill ignored: it needs the GPU-only path without MTP");
     }
     let mut current = next_token.ok_or("prompt produced no next token")? as usize;
+    model.moe.route_predict_start(
+        prompt_tokens.last().copied().map(|token| token as u32),
+        &stream,
+    )?;
     let mut answer_tokens: Vec<usize> = Vec::new();
     let mut first_emit: Option<Instant> = None;
     let mut second_token_gap_s = 0.0f64;
@@ -1270,6 +1277,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut decode_steps = 0usize;
     let mut decode_latency_samples: Vec<f64> = Vec::new();
     let mut gpu_profile_started = !gpu_profile;
+    let mut host_profile_started = false;
     let mut spec = None;
     if use_dflash || (model.mtp.is_some() && mtp_width > 0) {
         let prompt: Vec<usize> = prompt_tokens.iter().map(|&t| t as usize).collect();
@@ -1325,6 +1333,10 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             if !gpu_profile_started && decode_steps >= 8 {
                 swik::nano_profile::enable();
                 gpu_profile_started = true;
+            }
+            if !host_profile_started && decode_steps >= 8 {
+                swik::nano_profile::host_profile_start();
+                host_profile_started = true;
             }
             if need_forward_first {
                 need_forward_first = false;
@@ -1383,6 +1395,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_secs = decode_start.elapsed().as_secs_f64();
+    model.moe.route_predict_report()?;
     if mtp_calibration {
         let out = get_opt(args, "--mtp-calibrate-out")?
             .or(get_opt(args, "--mtp-counts")?)
@@ -2639,5 +2652,6 @@ fn main() -> Result<(), String> {
         other => Err(format!("unknown mode `{other}`\n{}", usage())),
     };
     swik::nano_profile::print_summary();
+    swik::nano_profile::print_host_summary();
     result
 }

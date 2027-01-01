@@ -1259,6 +1259,8 @@ impl SpecSession {
     ) -> Result<SpecRound, String> {
         let use_mtp = !self.stats.disabled;
         let suffix = suffix_draft.is_some();
+        let verify_prof = std::env::var_os("SWIK_NANO_VERIFY_PROFILE").is_some();
+        let wh_round_start = if verify_prof { Some(model.moe.warehouse_stats()) } else { None };
         let round_start = Instant::now();
         let start_cache = if use_mtp {
             if !suffix {
@@ -1326,6 +1328,11 @@ impl SpecSession {
         candidates.push(current);
         candidates.extend_from_slice(&drafts);
         model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
+        let verify_snap = if verify_prof {
+            Some((model.moe.verify_prof_stats(), model.moe.verify_union_stats(), model.moe.warehouse_stats()))
+        } else {
+            None
+        };
         let verify_start = Instant::now();
         let mut plan = if let Some(s) = sampler.as_deref() {
             model.forward_verify_sampled(&candidates, s.window(), self.cfg.timing, stream)?
@@ -1420,6 +1427,28 @@ impl SpecSession {
             sampled: sampler.is_some(),
             dflash: false,
         };
+        if verify_prof {
+            let snap = verify_snap.unwrap();
+            let wh0 = wh_round_start.unwrap();
+            let p_end = model.moe.verify_prof_stats();
+            let u_end = model.moe.verify_union_stats();
+            let wh_end = model.moe.warehouse_stats();
+            let t = &plan.timings;
+            println!(
+                "[verify-prof] width={} accepted={} kept={} round_ms={:.3} draft_ms={:.3} verify_ms={:.3} total_ms={:.3} | router={:.3} copy={:.3} experts={:.3} gdp={:.3} attn={:.3} output={:.3} other={:.3} | miss_groups={} miss_items={} unique_experts={} moe_layers={} verify_tokens={} | h2d_draft={} h2d_verify={} ssd_verify={} vram_loads_draft={} vram_loads_verify={}",
+                record.width, record.accepted, 1 + record.accepted,
+                record.round_s * 1e3, record.draft_s * 1e3, record.verify_s * 1e3, t.total_s * 1e3,
+                t.router_s * 1e3, t.copy_s * 1e3, t.experts_s * 1e3, t.gdp_s * 1e3,
+                t.attention_s * 1e3, t.output_s * 1e3, t.other_s * 1e3,
+                p_end.3 - snap.0.3, p_end.4 - snap.0.4,
+                u_end.0 - snap.1.0, u_end.1 - snap.1.1, u_end.2 - snap.1.2,
+                snap.2.h2d_bytes - wh0.h2d_bytes,
+                wh_end.h2d_bytes - snap.2.h2d_bytes,
+                wh_end.ssd_bytes - snap.2.ssd_bytes,
+                snap.2.vram_loads - wh0.vram_loads,
+                wh_end.vram_loads - snap.2.vram_loads,
+            );
+        }
         self.stats.record(&record);
         if let (Some(p), true) = (&mut self.policy, judged) {
             p.record(

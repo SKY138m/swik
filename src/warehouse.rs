@@ -3241,6 +3241,39 @@ impl ExpertWarehouse {
             .map(|&i| self.states[i].vram_slot.is_some())
     }
 
+    /// Bytes of one expert's up and down matrices, for the env-gated
+    /// route-prediction instrumentation.
+    pub fn expert_total_bytes(&self, layer: u32, expert: u32) -> Option<usize> {
+        self.lookup
+            .get(&(layer, expert))
+            .map(|&i| self.specs[i].total_bytes())
+    }
+
+    /// Env-gated Stage 2b-0 P2 lookup through the existing route memory.
+    pub fn route_predict_choices(
+        &self,
+        prev: u32,
+        token: u32,
+        wide: bool,
+    ) -> Option<Vec<(u32, u32)>> {
+        let ahead = self.ahead.as_ref()?;
+        let picks = if wide {
+            ahead.predictor.predict_wide(prev, token)
+        } else {
+            ahead.predictor.predict(prev, token)
+        }?;
+        Some(
+            picks
+                .iter()
+                .filter_map(|&idx| {
+                    self.specs
+                        .get(idx as usize)
+                        .map(|spec| (spec.layer, spec.expert))
+                })
+                .collect(),
+        )
+    }
+
     /// GPU address of an expert that has a VRAM slot.
     /// Read the experts that are neither in VRAM nor in RAM, in place of RAM
     /// copies of VRAM experts.  False when those do not make enough room.

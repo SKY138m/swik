@@ -41,6 +41,16 @@ impl PickBufs {
             copied_late: GpuEvent::new()?,
         })
     }
+
+    /// Env-gated route-prediction hook: wait for the router result and read it.
+    pub(super) fn route_router_ids(
+        &mut self,
+        used: usize,
+        stream: &GpuStream,
+    ) -> Result<Vec<u32>, String> {
+        self.mail.wait(stream)?;
+        Ok(self.mail.values::<u32>(0, used).to_vec())
+    }
 }
 
 /// Missed experts of one pass whose copies from RAM are queued.
@@ -74,6 +84,23 @@ pub(super) struct GpuPass {
     promoted: Option<GpuEvent>,
     /// Nothing has waited for `promoted` on the host yet.
     pub(super) promoting: bool,
+}
+
+impl GpuPass {
+    /// Env-gated route-prediction hook: wait for one layer's router result.
+    pub(super) fn route_router_ids(
+        &mut self,
+        layer: usize,
+        used: usize,
+        stream: &GpuStream,
+    ) -> Result<Vec<u32>, String> {
+        let mail = self
+            .mails
+            .get_mut(layer)
+            .ok_or_else(|| format!("route-predict: no mail for layer {layer}"))?;
+        mail.wait(stream)?;
+        Ok(mail.values::<u32>(0, used).to_vec())
+    }
 }
 
 /// One MoE layer in flight.
@@ -200,6 +227,7 @@ impl NanoMoeModel {
             bias_on_logits,
             Some(stream),
         )?;
+        self.route_predict_after_router(layer, shortcut, tokens, verify, stream)?;
         Ok(MoeRun {
             layer,
             tokens,
@@ -271,6 +299,11 @@ impl NanoMoeModel {
         )?;
         if let Some(v) = self.verify.as_mut().filter(|_| run.verify) {
             v.prof_router_wait_s += waited;
+            if verify_profile_enabled() {
+                v.prof_verify_layers += 1;
+                v.prof_verify_tokens += run.tokens as u64;
+                v.prof_union_experts += groups.group_expert_ids.len() as u64;
+            }
         }
         let layer = run.layer as u32;
         (run.hit, run.miss) =
@@ -657,7 +690,10 @@ impl NanoMoeModel {
         if self.verify.as_ref().is_none_or(|v| v.scratch_slots.is_none()) {
             return Ok(false);
         }
-        if !self.warehouse.refresh_gpu_table(!self.gpu_pass.promoting)? {
+        let host_refresh = nano_profile::host_mark();
+        let refreshed = self.warehouse.refresh_gpu_table(!self.gpu_pass.promoting)?;
+        nano_profile::host_done("refresh_gpu_table", host_refresh);
+        if !refreshed {
             return Ok(false);
         }
         let per_layer_scratch = !verify
@@ -684,6 +720,7 @@ impl NanoMoeModel {
             event.wait_on_stream(stream)?;
         }
         if self.gpu_pass.fetch.as_ref().is_some_and(|f| f.is_some()) {
+            let host_pass_fetch = nano_profile::host_mark();
             let homes = (0..layers)
                 .map(|il| {
                     let moe = self.layers[il].is_some();
@@ -709,6 +746,7 @@ impl NanoMoeModel {
                     pass.per_layer_scratch = false;
                 }
             }
+            nano_profile::host_done("pass_fetch_launch", host_pass_fetch);
         } else {
             self.gpu_pass.per_layer_scratch = false;
         }
@@ -901,11 +939,14 @@ impl NanoMoeModel {
         if !self.gpu_pass.verify && self.warehouse.config().slot_rebalance {
             self.warehouse.maybe_update_slot_targets();
         }
+        let host_finish_sync = nano_profile::host_mark();
         stream.sync()?;
+        nano_profile::host_done("finish_sync_wait", host_finish_sync);
         let per_layer_scratch = self.gpu_pass.per_layer_scratch;
         self.gpu_pass.per_layer_scratch = false;
         let mut scratch_valid = false;
         if std::mem::take(&mut self.gpu_pass.fetching) {
+            let host_end_pass = nano_profile::host_mark();
             if let Some(Some(fetch)) = &mut self.gpu_pass.fetch {
                 let keep = fetch.end_pass()?;
                 scratch_valid = per_layer_scratch && !fetch.lost_this_pass();
@@ -913,6 +954,7 @@ impl NanoMoeModel {
                     self.gpu_pass.fetch = Some(None);
                 }
             }
+            nano_profile::host_done("finish_fetch_end_pass", host_end_pass);
         }
         let scratch_regions: Vec<Option<gpu::ScratchSlots>> = if scratch_valid {
             (0..self.layers.len())
@@ -964,7 +1006,10 @@ impl NanoMoeModel {
             moe_layers += 1;
             let layer = il as u32;
             let mail = &mut self.gpu_pass.mails[il];
+            let host_mail_wait = nano_profile::host_mark();
             mail.wait(stream)?;
+            nano_profile::host_done("finish_mail_wait", host_mail_wait);
+            let host_group = nano_profile::host_mark();
             let ids = mail.values::<u32>(0, tokens * used);
             let groups = group_verify_experts(
                 ids,
@@ -977,6 +1022,8 @@ impl NanoMoeModel {
             )?;
             let (_, miss) =
                 split_verify_groups_by_residency(&groups, |id| self.warehouse.vram_addr(layer, id).is_some());
+            nano_profile::host_done("finish_group", host_group);
+            let host_prep = nano_profile::host_mark();
             let per_token: Vec<&[u32]> = ids.chunks(used).collect();
             let mut scratch_by_expert: Vec<(u32, u64)> = Vec::new();
             if let Some(scratch) = scratch_regions[il] {
@@ -1009,17 +1056,21 @@ impl NanoMoeModel {
                 })
                 .collect();
             let unique_ids = groups.group_expert_ids;
+            nano_profile::host_done("finish_prep", host_prep);
             if rebalance {
+                let host_settle = nano_profile::host_mark();
                 self.warehouse.record_gpu_layer_observations(
                     layer,
                     &unique_ids,
                     &per_token,
                     promotions.len(),
                 )?;
+                nano_profile::host_done("finish_settle", host_settle);
                 protected_by_block[il] = unique_ids.clone();
                 promoted_blocks[il] = !promotions.is_empty();
                 plans.push(LayerPlan { layer, unique_ids, promotions });
             } else {
+                let host_settle = nano_profile::host_mark();
                 let moved = self.warehouse.settle_gpu_layer(
                     layer,
                     &unique_ids,
@@ -1028,6 +1079,7 @@ impl NanoMoeModel {
                     Some(&self.router_stream),
                     promo_left,
                 )?;
+                nano_profile::host_done("finish_settle", host_settle);
                 promo_left = promo_left.saturating_sub(moved);
                 self.gpu_pass.promoting |= moved > 0;
             }
@@ -1074,7 +1126,9 @@ impl NanoMoeModel {
             event.record(Some(&self.router_stream))?;
         }
         if !self.gpu_pass.verify {
+            let host_observe = nano_profile::host_mark();
             self.warehouse.apply_deferred_observe_tokens(1, moe_layers)?;
+            nano_profile::host_done("finish_observe_tokens", host_observe);
         }
         if let Some(v) = self.verify.as_mut() {
             v.prof_miss_groups += prof_miss_groups;

@@ -860,6 +860,52 @@ pub struct SparseForwardDebug {
     pub update: DeviceBuf<f32>,
 }
 
+/// Debug-only raw-score capture for the old-vs-new top-k comparison.  When
+/// `SWIK_DUMP_TOPK_SCORES` names a file, the first ordinary decode with at
+/// least `MULTI_TOPK_MIN_CELLS` cells writes that layer's f32 scores there in
+/// little-endian order.  The variable is read once; leaving it unset costs a
+/// cached check per sparse decode layer.  Off by default.
+fn maybe_dump_topk_scores(
+    scores: &DeviceBuf<f32>,
+    n_total: usize,
+    layer: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static DUMPED: AtomicBool = AtomicBool::new(false);
+    if n_total < MULTI_TOPK_MIN_CELLS {
+        return Ok(());
+    }
+    let path = PATH.get_or_init(|| {
+        std::env::var_os("SWIK_DUMP_TOPK_SCORES").map(std::path::PathBuf::from)
+    });
+    let Some(path) = path.as_deref() else {
+        return Ok(());
+    };
+    if DUMPED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let host = scores.to_vec(Some(stream))?;
+    let values = host
+        .get(..n_total)
+        .ok_or_else(|| format!("top-k score dump: have {} values, need {n_total}", host.len()))?;
+    let mut bytes = Vec::with_capacity(n_total * std::mem::size_of::<f32>());
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|e| format!("top-k score dump {}: {e}", path.display()))?;
+    eprintln!(
+        "[topk-dump] layer={layer} n={n_total} bytes={} -> {}",
+        bytes.len(),
+        path.display()
+    );
+    Ok(())
+}
+
 impl NanoSparseModel {
     pub fn from_cpu(cpu: &NanoCpuModel, stream: &GpuStream) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
@@ -1215,6 +1261,16 @@ impl NanoSparseModel {
                 self.indexer_scale,
                 Some(stream),
             )?;
+            if t == 1 && !force_indexer {
+                maybe_dump_topk_scores(
+                    scores
+                        .as_ref()
+                        .ok_or("sparse top-k scores are missing")?,
+                    n_total,
+                    layer,
+                    stream,
+                )?;
+            }
             idx_q = Some(iq);
             idx_w = Some(iw);
             nano_profile::span_end(stream);

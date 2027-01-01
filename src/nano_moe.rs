@@ -51,7 +51,10 @@ use crate::warehouse::{
     PromptRefillPlan, PromptRefillProgress, WarehouseStats,
 };
 
+mod route_predict;
 mod run;
+pub use route_predict::route_predict_enabled;
+use route_predict::RoutePredict;
 use run::GpuPass;
 use run::PickBufs;
 
@@ -457,6 +460,16 @@ struct VerifyRuntime {
     prof_ensure_host_s: f64,
     prof_miss_groups: u64,
     prof_miss_items: u64,
+    prof_union_experts: u64,
+    prof_verify_layers: u64,
+    prof_verify_tokens: u64,
+}
+
+/// Enable the extra verify-round counters/printing only when requested; off by default.
+pub(super) fn verify_profile_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SWIK_NANO_VERIFY_PROFILE").is_some())
 }
 
 impl VerifyRuntime {
@@ -482,6 +495,9 @@ impl VerifyRuntime {
             prof_ensure_host_s: 0.0,
             prof_miss_groups: 0,
             prof_miss_items: 0,
+            prof_union_experts: 0,
+            prof_verify_layers: 0,
+            prof_verify_tokens: 0,
         })
     }
 }
@@ -548,6 +564,8 @@ pub struct NanoMoeModel {
     verify_scratch_stride: usize,
     /// Computes some missed experts of verify batches on the CPU.
     verify_cpu: Option<VerifyCpu>,
+    /// Env-gated Stage 2b-0 route prediction instrumentation.
+    route_predict: Option<RoutePredict>,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -995,6 +1013,7 @@ impl NanoMoeModel {
             verify: None,
             verify_scratch_stride,
             verify_tokens: 8,
+            route_predict: None,
         })
     }
 
@@ -2578,6 +2597,14 @@ impl NanoMoeModel {
             .unwrap_or((0.0, 0.0, 0.0, 0, 0))
     }
 
+    /// Cumulative verify union/layer/token counters added for Stage 1 profiling.
+    pub fn verify_union_stats(&self) -> (u64, u64, u64) {
+        self.verify
+            .as_ref()
+            .map(|v| (v.prof_union_experts, v.prof_verify_layers, v.prof_verify_tokens))
+            .unwrap_or((0, 0, 0))
+    }
+
     /// Drain the expert copies.  Called on verify error cleanup before discarding deferred observations.
     pub fn sync_verify_copy(&mut self) -> Result<(), String> {
         self.copies_open = false;
@@ -2675,6 +2702,9 @@ impl NanoMoeModel {
         v.prof_ensure_host_s = old.prof_ensure_host_s;
         v.prof_miss_groups = old.prof_miss_groups;
         v.prof_miss_items = old.prof_miss_items;
+        v.prof_union_experts = old.prof_union_experts;
+        v.prof_verify_layers = old.prof_verify_layers;
+        v.prof_verify_tokens = old.prof_verify_tokens;
         Ok(true)
     }
 
