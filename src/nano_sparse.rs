@@ -60,6 +60,10 @@ pub struct SparseKvLayerCache {
     k_table: DeviceBuf<u64>,
     v_table: DeviceBuf<u64>,
     idx_table: DeviceBuf<u64>,
+    /// Reusable indexer-score workspace for decode/verify.  It grows with the
+    /// context, so it is kept here with slack instead of being reallocated at
+    /// a new size every token.  The debug path keeps its own owned copy.
+    indexer_scores: Option<DeviceBuf<f32>>,
     /// Keeps the pinned address-table staging alive until its copy completes.
     table_upload: Option<PinnedUpload>,
     /// Lazily-allocated pinned + device buffers for multi-token verify (`t = 2..=16`)
@@ -150,6 +154,7 @@ impl SparseKvLayerCache {
             k_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             v_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             idx_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
+            indexer_scores: None,
             table_upload: None,
             verify_idx: None,
         })
@@ -182,6 +187,24 @@ impl SparseKvLayerCache {
     /// Bytes of one chunk of rows of `width` values.
     fn chunk_bytes(&self, width: usize) -> usize {
         self.chunk_size * self.format.row_bytes(width)
+    }
+
+    /// Take a score workspace with at least `need` elements.  The capacity is
+    /// rounded to a power of two so a growing context does not introduce a
+    /// new exact allocation size every token.
+    fn take_indexer_scores(&mut self, need: usize) -> Result<DeviceBuf<f32>, String> {
+        if let Some(buf) = self.indexer_scores.take() {
+            if buf.len() >= need {
+                return Ok(buf);
+            }
+            drop(buf);
+        }
+        let capacity = need.next_power_of_two().max(256);
+        DeviceBuf::<f32>::alloc(capacity)
+    }
+
+    fn restore_indexer_scores(&mut self, buf: DeviceBuf<f32>) {
+        self.indexer_scores = Some(buf);
     }
 
     pub fn k_table(&self) -> &DeviceBuf<u64> {
@@ -1132,7 +1155,15 @@ impl NanoSparseModel {
         let mut idx_q_norm = None;
         let mut idx_q = None;
         let mut idx_w = None;
-        let mut scores = None;
+        let mut scores = if compute_indexer {
+            if force_indexer {
+                Some(DeviceBuf::<f32>::alloc(t * n_total)?)
+            } else {
+                Some(cache.take_indexer_scores(t * n_total)?)
+            }
+        } else {
+            None
+        };
         if compute_indexer {
             nano_profile::span_begin("sparse_indexer", stream);
             if force_indexer {
@@ -1160,12 +1191,13 @@ impl NanoSparseModel {
             )?;
             let mut iw = DeviceBuf::<f32>::alloc(t * idx_heads)?;
             gpu::matmul_f32(x, &l.idx_proj, &mut iw, t, idx_heads, e, Some(stream))?;
-            let mut s = DeviceBuf::<f32>::alloc(t * n_total)?;
             gpu::nano_sparse_indexer_scores_f32(
                 &iq,
                 &iw,
                 cache.idx_table(),
-                &mut s,
+                scores
+                    .as_mut()
+                    .ok_or("sparse indexer score workspace is missing")?,
                 t,
                 n_total,
                 n_total,
@@ -1176,7 +1208,6 @@ impl NanoSparseModel {
             )?;
             idx_q = Some(iq);
             idx_w = Some(iw);
-            scores = Some(s);
             nano_profile::span_end(stream);
         }
 
@@ -1295,6 +1326,14 @@ impl NanoSparseModel {
         let n_selected = match &selected_counts_host {
             Some(values) => values.clone(),
             None => vec![fixed_n_selected as i32],
+        };
+        let scores = if force_indexer {
+            scores
+        } else {
+            if let Some(buf) = scores.take() {
+                cache.restore_indexer_scores(buf);
+            }
+            None
         };
         Ok(SparseForwardDebug {
             q,
