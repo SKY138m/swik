@@ -39,6 +39,7 @@ use crate::nano_full::{
     NanoFullState, after_attention_tap, capture_tap_attn, layer_reads_tap, split_reads,
 };
 use crate::nano_gdp::{GdpVerifyPlan, NanoGdpModel};
+use crate::mtp_profile;
 use crate::nano_gpu::{NanoGpuModel, NanoNormed, NanoWrite};
 use crate::nano_moe::NanoMoeModel;
 use crate::nano_profile;
@@ -72,6 +73,9 @@ impl Chain<'_> {
         streams: &mut DeviceBuf<f32>,
         tokens: usize,
     ) -> Result<(Vec<NanoNormed>, Option<GdpVerifyPlan>), String> {
+        if self.verify {
+            mtp_profile::note_moe_layer();
+        }
         let stream = self.stream;
         let _beside = Beside::begin(stream);
         let (shortcut, attn_x) = split_reads(normed)?;

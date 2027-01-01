@@ -1839,6 +1839,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         decode_avg = FullTimings::default();
     }
     print_overlap_summary(&model);
+    swik::mtp_profile::print_summary();
     println!(
         "[generate] n_prompt={} n_generated={} stop_reason={} prompt_time={:.3}s prompt_boundary={:.3}s first_token={:.3}s second_token_gap={:.3}s decode_time={:.3}s decode_steps={}",
         prompt_tokens.len(),

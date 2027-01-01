@@ -44,6 +44,7 @@ use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, NanoNormed, NanoUpdate, quant_matmul_from_q8, quant_matmul_pair_from_q8,
     quant_matmul_q8_1_consistent,
 };
+use crate::mtp_profile;
 use crate::nano_profile;
 use crate::probe::{default_cache_path, load_cache, system::cpu_info};
 use crate::warehouse::{
@@ -2828,7 +2829,10 @@ impl NanoMoeModel {
                 .collect();
             jobs.push(CpuMiss { up, down, items });
         }
-        v.cpu_latent.wait(stream)?;
+        let wait_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::CpuLatentWait);
+        let wait_result = v.cpu_latent.wait(stream);
+        mtp_profile::span_end(wait_mark, stream, 0);
+        wait_result?;
         let latent = v.cpu_latent.values::<f32>(0, tokens * d);
         // SAFETY: the buffer holds f32 values at page alignment, and the upload
         // of the previous layer ended before this layer's router ran.
@@ -2838,7 +2842,14 @@ impl NanoMoeModel {
                 v.cpu_down_pinned.len() / 4,
             )
         };
-        cpu.run(shape, &jobs, latent, out)?;
+        let cpu_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Cpu);
+        let cpu_result = cpu.run(shape, &jobs, latent, out);
+        mtp_profile::span_end(
+            cpu_mark,
+            stream,
+            miss.group_expert_ids.len() as u64,
+        );
+        cpu_result?;
         let mut slots: Vec<usize> = miss.item_out_slot.iter().map(|&s| s as usize).collect();
         slots.sort_unstable();
         for run in slots.chunk_by(|a, b| a + 1 == *b) {

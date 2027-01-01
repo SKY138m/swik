@@ -29,6 +29,7 @@ use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings}
 use crate::sampling::{SampledDist, TokenSampler};
 use crate::shortlist::Shortlist;
 use crate::nano_chain::Chain;
+use crate::mtp_profile;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
@@ -1597,6 +1598,7 @@ impl NanoFullModel {
             ));
         }
         self.moe.start_pass()?;
+        self.moe.mtp_profile_verify_begin(stream);
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
@@ -1850,10 +1852,13 @@ impl NanoFullModel {
                     Some(stream),
                 )?;
             }
+            moe.mtp_profile_verify_end(stream);
+            let profile_tail = mtp_profile::host_tail_begin();
             let (launch_s, wait) = (batch_start.elapsed().as_secs_f64(), Instant::now());
             stream.sync()?;
             moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
             vrt.hidden.wait(stream)?;
+            mtp_profile::host_tail_end(profile_tail);
             let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();
             let argmax_ids: Vec<u32> = unsafe {
                 std::slice::from_raw_parts(

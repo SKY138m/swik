@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::gpu::{CombineWeights, ExpertItems, ExpertMatrix, HostMail, HostPicks};
+use crate::mtp_profile;
 use crate::warehouse::{GpuPromotion, SLOT_REBALANCE_BUDGET};
 
 /// Router buffers and copy events for up to `tokens` tokens per batch.
@@ -283,7 +284,10 @@ impl NanoMoeModel {
             Some(v) if run.verify => &mut v.picks,
             _ => &mut self.decode_picks,
         };
-        p.mail.wait(stream)?;
+        let wait_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::RouterWait);
+        let wait_result = p.mail.wait(stream);
+        mtp_profile::span_end(wait_mark, stream, 0);
+        wait_result?;
         let waited = t.elapsed().as_secs_f64();
         nano_profile::note_host("router_wait", waited);
         run.times.router_s += waited;
@@ -340,7 +344,10 @@ impl NanoMoeModel {
         let items =
             ExpertItems { base, counts: &part.group_counts, rows: &part.item_token, slots: &slots };
         nano_profile::span_begin("moe_expert_up", stream);
-        gpu::expert_up_act(&run.q8_latent, &mut act, up, items, beside, stream)?;
+        let profile_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Expert);
+        let result = gpu::expert_up_act(&run.q8_latent, &mut act, up, items, beside, stream);
+        mtp_profile::span_end(profile_mark, stream, 0);
+        result?;
         nano_profile::span_end(stream);
         Ok(act)
     }
@@ -360,7 +367,10 @@ impl NanoMoeModel {
         let items =
             ExpertItems { base, counts: &part.group_counts, rows: &rows, slots: &part.item_out_slot };
         nano_profile::span_begin("moe_expert_down", stream);
-        gpu::expert_down(act, out, down, items, beside, stream)?;
+        let profile_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Expert);
+        let result = gpu::expert_down(act, out, down, items, beside, stream);
+        mtp_profile::span_end(profile_mark, stream, 0);
+        result?;
         nano_profile::span_end(stream);
         Ok(())
     }
@@ -388,6 +398,12 @@ impl NanoMoeModel {
         let t = Instant::now();
         let layer = run.layer as u32;
         if run.verify {
+            if mtp_profile::enabled() {
+                let has_ssd = run.miss.group_expert_ids.iter().any(|&id| {
+                    self.warehouse.is_ram_resident(layer, id) != Some(true)
+                });
+                mtp_profile::note_ssd_miss(has_ssd);
+            }
             self.init_verify_scratch();
             let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
             let n_miss = run.miss.group_expert_ids.len();
@@ -445,7 +461,8 @@ impl NanoMoeModel {
         // Selections are recorded once per batch.
         let per_token: Vec<&[u32]> =
             if first { run.ids.chunks(self.cfg.n_expert_used).collect() } else { Vec::new() };
-        let (ptrs, scratch_used) = self.warehouse.ensure_experts_verify_ram(
+        let copy_mark = mtp_profile::span_begin(&self.router_stream, mtp_profile::SpanKind::Copy);
+        let copy_result = self.warehouse.ensure_experts_verify_ram(
             layer,
             &run.all_ids,
             &per_token,
@@ -454,7 +471,9 @@ impl NanoMoeModel {
             v.scratch_stride,
             v.scratch_cap,
             Some(&self.router_stream),
-        )?;
+        );
+        mtp_profile::span_end(copy_mark, &self.router_stream, 0);
+        let (ptrs, scratch_used) = copy_result?;
         if !ram.group_expert_ids.is_empty() {
             v.picks.copied.record(Some(&self.router_stream))?;
         }
@@ -487,7 +506,10 @@ impl NanoMoeModel {
             run.times.copy_s += t.elapsed().as_secs_f64();
         }
         if !copied.is_complete()? {
-            copied.wait_on_stream(stream)?;
+            let wait_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::CopyWait);
+            let wait_result = copied.wait_on_stream(stream);
+            mtp_profile::span_end(wait_mark, stream, 0);
+            wait_result?;
         }
         let act = self.launch_up(run, part, base, true, stream)?;
         self.launch_down(run.layer, &act, &mut run.down, part, base, false, stream)
@@ -537,7 +559,9 @@ impl NanoMoeModel {
             let t = Instant::now();
             let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
             let base = v.scratch_slots.as_ref().ok_or("verify scratch is missing")?.device_ptr() as u64;
-            let ptrs = self.warehouse.ensure_experts_verify_ssd(
+            let copy_mark =
+                mtp_profile::span_begin(&self.router_stream, mtp_profile::SpanKind::Copy);
+            let copy_result = self.warehouse.ensure_experts_verify_ssd(
                 layer,
                 &run.all_ids,
                 &promotable(&pass.ssd),
@@ -546,7 +570,9 @@ impl NanoMoeModel {
                 v.scratch_cap,
                 pass.scratch_used,
                 Some(&self.router_stream),
-            )?;
+            );
+            mtp_profile::span_end(copy_mark, &self.router_stream, 0);
+            let ptrs = copy_result?;
             v.prof_ensure_host_s += t.elapsed().as_secs_f64();
             if !pass.ssd.group_expert_ids.is_empty() {
                 v.picks.copied_late.record(Some(&self.router_stream))?;
@@ -631,6 +657,17 @@ impl NanoMoeModel {
         self.warehouse.ensure_copy_ok()?;
         self.gpu_pass.on = false;
         self.settle_copies()
+    }
+
+    /// Env-gated profiler hook: record the verify origins on the compute and
+    /// copy streams.  No synchronization is performed.
+    pub(crate) fn mtp_profile_verify_begin(&self, stream: &GpuStream) {
+        mtp_profile::verify_begin(stream, &self.router_stream);
+    }
+
+    /// Env-gated profiler hook: record the verify-end compute event.
+    pub(crate) fn mtp_profile_verify_end(&self, stream: &GpuStream) {
+        mtp_profile::verify_end(stream);
     }
 
     /// Let the GPU run the next pass alone, if it can reach every expert.
@@ -839,7 +876,10 @@ impl NanoMoeModel {
         let (_, up, _) = self.matrices(run.layer)?;
         let plan = run.plan.as_ref().ok_or("the experts have no plan")?;
         nano_profile::span_begin("moe_expert_up", stream);
-        run.hit_act = Some(plan.up_act(&run.q8_latent, up, stream)?);
+        let profile_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Expert);
+        let result = plan.up_act(&run.q8_latent, up, stream);
+        mtp_profile::span_end(profile_mark, stream, 0);
+        run.hit_act = Some(result?);
         nano_profile::span_end(stream);
         self.fetch_matrices(run, true, stream)
     }
@@ -849,7 +889,10 @@ impl NanoMoeModel {
         let plan = run.plan.as_ref().ok_or("the experts have no plan")?;
         let act = run.hit_act.take().ok_or("the experts have no activations")?;
         nano_profile::span_begin("moe_expert_down", stream);
-        plan.down(&act, &mut run.down, down, stream)?;
+        let profile_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Expert);
+        let result = plan.down(&act, &mut run.down, down, stream);
+        mtp_profile::span_end(profile_mark, stream, 0);
+        result?;
         nano_profile::span_end(stream);
         Ok(())
     }
@@ -999,6 +1042,7 @@ impl NanoMoeModel {
         let mut moe_layers = 0;
         let mut prof_miss_groups = 0u64;
         let mut prof_miss_items = 0u64;
+        let profile_verify = self.gpu_pass.verify;
         for il in 0..self.layers.len() {
             if self.layers[il].is_none() {
                 continue;
@@ -1022,6 +1066,12 @@ impl NanoMoeModel {
             )?;
             let (_, miss) =
                 split_verify_groups_by_residency(&groups, |id| self.warehouse.vram_addr(layer, id).is_some());
+            if profile_verify && mtp_profile::enabled() {
+                let has_ssd = miss.group_expert_ids.iter().any(|&id| {
+                    self.warehouse.is_ram_resident(layer, id) != Some(true)
+                });
+                mtp_profile::note_ssd_miss(has_ssd);
+            }
             nano_profile::host_done("finish_group", host_group);
             let host_prep = nano_profile::host_mark();
             let per_token: Vec<&[u32]> = ids.chunks(used).collect();

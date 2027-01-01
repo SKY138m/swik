@@ -29,6 +29,8 @@ pub mod nano_dflash;
 #[cfg(feature = "hip")]
 pub mod nano_mtp;
 #[cfg(feature = "hip")]
+pub mod mtp_profile;
+#[cfg(feature = "hip")]
 pub mod nano_profile;
 #[cfg(feature = "hip")]
 pub mod nano_sparse;

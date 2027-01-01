@@ -4,6 +4,7 @@ use super::{
     DeviceBuf, ExpertMatrix, GpuEvent, GpuStream, HostPinnedBuf, NANO_MOE_Q8K_BLOCK_BYTES, check_hip,
     ffi,
 };
+use crate::mtp_profile;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -168,7 +169,8 @@ impl PassFetch {
         if let Some(event) = after {
             event.wait_on_stream(&self.stream)?;
         }
-        check_hip(
+        let profile = mtp_profile::pass_copy_begin(&self.stream);
+        let launched = check_hip(
             unsafe {
                 ffi::my_hip_nano_pass_fetch(
                     self.board.device_ptr_mut(),
@@ -186,7 +188,11 @@ impl PassFetch {
                 )
             },
             "nano_pass_fetch",
-        )?;
+        );
+        if profile && launched.is_ok() {
+            mtp_profile::pass_copy_end(&self.stream);
+        }
+        launched?;
         Ok(true)
     }
 

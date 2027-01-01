@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::dflash::SuffixDrafter;
+use crate::mtp_profile;
 use crate::nano_dflash::NanoDFlash;
 use crate::gpu::{self, GpuStream};
 use crate::nano::cpu::NanoCpuModel;
@@ -1259,6 +1260,8 @@ impl SpecSession {
     ) -> Result<SpecRound, String> {
         let use_mtp = !self.stats.disabled;
         let suffix = suffix_draft.is_some();
+        let profile_round = use_mtp && !suffix && mtp_profile::enabled();
+        mtp_profile::round_begin(profile_round);
         let verify_prof = std::env::var_os("SWIK_NANO_VERIFY_PROFILE").is_some();
         let wh_round_start = if verify_prof { Some(model.moe.warehouse_stats()) } else { None };
         let round_start = Instant::now();
@@ -1333,6 +1336,11 @@ impl SpecSession {
         } else {
             None
         };
+        let profile_before = if profile_round {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
         let verify_start = Instant::now();
         let mut plan = if let Some(s) = sampler.as_deref() {
             model.forward_verify_sampled(&candidates, s.window(), self.cfg.timing, stream)?
@@ -1340,6 +1348,11 @@ impl SpecSession {
             model.forward_verify_argmax_timed(&candidates, self.cfg.timing, stream)?
         };
         let verify_s = verify_start.elapsed().as_secs_f64();
+        let profile_after = if profile_round {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
 
         let mut accepted = 0usize;
         let bonus = loop {
@@ -1486,6 +1499,24 @@ impl SpecSession {
         self.prev = candidates[accepted];
         if let (Some(source), Some(s)) = (source, &self.suffix) {
             self.copy_resume.note(source, accepted, s.history().len());
+        }
+        if profile_round {
+            let (h2d_bytes, ssd_bytes, ssd_reads) = match (&profile_before, &profile_after) {
+                (Some(before), Some(after)) => (
+                    after.h2d_bytes.saturating_sub(before.h2d_bytes),
+                    after.ssd_bytes.saturating_sub(before.ssd_bytes),
+                    after.ssd_reads.saturating_sub(before.ssd_reads),
+                ),
+                _ => (0, 0, 0),
+            };
+            mtp_profile::round_end(mtp_profile::RoundEnd {
+                round_ms: record.round_s * 1e3,
+                draft_ms: record.draft_s * 1e3,
+                verify_ms: record.verify_s * 1e3,
+                h2d_bytes,
+                ssd_bytes,
+                ssd_reads,
+            });
         }
         Ok(SpecRound {
             tokens: candidates,
