@@ -701,6 +701,258 @@ __global__ void __launch_bounds__(1024) nano_sparse_topk_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Multi-block exact top-k for one query.  Decode has one query, so the
+// single-block kernel above uses one CU for the whole 100K scan.  This path
+// processes one 512-cell run per wave across many blocks.  Each pass builds
+// a per-block histogram and merges it with global atomics; a one-block
+// threshold pass selects the next radix digit.  The key is split 11+11+10
+// bits, which yields the same k-th key and tie count as the 9+11+12 split in
+// the single-block kernel.  The final count/write pair emits the selected
+// cells in ascending index order, exactly as the single-block path does.
+//
+// The host wrapper prepares the scratch before the first decode, outside
+// graph capture, and binds it to the compute stream.  The select passes clear
+// the histogram they consumed, so a call can be replayed on that stream
+// without host readback or a grid-wide barrier.  The wrapper also takes the
+// single-block path for more than one query, n <= k, or another stream.
+// ---------------------------------------------------------------------------
+constexpr int32_t kMultiBlock = 256;
+constexpr int32_t kMultiCopies = 4;
+constexpr int32_t kMultiMaxBins = 2048;
+constexpr int32_t kMultiHistWords = kMultiMaxBins * kMultiCopies;
+constexpr int32_t kMultiHist0Bins = 2048;
+constexpr int32_t kMultiHist1Bins = 2048;
+constexpr int32_t kMultiHist2Bins = 1024;
+constexpr int32_t kMultiHistTotal = kMultiHist0Bins + kMultiHist1Bins + kMultiHist2Bins;
+constexpr int32_t kMultiControlWords = 4;
+constexpr int32_t kMultiControlOffset = kMultiHistTotal;
+constexpr int32_t kMultiRunAboveOffset = kMultiControlOffset + kMultiControlWords;
+constexpr int32_t kMultiRunEqualOffset = kMultiRunAboveOffset + kMaxRuns;
+constexpr int32_t kMultiScratchWords = kMultiRunEqualOffset + kMaxRuns;
+
+// One histogram pass.  Each run is loaded by one wave, so the last partial
+// run contributes the same zero-padded keys as the single-block kernel.
+template <int32_t kShift, int32_t kBits>
+__global__ void __launch_bounds__(kMultiBlock) nano_sparse_topk_multi_hist_kernel(
+    const float* __restrict__ scores,
+    int32_t n,
+    uint32_t* __restrict__ hist,
+    const uint32_t* __restrict__ control
+) {
+    constexpr int32_t kBins = 1 << kBits;
+    constexpr bool kFiltered = kShift + kBits < 32;
+    const int32_t tid = threadIdx.x;
+    const uint32_t copy = static_cast<uint32_t>(tid) & (kMultiCopies - 1);
+    __shared__ uint32_t s_hist[kMultiHistWords];
+
+    for (int32_t i = tid; i < kBins * kMultiCopies; i += kMultiBlock) {
+        s_hist[i] = 0;
+    }
+    lds_barrier();
+
+    const uint32_t prefix = kFiltered ? control[0] : 0u;
+    const int32_t total_runs = (n + kRun - 1) / kRun;
+    const int32_t global_warp = (blockIdx.x * kMultiBlock + tid) >> 5;
+    const int32_t total_warps = gridDim.x * (kMultiBlock / 32);
+    for (int32_t run = global_warp; run < total_runs; run += total_warps) {
+        uint32_t o[16];
+        nsp_load_run(scores, run * kRun, n, o);
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) {
+            const uint32_t key = o[i];
+            if constexpr (kFiltered) {
+                if ((key >> (kShift + kBits)) != prefix) {
+                    continue;
+                }
+            }
+            const uint32_t bin = (key >> kShift) & static_cast<uint32_t>(kBins - 1);
+            atomicAdd(&s_hist[bin * kMultiCopies + copy], 1u);
+        }
+    }
+    lds_barrier();
+
+    for (int32_t b = tid; b < kBins; b += kMultiBlock) {
+        uint32_t sum = 0;
+#pragma unroll
+        for (int32_t c = 0; c < kMultiCopies; ++c) {
+            const int32_t at = b * kMultiCopies + c;
+            sum += s_hist[at];
+            s_hist[at] = 0;
+        }
+        if (sum != 0) {
+            atomicAdd(&hist[b], sum);
+        }
+    }
+}
+
+// Select the next radix digit in one block.  Stage 0 starts from `remaining =
+// k`; later stages read the running prefix/rank from control[0..1].  Stage 2
+// publishes the full threshold and the number of tied cells in control[2..3].
+template <int32_t kBins, int32_t kShift, int32_t kStage>
+__global__ void __launch_bounds__(kMultiBlock) nano_sparse_topk_multi_select_kernel(
+    uint32_t* __restrict__ hist,
+    uint32_t* __restrict__ control,
+    uint32_t first_remaining
+) {
+    constexpr int32_t kPer = kBins / kMultiBlock;
+    static_assert(kBins % kMultiBlock == 0 && kPer <= 8);
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    __shared__ uint32_t s_scan[32];
+    __shared__ uint32_t s_pick[2];
+
+    const uint32_t prefix = (kStage == 0) ? 0u : control[0];
+    uint32_t remaining = (kStage == 0) ? first_remaining : control[1];
+    uint32_t count[kPer];
+    uint32_t sum = 0;
+    const int32_t first = kBins - 1 - tid * kPer;
+#pragma unroll
+    for (int32_t i = 0; i < kPer; ++i) {
+        count[i] = hist[first - i];
+        sum += count[i];
+    }
+    uint32_t wave_total;
+    uint32_t below = nsp_wave_scan(sum, wave_total);
+    if (lane == 0) {
+        s_scan[tid >> 5] = wave_total;
+    }
+    lds_barrier();
+    const uint32_t above = below + nsp_wave_sum(lane < (tid >> 5) ? s_scan[lane] : 0u);
+    if (above < remaining && remaining <= above + sum) {
+        uint32_t base = above;
+#pragma unroll
+        for (int32_t i = 0; i < kPer; ++i) {
+            if (remaining > base && remaining <= base + count[i]) {
+                s_pick[0] = static_cast<uint32_t>(first - i);
+                s_pick[1] = remaining - base;
+            }
+            base += count[i];
+        }
+    }
+    lds_barrier();
+
+    const uint32_t digit = s_pick[0];
+    remaining = s_pick[1];
+    if (tid == 0) {
+        if constexpr (kStage == 0) {
+            control[0] = digit;
+            control[1] = remaining;
+        } else if constexpr (kStage == 1) {
+            control[0] = (prefix << kShift) | digit;
+            control[1] = remaining;
+        } else {
+            control[2] = (prefix << kShift) | digit;
+            control[3] = remaining;
+        }
+    }
+    for (int32_t b = tid; b < kBins; b += kMultiBlock) {
+        hist[b] = 0;
+    }
+}
+
+// Count keys above and equal to the threshold for each 512-cell run.
+__global__ void __launch_bounds__(kMultiBlock) nano_sparse_topk_multi_count_kernel(
+    const float* __restrict__ scores,
+    int32_t n,
+    const uint32_t* __restrict__ control,
+    uint32_t* __restrict__ run_above,
+    uint32_t* __restrict__ run_equal
+) {
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    const uint32_t threshold = control[2];
+    const int32_t total_runs = (n + kRun - 1) / kRun;
+    const int32_t global_warp = (blockIdx.x * kMultiBlock + tid) >> 5;
+    const int32_t total_warps = gridDim.x * (kMultiBlock / 32);
+    for (int32_t run = global_warp; run < total_runs; run += total_warps) {
+        uint32_t o[16];
+        nsp_load_run(scores, run * kRun, n, o);
+        uint32_t counts = 0;
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) {
+            counts += o[i] > threshold ? 1u : 0u;
+            counts += o[i] == threshold ? 0x10000u : 0u;
+        }
+        counts = nsp_wave_sum(counts);
+        if (lane == 0) {
+            run_above[run] = counts & 0xFFFFu;
+            run_equal[run] = counts >> 16;
+        }
+    }
+}
+
+// Emit the selected cells in ascending index order.  Each wave first sums the
+// counts of all earlier runs, so no inter-block prefix kernel is needed.
+__global__ void __launch_bounds__(kMultiBlock) nano_sparse_topk_multi_write_kernel(
+    const float* __restrict__ scores,
+    uint32_t* __restrict__ out,
+    int32_t n,
+    const uint32_t* __restrict__ control,
+    const uint32_t* __restrict__ run_above,
+    const uint32_t* __restrict__ run_equal
+) {
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    const uint32_t threshold = control[2];
+    const uint32_t ties = control[3];
+    const int32_t total_runs = (n + kRun - 1) / kRun;
+    const int32_t global_warp = (blockIdx.x * kMultiBlock + tid) >> 5;
+    const int32_t total_warps = gridDim.x * (kMultiBlock / 32);
+    for (int32_t run = global_warp; run < total_runs; run += total_warps) {
+        uint32_t above_base = 0;
+        uint32_t equal_base = 0;
+        for (int32_t r = lane; r < run; r += 32) {
+            above_base += run_above[r];
+            equal_base += run_equal[r];
+        }
+        above_base = nsp_wave_sum(above_base);
+        equal_base = nsp_wave_sum(equal_base);
+        if (run_above[run] == 0 && (run_equal[run] == 0 || equal_base >= ties)) {
+            continue;
+        }
+
+        uint32_t o[16];
+        const int32_t base = run * kRun;
+        nsp_load_run(scores, base, n, o);
+        uint32_t above = 0;
+        uint32_t equal = 0;
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int32_t e = 0; e < 4; ++e) {
+                above += (o[4 * j + e] > threshold ? 1u : 0u) << (8 * j);
+                equal += (o[4 * j + e] == threshold ? 1u : 0u) << (8 * j);
+            }
+        }
+        uint32_t above_total;
+        uint32_t equal_total;
+        const uint32_t above_scan = nsp_wave_scan(above, above_total);
+        const uint32_t equal_scan = nsp_wave_scan(equal, equal_total);
+        uint32_t above_group = above_base;
+        uint32_t equal_group = equal_base;
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+            uint32_t a = above_group + ((above_scan >> (8 * j)) & 0xFFu);
+            uint32_t t = equal_group + ((equal_scan >> (8 * j)) & 0xFFu);
+#pragma unroll
+            for (int32_t e = 0; e < 4; ++e) {
+                const uint32_t key = o[4 * j + e];
+                const bool is_above = key > threshold;
+                const bool is_equal = key == threshold;
+                if (is_above || (is_equal && t < ties)) {
+                    const uint32_t pos = a + (t < ties ? t : ties);
+                    out[pos] = static_cast<uint32_t>(base + 128 * j + 4 * lane + e);
+                }
+                a += is_above ? 1u : 0u;
+                t += is_equal ? 1u : 0u;
+            }
+            above_group += (above_total >> (8 * j)) & 0xFFu;
+            equal_group += (equal_total >> (8 * j)) & 0xFFu;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cell scores.  A quad of lanes owns one cache row; each lane holds eight
 // neighboring dimensions of every 32-wide step, read as one load.
 // ---------------------------------------------------------------------------
@@ -1926,6 +2178,167 @@ int32_t my_hip_nano_sparse_topk_f32(
         scores, n_allowed, fixed_n, out_indices, queries, score_stride, k
     );
     return static_cast<int32_t>(hipGetLastError());
+}
+
+// The multi-block top-k uses one device-resident scratch buffer.  The host
+// wrapper calls my_hip_nano_sparse_topk_multi_prepare at model load, before
+// any graph capture, so the top-k call itself never allocates or memsets.
+// Only that one compute stream uses the buffer.  A call on any other stream,
+// or a call before prepare, falls back to the single-block kernel so it cannot
+// race on shared scratch.
+static uint32_t* multi_scratch = nullptr;
+static hipStream_t multi_scratch_stream = nullptr;
+
+int32_t my_hip_nano_sparse_topk_multi_prepare(void* stream)
+{
+    if (multi_scratch != nullptr) {
+        return static_cast<int32_t>(hipSuccess);
+    }
+    const hipStream_t s = static_cast<hipStream_t>(stream);
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    hipError_t err = hipStreamIsCapturing(s, &capture);
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    if (capture != hipStreamCaptureStatusNone) {
+        return static_cast<int32_t>(hipErrorStreamCaptureUnsupported);
+    }
+    void* allocated = nullptr;
+    err = hipMalloc(
+        &allocated, static_cast<size_t>(kMultiScratchWords) * sizeof(uint32_t));
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    err = hipMemset(
+        allocated, 0, static_cast<size_t>(kMultiScratchWords) * sizeof(uint32_t));
+    if (err != hipSuccess) {
+        (void)hipFree(allocated);
+        return static_cast<int32_t>(err);
+    }
+    multi_scratch = static_cast<uint32_t*>(allocated);
+    multi_scratch_stream = s;
+    return static_cast<int32_t>(hipSuccess);
+}
+
+int32_t my_hip_nano_sparse_topk_multi_f32(
+    const float* scores,
+    const int32_t* n_allowed,
+    int32_t fixed_n,
+    uint32_t* out_indices,
+    int32_t queries,
+    int32_t score_stride,
+    int32_t k,
+    void* stream
+) {
+    if (queries <= 0 || k <= 0 || score_stride < k ||
+        score_stride > kRun * kMaxRuns) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (n_allowed == nullptr && (fixed_n < k || fixed_n > score_stride)) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (queries != 1 || n_allowed != nullptr || fixed_n <= k) {
+        return my_hip_nano_sparse_topk_f32(
+            scores, n_allowed, fixed_n, out_indices, queries, score_stride, k, stream);
+    }
+
+    if (multi_scratch == nullptr ||
+        static_cast<hipStream_t>(stream) != multi_scratch_stream) {
+        return my_hip_nano_sparse_topk_f32(
+            scores, n_allowed, fixed_n, out_indices, queries, score_stride, k, stream);
+    }
+
+    uint32_t* hist0 = multi_scratch;
+    uint32_t* hist1 = hist0 + kMultiHist0Bins;
+    uint32_t* hist2 = hist1 + kMultiHist1Bins;
+    uint32_t* control = multi_scratch + kMultiControlOffset;
+    uint32_t* run_above = multi_scratch + kMultiRunAboveOffset;
+    uint32_t* run_equal = multi_scratch + kMultiRunEqualOffset;
+
+    int32_t blocks = (fixed_n + 2047) / 2048;
+    if (blocks < 1) {
+        blocks = 1;
+    }
+    if (blocks > 256) {
+        blocks = 256;
+    }
+    const dim3 grid(static_cast<unsigned int>(blocks));
+    const dim3 block(kMultiBlock);
+    const hipStream_t s = static_cast<hipStream_t>(stream);
+
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_hist_kernel<21, 11>),
+        grid, block, 0, s,
+        scores, fixed_n, hist0, control
+    );
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_select_kernel<2048, 0, 0>),
+        dim3(1), block, 0, s,
+        hist0, control, static_cast<uint32_t>(k)
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_hist_kernel<10, 11>),
+        grid, block, 0, s,
+        scores, fixed_n, hist1, control
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_select_kernel<2048, 11, 1>),
+        dim3(1), block, 0, s,
+        hist1, control, 0u
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_hist_kernel<0, 10>),
+        grid, block, 0, s,
+        scores, fixed_n, hist2, control
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        (nano_sparse_topk_multi_select_kernel<1024, 10, 2>),
+        dim3(1), block, 0, s,
+        hist2, control, 0u
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        nano_sparse_topk_multi_count_kernel,
+        grid, block, 0, s,
+        scores, fixed_n, control, run_above, run_equal
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipLaunchKernelGGL(
+        nano_sparse_topk_multi_write_kernel,
+        grid, block, 0, s,
+        scores, out_indices, fixed_n, control, run_above, run_equal
+    );
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    return static_cast<int32_t>(hipSuccess);
 }
 
 // The full selection now scans each score five times whatever the context, so

@@ -3415,6 +3415,71 @@ pub fn nano_sparse_topk_f32(
     )
 }
 
+/// Allocate the multi-block top-k scratch once, before the first decode that
+/// can use it and outside any graph capture.  The buffer is bound to one
+/// stream; another stream falls back to the single-block kernel.
+pub fn nano_sparse_topk_multi_prepare(stream: Option<&GpuStream>) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_nano_sparse_topk_multi_prepare(stream_ptr(stream)) },
+        "nano_sparse_topk_multi_prepare",
+    )
+}
+
+/// Multi-block exact top-k for one query.  The HIP wrapper takes the
+/// single-block path when `queries != 1`, `n_allowed` is supplied,
+/// `fixed_n <= k`, the scratch is not prepared, or the stream differs from the
+/// one that prepared it.
+pub fn nano_sparse_topk_multi_f32(
+    scores: &DeviceBuf<f32>,
+    n_allowed: Option<&DeviceBuf<i32>>,
+    fixed_n: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    queries: usize,
+    score_stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if queries == 0
+        || score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || scores.len() < queries * score_stride
+        || out_indices.len() < queries * k
+    {
+        return Err(format!(
+            "nano_sparse_topk_multi_f32 buffer size mismatch (queries={queries}, stride={score_stride}, k={k})"
+        ));
+    }
+    if let Some(allowed) = n_allowed {
+        if allowed.len() < queries {
+            return Err("nano_sparse_topk_multi_f32 n_allowed is too short".into());
+        }
+    } else if fixed_n < k || fixed_n > score_stride {
+        return Err(format!(
+            "nano_sparse_topk_multi_f32 fixed_n {fixed_n} must be in [{k}, {score_stride}]"
+        ));
+    }
+    let allowed_ptr = match n_allowed {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_multi_f32(
+                scores.as_ptr(),
+                allowed_ptr,
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out_indices.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_multi_f32",
+    )
+}
+
 /// Exact top-k with the sampled lower-bound prefilter for long contexts.
 /// `candidate_keys` is a temporary buffer of `queries * candidate_capacity`
 /// 64-bit entries.  The FFI returns the final indices sorted by cell index.

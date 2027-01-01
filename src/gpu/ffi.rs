@@ -898,6 +898,19 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_topk_multi_prepare(stream: *mut c_void) -> i32;
+
+    pub fn my_hip_nano_sparse_topk_multi_f32(
+        scores: *const f32,
+        n_allowed: *const i32,
+        fixed_n: i32,
+        out_indices: *mut u32,
+        queries: i32,
+        score_stride: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_sparse_topk_prefilter_f32(
         scores: *const f32,
         n_allowed: *const i32,

@@ -29,6 +29,10 @@ pub const SPARSE_KV_CHUNK: usize = 4096;
 pub const SPARSE_KEY_DIM: usize = 256;
 pub const SPARSE_VALUE_DIM: usize = 256;
 pub const SPARSE_INDEXER_DIM: usize = 128;
+/// Below this many cells decode keeps the single-block top-k kernel: the
+/// multi-block setup (three histogram passes and three selects) is slower
+/// there.  The same threshold selects the entry point in `forward_all`.
+const MULTI_TOPK_MIN_CELLS: usize = 16_384;
 
 struct SparseVerifyIdx {
     /// Two halves used in turn.
@@ -875,6 +879,11 @@ impl NanoSparseModel {
                 cfg.indexer_top_k
             ));
         }
+        // The multi-block decode top-k uses one device scratch buffer on the
+        // compute stream.  Allocate and clear it here, at model load and
+        // before any graph capture, so the decode path itself never allocates
+        // or memsets.
+        gpu::nano_sparse_topk_multi_prepare(Some(stream))?;
         let gguf = &cpu.gguf;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -1270,17 +1279,35 @@ impl NanoSparseModel {
 
         nano_profile::span_begin("sparse_select", stream);
         if indexer_active {
-            // Rows of a verify batch with at most top_k cells get all of them.
-            gpu::nano_sparse_topk_f32(
-                scores.as_ref().ok_or("sparse top-k scores are missing")?,
-                n_allowed_ref,
-                fixed_n,
-                &mut selected,
-                t,
-                n_total,
-                top_k,
-                Some(stream),
-            )?;
+            // Decode is the only path that uses the multi-block scratch, and
+            // only above the crossover where its extra launches pay off.
+            // Prompt, verify and one-token MTP calls keep the single-block
+            // kernel.
+            let scores = scores.as_ref().ok_or("sparse top-k scores are missing")?;
+            if t == 1 && n_allowed_ref.is_none() && fixed_n >= MULTI_TOPK_MIN_CELLS {
+                gpu::nano_sparse_topk_multi_f32(
+                    scores,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            } else {
+                // Rows of a verify batch with at most top_k cells get all of them.
+                gpu::nano_sparse_topk_f32(
+                    scores,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            }
         } else if listed {
             gpu::nano_sparse_fill_dense_indices_u32(
                 n_allowed_ref,

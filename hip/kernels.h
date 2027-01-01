@@ -1110,6 +1110,26 @@ int32_t my_hip_nano_sparse_topk_f32(
     void*          stream
 );
 
+/// Allocate and zero the multi-block top-k scratch.  Call once before the
+/// first decode that can use it and outside any graph capture.  The scratch is
+/// bound to this stream; a later call on another stream falls back to the
+/// single-block kernel.
+int32_t my_hip_nano_sparse_topk_multi_prepare(void* stream);
+
+/// Multi-block exact top-k for one query.  It falls back to the single-block
+/// path when queries != 1, n_allowed != NULL, fixed_n <= k, the scratch was
+/// not prepared, or the call is on a different stream.
+int32_t my_hip_nano_sparse_topk_multi_f32(
+    const float*   scores,
+    const int32_t* n_allowed,
+    int32_t        fixed_n,
+    uint32_t*      out_indices,
+    int32_t        queries,
+    int32_t        score_stride,
+    int32_t        k,
+    void*          stream
+);
+
 /// Sampled lower-bound exact top-k for long contexts.  Candidate keys are
 /// temporary 64-bit slots of length queries * candidate_capacity.  The result
 /// is sorted by cell index.  candidate_counts may be NULL.
