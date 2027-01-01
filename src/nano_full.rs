@@ -286,6 +286,27 @@ pub struct NanoFullModel {
 
 /// Normalized reads that start layer `il`: the MoE shortcut, then the attention
 /// input.  After the last layer it is the output head.
+/// `SWIK_MTP_VERIFY_GPU_PROFILE=1`: run the `--gpu-profile` group spans over
+/// verify batches (after 8 warm-up batches).  Adds one sync per batch.
+fn verify_gpu_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWIK_MTP_VERIFY_GPU_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+fn verify_gpu_profile_begin() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if !verify_gpu_profile_on() {
+        return;
+    }
+    if SEEN.fetch_add(1, Ordering::Relaxed) == 8 {
+        nano_profile::enable();
+    }
+    nano_profile::begin_token();
+}
+
 pub(crate) fn layer_reads(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
     if il >= cfg.n_layer {
         return vec![NanoReadKind::Head];
@@ -1599,6 +1620,7 @@ impl NanoFullModel {
         }
         self.moe.start_pass()?;
         self.moe.mtp_profile_verify_begin(stream);
+        verify_gpu_profile_begin();
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
@@ -1857,6 +1879,9 @@ impl NanoFullModel {
             let (launch_s, wait) = (batch_start.elapsed().as_secs_f64(), Instant::now());
             stream.sync()?;
             moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
+            if verify_gpu_profile_on() {
+                nano_profile::end_token(stream);
+            }
             vrt.hidden.wait(stream)?;
             mtp_profile::host_tail_end(profile_tail);
             let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();

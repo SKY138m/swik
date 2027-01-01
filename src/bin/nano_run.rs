@@ -1267,6 +1267,17 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     }
     model.moe.set_answer_phase(true);
     let last_hidden = last_hidden.or_else(|| prompt_hidden.last());
+    if let Some(forced_path) = get_opt(args, "--teacher-force")? {
+        let out = get_opt(args, "--tf-logits-out")?
+            .ok_or("--teacher-force needs --tf-logits-out PATH")?;
+        let batch = parse_usize(args, "--tf-batch", 1)?;
+        if std::env::var("SWIK_DIAG_NO_MISS_COPY").is_ok_and(|v| !v.is_empty() && v != "0") {
+            return Err("--teacher-force cannot run with the SWIK_DIAG_NO_MISS_COPY timing diagnostic".into());
+        }
+        let count = parse_usize(args, "--tf-count", 0)?;
+        let reject = has_flag(args, "--tf-reject");
+        return teacher_force(&mut model, &forced_path, &out, batch, count, reject, &stream);
+    }
     let frees_before = swik::gpu::free_stats();
     let decode_stats_before = if hit_timeline || show_warehouse {
         Some(model.moe.warehouse_stats())
@@ -2170,6 +2181,100 @@ fn cmd_warehouse(args: &[String]) -> Result<(), String> {
     );
     print!("{}", wh.format_status());
     println!("{}", wh.format_stats());
+    Ok(())
+}
+
+/// Teacher forcing after the prompt: feed the `answer_tokens` of a saved
+/// tokens.json and write one SWIKLOG1 row per token (row i is the logits after
+/// token i).  `batch` 1 uses single-token decode; a larger batch uses verify
+/// batches that are committed whole, the path MTP rounds take.  With
+/// `reject`, each verify batch is the true token followed by `batch - 1` wrong
+/// drafts; only its first row is written and only the true token is committed,
+/// as in a round whose draft was rejected.
+#[allow(clippy::too_many_arguments)]
+fn teacher_force(
+    model: &mut NanoFullModel,
+    tokens_path: &str,
+    out: &str,
+    batch: usize,
+    count: usize,
+    reject: bool,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let text = fs::read_to_string(tokens_path)
+        .map_err(|e| format!("failed to read {tokens_path}: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{tokens_path}: {e}"))?;
+    let mut ids: Vec<u32> = json
+        .get("answer_tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{tokens_path}: missing answer_tokens"))?
+        .iter()
+        .map(|v| v.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or("invalid token id"))
+        .collect::<Result<_, _>>()?;
+    if count > 0 {
+        ids.truncate(count);
+    }
+    if ids.is_empty() || batch == 0 {
+        return Err("--teacher-force needs tokens and --tf-batch >= 1".into());
+    }
+    let n_vocab = model.cfg.n_vocab;
+    let mut f = BufWriter::with_capacity(
+        8 << 20,
+        fs::File::create(out).map_err(|e| format!("failed to create {out}: {e}"))?,
+    );
+    let io = |e: std::io::Error| format!("{out}: {e}");
+    f.write_all(b"SWIKLOG1").map_err(io)?;
+    for v in [1u32, ids.len() as u32, n_vocab as u32] {
+        f.write_all(&v.to_le_bytes()).map_err(io)?;
+    }
+    for &t in &ids {
+        f.write_all(&(t as i32).to_le_bytes()).map_err(io)?;
+    }
+    let mut write_row = |row: &[f32]| -> Result<(), String> {
+        if row.len() != n_vocab {
+            return Err(format!("logits row has {} values, expected {n_vocab}", row.len()));
+        }
+        // SAFETY: f32 has no padding; the file is little-endian like the host.
+        let bytes = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) };
+        f.write_all(bytes).map_err(io)
+    };
+    let started = Instant::now();
+    let mut at = 0usize;
+    while at < ids.len() {
+        if reject && batch > 1 {
+            // Wrong drafts: the true next token plus 1, 2, ... (mod vocab).
+            let truth = ids.get(at + 1).copied().unwrap_or(ids[at]) as usize;
+            let mut batch_ids = vec![ids[at]];
+            batch_ids.extend((1..batch).map(|k| ((truth + k) % n_vocab) as u32));
+            let mut plan = model.forward_verify(&batch_ids, stream)?;
+            write_row(&plan.logits[..n_vocab])?;
+            model.commit_verify(&mut plan, 1, stream)?;
+            at += 1;
+            continue;
+        }
+        let n = batch.min(ids.len() - at);
+        if n == 1 && batch == 1 {
+            let step = model.forward_token(ids[at], true, true, false, stream)?;
+            write_row(&step.logits.ok_or("teacher forcing produced no logits")?)?;
+        } else {
+            let mut plan = model.forward_verify(&ids[at..at + n], stream)?;
+            for row in plan.logits.chunks(n_vocab) {
+                write_row(row)?;
+            }
+            model.commit_verify(&mut plan, n, stream)?;
+        }
+        at += n;
+    }
+    drop(write_row);
+    f.flush().map_err(io)?;
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "[teacher-force] rows={} batch={batch} reject={reject} time={secs:.3}s ({:.1} tok/s) out={out}",
+        ids.len(),
+        ids.len() as f64 / secs.max(1e-9)
+    );
     Ok(())
 }
 

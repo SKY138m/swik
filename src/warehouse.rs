@@ -95,6 +95,19 @@ fn model_fingerprint(model_path: Option<&Path>, specs: &[ExpertSpec]) -> String 
     format!("{h:016x}")
 }
 
+/// `SWIK_DIAG_NO_MISS_COPY=1`: timing diagnostic that points every expert
+/// outside VRAM at a resident one in the GPU table.  Changes answers.
+fn no_miss_copy_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("SWIK_DIAG_NO_MISS_COPY").is_ok_and(|v| !v.is_empty() && v != "0");
+        if on {
+            eprintln!("[diag] SWIK_DIAG_NO_MISS_COPY: GPU passes read resident experts in place of misses; answers differ");
+        }
+        on
+    })
+}
+
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) / a * a
 }
@@ -3398,6 +3411,17 @@ impl ExpertWarehouse {
                 (None, None) => return Ok(false),
             };
             entries[at] = addr;
+        }
+        if no_miss_copy_diag() {
+            // Diagnostic only: every expert outside VRAM points at a VRAM slot
+            // of the same layer, so the GPU pass copies nothing.  Answers differ.
+            for row in entries.chunks_mut(self.gpu_table_row) {
+                if let Some(&vram) = row.iter().find(|&&a| a != 0 && a & 1 == 0) {
+                    for a in row.iter_mut().filter(|a| **a & 1 == 1) {
+                        *a = vram;
+                    }
+                }
+            }
         }
         Ok(true)
     }
