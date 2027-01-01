@@ -833,6 +833,7 @@ int main(int argc, char ** argv) {
         {"seed", params.sampling.seed},
         {"repeat_penalty", params.sampling.penalty_repeat},
     };
+    meta["prompt_token_ids"] = prompt_tokens;
     meta["generated_token_ids"] = generated_tokens;
     meta["replay"] = replay_mode;
     if (replay_mode) {

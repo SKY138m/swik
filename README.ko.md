@@ -1,5 +1,3 @@
-개발 중인 브랜치이고 안정 버전은 main입니다.
-
 <h1 align="center">swik</h1>
 
 <h3 align="center">라데온 한 장으로 30B 모델을 빠르게.</h3>
@@ -25,12 +23,12 @@
 
 | | 초당 토큰 |
 | --- | ---: |
-| **코드 쓰기** | **94** |
-| **영어 쓰기** | **78** |
-| **한국어 쓰기** | **55** |
+| **코드 쓰기** | **173** |
+| **영어 쓰기** | **142** |
+| **한국어 쓰기** | **141** |
 | **질문 읽기** | **2,150** |
 
-<sub>IQ3_XXS, DFlash-2 초안 모델 사용, greedy, 256토큰. 질문 읽기는 2,638토큰, 초안 모델 끔. [성능 메모](docs/speed.md)</sub>
+<sub>IQ3_XXS, DFlash-2 초안 모델 사용, greedy, 256토큰. 질문 읽기는 2,638토큰, 초안 모델 끔.</sub>
 
 ## 모델
 
@@ -127,7 +125,7 @@ RX 9070이 아닌 카드로 써 보셨다면 [어땠는지 알려 주세요](htt
 
 ## 문서
 
-[토큰 하나가 나오기까지](docs/flow.md) · [Glimmer 1.5 뜯어보기](docs/glimmer.md) · [성능 메모](docs/speed.md) · [실험 기록](docs/experiments.md) · [Windows](docs/windows.md) · [기여하기](CONTRIBUTING.md) · [보안](SECURITY.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
+[토큰 하나가 나오기까지](docs/flow.md) · [실험 기록](docs/experiments.md) · [Windows](docs/windows.md) · [기여하기](CONTRIBUTING.md) · [보안](SECURITY.md) · [버그 알리기](https://github.com/SKY138m/swik/issues)
 
 ## 감사
 

@@ -421,7 +421,7 @@ __global__ void __launch_bounds__(256) nano_moe_quantize_q8k_kernel(
     }
 }
 
-// Task 17 routed fusion: relu-square then Q8_K quantization in one launch.
+// Routed fusion: relu-square then Q8_K quantization in one launch.
 // One 256-thread block owns one 256-element Q8_K block.  The absolute-max
 // reduction breaks ties by lower index, matching the serial scan's choice of
 // the first maximum-abs element, so the Q8_K bytes are bitwise identical to
