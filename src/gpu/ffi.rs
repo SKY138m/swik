@@ -1144,6 +1144,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_set_kv_layout(k_scale: *mut u16, v_scale: *mut u16, fmt: i32, cap: i32);
     pub fn my_hip_kv_cache_write_batch_f32(
         k_in: *const f32,
         v_in: *const f32,

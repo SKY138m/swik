@@ -7,6 +7,7 @@
 // 3. `my_hip_sigmoid_head_gate_f32`: applies LFM3 per-head sigmoid gate in-place.
 
 #include "kernels.h"
+#include "kv_store.h"
 
 #include <float.h>
 #include <hip/hip_runtime.h>
@@ -151,6 +152,7 @@ __global__ void attention_batch_wave32_d128_kernel(
 // Fast Q4-tiled wave32 float4 prefill attention for head_dim == 128 + optional fused sigmoid gate.
 // Each wave32 processes 4 consecutive Q tokens for 1 head, loading K and V ONCE per k_pos
 // (4x K/V reuse in registers x 4 GQA heads in L1 = 16x K/V reuse) and using hardware exp2f.
+template <int FMT>
 __global__ __launch_bounds__(128) void attention_batch_q4_d128_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
@@ -161,7 +163,8 @@ __global__ __launch_bounds__(128) void attention_batch_q4_d128_kernel(
     int32_t                   m,
     int32_t                   n_heads,
     int32_t                   n_kv_heads,
-    int32_t                   swa_window
+    int32_t                   swa_window,
+    KvLayout                  kv
 ) {
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
@@ -213,10 +216,10 @@ __global__ __launch_bounds__(128) void attention_batch_q4_d128_kernel(
     }
 
     for (int k_pos = k_begin; k_pos <= k_end; ++k_pos) {
-        const size_t kv_off =
-            static_cast<size_t>(k_pos) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-        const float4 k4 = *reinterpret_cast<const float4*>(k_cache + kv_off);
-        const float4 v4 = *reinterpret_cast<const float4*>(v_cache + kv_off);
+        const size_t kv_off = static_cast<size_t>(swik_kv_slot(kv, k_pos)) * kv_stride
+            + static_cast<size_t>(kv_h) * 128 + lane * 4;
+        const float4 k4 = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
+        const float4 v4 = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
 
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -281,6 +284,7 @@ __device__ __forceinline__ float halfwave16_allreduce_sum(float v) {
     return v;
 }
 
+template <int FMT>
 __global__ __launch_bounds__(128, 2) void attention_batch_wmma_d128_gfx12_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
@@ -292,7 +296,8 @@ __global__ __launch_bounds__(128, 2) void attention_batch_wmma_d128_gfx12_kernel
     int32_t                   m,
     int32_t                   n_heads,
     int32_t                   n_kv_heads,
-    int32_t                   swa_window
+    int32_t                   swa_window,
+    KvLayout                  kv
 ) {
     const int32_t pos_start = d_pos ? *d_pos : pos_start_arg;
     const int h      = blockIdx.x;
@@ -379,18 +384,17 @@ __global__ __launch_bounds__(128, 2) void attention_batch_wmma_d128_gfx12_kernel
     for (int k_tile = k_begin; k_tile <= k_end; k_tile += 32) {
         const int kv_pos = k_tile + kv_row_t;
         if (kv_pos <= k_end) {
-            const size_t base = static_cast<size_t>(kv_pos) * kv_stride + static_cast<size_t>(kv_h) * 128 + kv_col_t;
-            const float* kp = k_cache + base;
-            const float* vp = v_cache + base;
+            const size_t base = static_cast<size_t>(swik_kv_slot(kv, kv_pos)) * kv_stride
+                + static_cast<size_t>(kv_h) * 128 + kv_col_t;
             #pragma unroll
             for (int c = 0; c < 32; c += 4) {
-                const float4 kf = *reinterpret_cast<const float4*>(kp + c);
+                const float4 kf = swik_kv_load4<FMT>(k_cache, kv.k_scale, base + c);
                 s_k[kv_row_t][kv_col_t + c + 0] = static_cast<_Float16>(kf.x);
                 s_k[kv_row_t][kv_col_t + c + 1] = static_cast<_Float16>(kf.y);
                 s_k[kv_row_t][kv_col_t + c + 2] = static_cast<_Float16>(kf.z);
                 s_k[kv_row_t][kv_col_t + c + 3] = static_cast<_Float16>(kf.w);
 
-                const float4 vf = *reinterpret_cast<const float4*>(vp + c);
+                const float4 vf = swik_kv_load4<FMT>(v_cache, kv.v_scale, base + c);
                 s_vt[kv_col_t + c + 0][kv_row_t] = static_cast<_Float16>(vf.x);
                 s_vt[kv_col_t + c + 1][kv_row_t] = static_cast<_Float16>(vf.y);
                 s_vt[kv_col_t + c + 2][kv_row_t] = static_cast<_Float16>(vf.z);
@@ -618,6 +622,8 @@ __device__ __forceinline__ int32_t attn_wave32_sum_i32(int32_t v) {
 }
 
 // Fused Glimmer Decode (M == 1) 4-wave Split-K attention + elementwise sigmoid gate -> Q8_1!
+extern "C++" {
+template <int FMT>
 __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_kernel(
     const float* __restrict__   q,
     const float* __restrict__   k_cache,
@@ -627,7 +633,8 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
     const int32_t* __restrict__ d_pos,
     int32_t                     n_heads,
     int32_t                     n_kv_heads,
-    int32_t                     swa_window
+    int32_t                     swa_window,
+    KvLayout                    kv
 ) {
     const int pos     = *d_pos;
     const int h       = blockIdx.x;
@@ -654,8 +661,8 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
 
     for (int k_pos = start_pos + wave_id; k_pos <= pos; k_pos += kDecodeSplitWaves) {
         const size_t kv_off =
-            static_cast<size_t>(k_pos) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-        const float4 k4 = *reinterpret_cast<const float4*>(k_cache + kv_off);
+            static_cast<size_t>(swik_kv_slot(kv, k_pos)) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+        const float4 k4 = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
         float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
         dot = wave32_allreduce_sum(dot);
 
@@ -664,7 +671,7 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
         const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
         const float p     = exp2f(score - m_new);
 
-        const float4 v4 = *reinterpret_cast<const float4*>(v_cache + kv_off);
+        const float4 v4 = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
         l_sum = l_sum * alpha + p;
         acc.x = fmaf(p, v4.x, acc.x * alpha);
         acc.y = fmaf(p, v4.y, acc.y * alpha);
@@ -736,6 +743,7 @@ __global__ __launch_bounds__(128) void glimmer_attention_decode_gate_q8_1_d128_k
         dst->s = d * static_cast<float>(qsum);
     }
 }
+} // extern "C++"
 
 __global__ void attention_step_f32_kernel(
     const float* __restrict__ q,
@@ -921,6 +929,32 @@ __global__ void sigmoid_head_gate_batch_f32_kernel(
     attn_out[static_cast<size_t>(tok) * q_dim + idx] *= g;
 }
 
+// `kv_cache_write_batch` for ring and quantized layouts: one wave32 per head.
+template <int FMT>
+__global__ __launch_bounds__(32) void kv_store_batch_kernel(
+    const float* __restrict__   k_in,
+    const float* __restrict__   v_in,
+    float* __restrict__         k_cache,
+    float* __restrict__         v_cache,
+    int32_t                     pos_start_arg,
+    const int32_t* __restrict__ d_pos, // nullable
+    int32_t                     m,
+    int32_t                     kv_dim,
+    KvLayout                    kv
+) {
+    const int lane = threadIdx.x;
+    const int h    = blockIdx.x;
+    const int t    = blockIdx.y;
+    if (t >= m || h * 128 >= kv_dim) {
+        return;
+    }
+    const int pos = (d_pos ? *d_pos : pos_start_arg) + t;
+    const size_t src = static_cast<size_t>(t) * kv_dim + h * 128 + lane * 4;
+    const size_t dst = static_cast<size_t>(swik_kv_slot(kv, pos)) * kv_dim + h * 128 + lane * 4;
+    swik_kv_store4<FMT>(k_cache, kv.k_scale, dst, *reinterpret_cast<const float4*>(k_in + src));
+    swik_kv_store4<FMT>(v_cache, kv.v_scale, dst, *reinterpret_cast<const float4*>(v_in + src));
+}
+
 } // namespace
 
 extern "C" {
@@ -1039,6 +1073,14 @@ int32_t my_hip_kv_cache_write_batch_f32(
     int32_t      kv_dim,
     void*        stream
 ) {
+    if (swik_kv_layout.fmt != SWIK_KV_F32 || swik_kv_layout.cap > 0) {
+        if (m <= 0 || kv_dim <= 0 || (kv_dim & 127) != 0) return static_cast<int32_t>(hipErrorInvalidValue);
+        SWIK_KV_LAUNCH(kv_store_batch_kernel,
+            dim3(kv_dim / 128, m), dim3(32), 0, static_cast<hipStream_t>(stream),
+            k_in, v_in, k_cache, v_cache, pos_start, nullptr, m, kv_dim, swik_kv_layout
+        );
+        return static_cast<int32_t>(hipGetLastError());
+    }
     if (pos_start < 0 || m <= 0 || kv_dim <= 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
@@ -1063,6 +1105,14 @@ int32_t my_hip_kv_cache_write_batch_dev_f32(
     int32_t        kv_dim,
     void*          stream
 ) {
+    if (swik_kv_layout.fmt != SWIK_KV_F32 || swik_kv_layout.cap > 0) {
+        if (m <= 0 || kv_dim <= 0 || (kv_dim & 127) != 0) return static_cast<int32_t>(hipErrorInvalidValue);
+        SWIK_KV_LAUNCH(kv_store_batch_kernel,
+            dim3(kv_dim / 128, m), dim3(32), 0, static_cast<hipStream_t>(stream),
+            k_in, v_in, k_cache, v_cache, 0, d_pos, m, kv_dim, swik_kv_layout
+        );
+        return static_cast<int32_t>(hipGetLastError());
+    }
     if (!d_pos || m <= 0 || kv_dim <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
     const dim3 block(256);
     const dim3 grid((kv_dim + 255) / 256, m);
@@ -1097,20 +1147,20 @@ int32_t my_hip_attention_batch_f32(
         if (m >= 16) {
             const dim3 block(128);
             const dim3 grid(n_heads, (m + 63) / 64);
-            hipLaunchKernelGGL(
-                attention_batch_wmma_d128_gfx12_kernel,
+            SWIK_KV_LAUNCH(attention_batch_wmma_d128_gfx12_kernel,
                 grid, block, 0, static_cast<hipStream_t>(stream),
-                q, k_cache, v_cache, nullptr, out, pos_start, nullptr, m, n_heads, n_kv_heads, swa_window
+                q, k_cache, v_cache, nullptr, out, pos_start, nullptr, m, n_heads, n_kv_heads, swa_window,
+                swik_kv_layout
             );
             return static_cast<int32_t>(hipGetLastError());
         }
 #endif
         const dim3 block(kAttnWavesPerBlock * 32);
         const dim3 grid((n_heads + kAttnWavesPerBlock - 1) / kAttnWavesPerBlock, (m + 3) / 4);
-        hipLaunchKernelGGL(
-            attention_batch_q4_d128_kernel,
+        SWIK_KV_LAUNCH(attention_batch_q4_d128_kernel,
             grid, block, 0, static_cast<hipStream_t>(stream),
-            q, k_cache, v_cache, nullptr, out, pos_start, m, n_heads, n_kv_heads, swa_window
+            q, k_cache, v_cache, nullptr, out, pos_start, m, n_heads, n_kv_heads, swa_window,
+            swik_kv_layout
         );
     } else {
         const dim3 grid(n_heads, m);
@@ -1259,11 +1309,10 @@ int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
     if (head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    hipLaunchKernelGGL(
-        glimmer_attention_decode_gate_q8_1_d128_kernel,
+    SWIK_KV_LAUNCH(glimmer_attention_decode_gate_q8_1_d128_kernel,
         dim3(n_heads), dim3(kDecodeSplitWaves * 32), 0, static_cast<hipStream_t>(stream),
         q, k_cache, v_cache, elem_gate, reinterpret_cast<AttnQ81Block*>(out_q8_1),
-        d_pos, n_heads, n_kv_heads, swa_window
+        d_pos, n_heads, n_kv_heads, swa_window, swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -1376,10 +1425,10 @@ int32_t my_hip_attention_batch_dev_f32(
     }
     const dim3 block(128);
     const dim3 grid(n_heads, (m + 63) / 64);
-    hipLaunchKernelGGL(
-        attention_batch_wmma_d128_gfx12_kernel,
+    SWIK_KV_LAUNCH(attention_batch_wmma_d128_gfx12_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
-        q, k_cache, v_cache, nullptr, out, 0, d_pos, m, n_heads, n_kv_heads, swa_window
+        q, k_cache, v_cache, nullptr, out, 0, d_pos, m, n_heads, n_kv_heads, swa_window,
+        swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -1390,6 +1439,8 @@ struct TreePath32 {
 
 // Tree-masked GQA FlashAttention (head_dim == 128, m <= 32, GQA-shared KV in LDS).
 // Each WG (256 threads = 8 waves) handles 8 Q-heads sharing the SAME kv_h, cutting KV bandwidth 8x!
+extern "C++" {
+template <int FMT>
 __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     const float* __restrict__   q,
     const float* __restrict__   k_cache,
@@ -1401,7 +1452,8 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     int32_t                     m,
     int32_t                     n_heads,
     int32_t                     n_kv_heads,
-    int32_t                     swa_window
+    int32_t                     swa_window,
+    KvLayout                    kv
 ) {
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5; // 0..7 -> 8 Q-heads sharing 1 KV head
@@ -1471,9 +1523,9 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
         for (int j = 0; j < KCHUNK; j += 8) {
             const int kp = base + j + wave_id;
             if (kp < pos_start) {
-                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
-                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+                const size_t kv_off = static_cast<size_t>(swik_kv_slot(kv, kp)) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
+                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
             }
         }
         process_chunk(n_valid);
@@ -1498,9 +1550,9 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
         }
         auto load_anc = [&](int slot, int kp) {
             if (kp >= 0) {
-                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
-                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+                const size_t kv_off = static_cast<size_t>(swik_kv_slot(kv, kp)) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
+                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
             }
         };
         load_anc(wave_id,      kp0);
@@ -1517,11 +1569,14 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
         };
     }
 }
+} // extern "C++"
 
 // Fused tree attention + sigmoid elementwise gate + blk256 INT8 quantization (head_dim == 128).
 // Each WG computes 8 consecutive Q-heads (1024 floats = exactly 4 blk256 blocks) for 1 token,
 // eliminating all intermediate attn_out DRAM traffic and the separate sigmoid_elem_gate_to_i8 launch!
 // 100% bit-exact with attention_tree_d128_kernel + sigmoid_elem_gate_to_i8_blk256_kernel.
+extern "C++" {
+template <int FMT>
 __global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
     const float* __restrict__   q,
     const float* __restrict__   k_cache,
@@ -1536,7 +1591,8 @@ __global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
     int32_t                     m,
     int32_t                     n_heads,
     int32_t                     n_kv_heads,
-    int32_t                     swa_window
+    int32_t                     swa_window,
+    KvLayout                    kv
 ) {
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5; // 0..7 -> 8 Q-heads sharing 1 KV head
@@ -1603,9 +1659,9 @@ __global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
         for (int j = 0; j < KCHUNK; j += 8) {
             const int kp = base + j + wave_id;
             if (kp < pos_start) {
-                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
-                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+                const size_t kv_off = static_cast<size_t>(swik_kv_slot(kv, kp)) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
+                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
             }
         }
         process_chunk(n_valid);
@@ -1629,9 +1685,9 @@ __global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
         }
         auto load_anc = [&](int slot, int kp) {
             if (kp >= 0) {
-                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
-                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+                const size_t kv_off = static_cast<size_t>(swik_kv_slot(kv, kp)) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = swik_kv_load4<FMT>(k_cache, kv.k_scale, kv_off);
+                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = swik_kv_load4<FMT>(v_cache, kv.v_scale, kv_off);
             }
         };
         load_anc(wave_id,      kp0);
@@ -1697,6 +1753,7 @@ __global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
         }
     }
 }
+} // extern "C++"
 
 __global__ __launch_bounds__(256) void compact_kv_rows_f32_kernel(
     float* __restrict__ k_cache,
@@ -1715,6 +1772,35 @@ __global__ __launch_bounds__(256) void compact_kv_rows_f32_kernel(
             const size_t src_off = static_cast<size_t>(pos_start + src) * kv_dim + i;
             k_cache[dst_off] = k_cache[src_off];
             v_cache[dst_off] = v_cache[src_off];
+        }
+    }
+}
+
+// Move accepted-path rows of a ring or quantized cache without requantizing.
+__global__ __launch_bounds__(256) void compact_kv_layout_kernel(
+    uint32_t* __restrict__ k_cache,
+    uint32_t* __restrict__ v_cache,
+    int32_t                pos_start,
+    TreePath32             path,
+    int32_t                n_keep,
+    int32_t                kv_dim,
+    int32_t                words, // 32-bit data words per row
+    KvLayout               kv
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int scales = (kv.fmt == SWIK_KV_F32) ? 0 : kv_dim / 32;
+    for (int k = 1; k < n_keep; ++k) {
+        const int src = path.idx[k];
+        if (src == k) continue;
+        const size_t d = static_cast<size_t>(swik_kv_slot(kv, pos_start + k));
+        const size_t s = static_cast<size_t>(swik_kv_slot(kv, pos_start + src));
+        if (i < words) {
+            k_cache[d * words + i] = k_cache[s * words + i];
+            v_cache[d * words + i] = v_cache[s * words + i];
+        }
+        if (i < scales) {
+            kv.k_scale[d * scales + i] = kv.k_scale[s * scales + i];
+            kv.v_scale[d * scales + i] = kv.v_scale[s * scales + i];
         }
     }
 }
@@ -1755,10 +1841,10 @@ int32_t my_hip_attention_tree_dev_f32(
     }
     const dim3 block(256);
     const dim3 grid((n_heads + 7) / 8, m);
-    hipLaunchKernelGGL(
-        attention_tree_d128_kernel,
+    SWIK_KV_LAUNCH(attention_tree_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
-        q, k_cache, v_cache, out, d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window
+        q, k_cache, v_cache, out, d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window,
+        swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -1786,11 +1872,11 @@ int32_t my_hip_attention_tree_sig_gate_i8_dev_f32(
     }
     const dim3 block(256);
     const dim3 grid((n_heads + 7) / 8, m);
-    hipLaunchKernelGGL(
-        attention_tree_sig_gate_i8_d128_kernel,
+    SWIK_KV_LAUNCH(attention_tree_sig_gate_i8_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q, k_cache, v_cache, elem_gate, out_i8, out_scales, out_sum16,
-        d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window
+        d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window,
+        swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -1807,6 +1893,17 @@ int32_t my_hip_compact_kv_rows_f32(
     if (!host_src_idx || n_keep <= 1 || n_keep > 32 || kv_dim <= 0) return static_cast<int32_t>(hipSuccess);
     TreePath32 p = {};
     for (int k = 0; k < n_keep; ++k) p.idx[k] = host_src_idx[k];
+    if (swik_kv_layout.fmt != SWIK_KV_F32 || swik_kv_layout.cap > 0) {
+        const int words = swik_kv_layout.fmt == SWIK_KV_Q4 ? kv_dim / 8
+            : (swik_kv_layout.fmt == SWIK_KV_Q8 ? kv_dim / 4 : kv_dim);
+        hipLaunchKernelGGL(
+            compact_kv_layout_kernel,
+            dim3((words + 255) / 256), dim3(256), 0, static_cast<hipStream_t>(stream),
+            reinterpret_cast<uint32_t*>(k_cache), reinterpret_cast<uint32_t*>(v_cache),
+            pos_start, p, n_keep, kv_dim, words, swik_kv_layout
+        );
+        return static_cast<int32_t>(hipGetLastError());
+    }
     hipLaunchKernelGGL(
         compact_kv_rows_f32_kernel,
         dim3((kv_dim + 255) / 256), dim3(256), 0, static_cast<hipStream_t>(stream),

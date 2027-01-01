@@ -7,6 +7,7 @@
 //   - Channels [n_dims, head_dim) are left untouched.
 
 #include "kernels.h"
+#include "kv_store.h"
 
 #include <hip/hip_runtime.h>
 #include <math.h>
@@ -235,6 +236,7 @@ __global__ __launch_bounds__(128) void qkvg_post_d128_kernel(
 // Fused Glimmer verify QK-Norm + optional SWA interleaved RoPE + KV cache write (head_dim == 128).
 // Replaces 5 launches/layer (q_norm, k_norm, rope_q, rope_k, kv_write) with 1 launch.
 // Exact same wave32 float4 RMSNorm and interleaved (2*i, 2*i+1) RoPE recurrence.
+template <int FMT>
 __global__ __launch_bounds__(128) void glimmer_verify_qk_norm_rope_kv_tree_d128_kernel(
     float* __restrict__         q,
     const float* __restrict__   k_in,
@@ -250,7 +252,8 @@ __global__ __launch_bounds__(128) void glimmer_verify_qk_norm_rope_kv_tree_d128_
     int32_t                     n_kv_heads,
     int32_t                     is_swa,
     float                       freq_base,
-    float                       eps
+    float                       eps,
+    KvLayout                    kv
 ) {
     const int lane    = threadIdx.x & 31;
     const int wave_id = threadIdx.x >> 5;
@@ -266,8 +269,8 @@ __global__ __launch_bounds__(128) void glimmer_verify_qk_norm_rope_kv_tree_d128_
     if (slot >= n_heads + n_kv_heads) {
         const int kh = slot - (n_heads + n_kv_heads);
         const size_t src_off = (static_cast<size_t>(tok) * n_kv_heads + kh) * 128 + lane * 4;
-        const size_t dst_off = static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(kh) * 128 + lane * 4;
-        *reinterpret_cast<float4*>(v_cache + dst_off) = *reinterpret_cast<const float4*>(v_in + src_off);
+        const size_t dst_off = static_cast<size_t>(swik_kv_slot(kv, pos_start + tok)) * kv_dim + static_cast<size_t>(kh) * 128 + lane * 4;
+        swik_kv_store4<FMT>(v_cache, kv.v_scale, dst_off, *reinterpret_cast<const float4*>(v_in + src_off));
         return;
     }
 
@@ -313,8 +316,8 @@ __global__ __launch_bounds__(128) void glimmer_verify_qk_norm_rope_kv_tree_d128_
     if (is_q) {
         *reinterpret_cast<float4*>(q + in_off) = ov;
     } else {
-        const size_t dst_off = static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(h) * 128 + lane * 4;
-        *reinterpret_cast<float4*>(k_cache + dst_off) = ov;
+        const size_t dst_off = static_cast<size_t>(swik_kv_slot(kv, pos_start + tok)) * kv_dim + static_cast<size_t>(h) * 128 + lane * 4;
+        swik_kv_store4<FMT>(k_cache, kv.k_scale, dst_off, ov);
     }
 }
 
@@ -616,11 +619,10 @@ int32_t my_hip_glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
     const int total_slots = n_heads + 2 * n_kv_heads;
     const dim3 block(128);
     const dim3 grid((total_slots + 3) / 4, m);
-    hipLaunchKernelGGL(
-        glimmer_verify_qk_norm_rope_kv_tree_d128_kernel,
+    SWIK_KV_LAUNCH(glimmer_verify_qk_norm_rope_kv_tree_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q, k_in, v_in, q_norm, k_norm, k_cache, v_cache,
-        d_pos, d_depths, m, n_heads, n_kv_heads, is_swa, freq_base, eps
+        d_pos, d_depths, m, n_heads, n_kv_heads, is_swa, freq_base, eps, swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }

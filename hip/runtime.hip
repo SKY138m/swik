@@ -1,10 +1,17 @@
 // Thin C-ABI wrapper around HIP runtime APIs for Rust FFI.
 #include "kernels.h"
+#include "kv_store.h"
 
 #include <hip/hip_runtime.h>
 #include <string.h>
 
+thread_local KvLayout swik_kv_layout = {nullptr, nullptr, SWIK_KV_F32, 0};
+
 extern "C" {
+
+void my_hip_set_kv_layout(uint16_t* k_scale, uint16_t* v_scale, int32_t fmt, int32_t cap) {
+    swik_kv_layout = {k_scale, v_scale, fmt, cap};
+}
 
 const char* my_hip_error_string(int32_t err) {
     return hipGetErrorString(static_cast<hipError_t>(err));

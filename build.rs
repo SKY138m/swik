@@ -32,6 +32,7 @@ fn build_hip() {
         "hip/probe.hip",
     ];
     println!("cargo:rerun-if-changed=hip/kernels.h");
+    println!("cargo:rerun-if-changed=hip/kv_store.h");
     println!("cargo:rerun-if-changed=hip/quant_tables.h");
     println!("cargo:rerun-if-env-changed=HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");

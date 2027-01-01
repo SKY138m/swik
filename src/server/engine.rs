@@ -13,11 +13,62 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sampling::SamplingParams;
+use crate::server::glimmer_parser::GlimmerOutputParser;
+use crate::server::glimmer_template::render_glimmer_chat;
 use crate::server::parser::{MalformedToolCall, NanoOutputParser, ParsedDelta, ParsedToolCall};
 use crate::server::template::{
     render_nano_chat, ChatMessage, ReasoningEffort, RenderOptions, ResponseFormat, ToolChoice,
     ToolDefinition,
 };
+
+/// Which chat template and output format the loaded model uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Nano,
+    Glimmer,
+}
+
+impl Dialect {
+    fn render(self, messages: &[ChatMessage], opts: &RenderOptions) -> Result<String, String> {
+        match self {
+            Self::Nano => render_nano_chat(messages, opts),
+            Self::Glimmer => render_glimmer_chat(messages, opts),
+        }
+    }
+}
+
+enum OutputParser {
+    Nano(NanoOutputParser),
+    Glimmer(GlimmerOutputParser),
+}
+
+macro_rules! each_parser {
+    ($self:expr, $p:ident => $e:expr) => {
+        match $self {
+            OutputParser::Nano($p) => $e,
+            OutputParser::Glimmer($p) => $e,
+        }
+    };
+}
+
+impl OutputParser {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<ParsedDelta> {
+        each_parser!(self, p => p.push_bytes(bytes))
+    }
+    fn finish(&mut self) -> Vec<ParsedDelta> {
+        each_parser!(self, p => p.finish())
+    }
+    fn stopped(&self) -> bool {
+        each_parser!(self, p => p.stop_matched().is_some())
+    }
+    fn tool_calls(&self) -> &[ParsedToolCall] {
+        each_parser!(self, p => p.tool_calls())
+    }
+    fn malformed_tool_calls(&self) -> &[MalformedToolCall] {
+        each_parser!(self, p => p.malformed_tool_calls())
+    }
+}
 
 /// Static metadata describing the loaded model served by a [`ChatBackend`].
 #[derive(Clone, Debug)]
@@ -27,6 +78,7 @@ pub struct ModelInfo {
     pub created: u64,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
+    pub dialect: Dialect,
 }
 
 impl ModelInfo {
@@ -64,6 +116,10 @@ pub struct BackendStats {
     pub stopped_on_eos: bool,
     pub stopped_on_cancel: bool,
     pub stopped_on_callback: bool,
+    /// Prompt tokens taken from the KV cache instead of being read again.
+    pub cached_tokens: usize,
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 /// Abstraction over a real GPU model (`NanoFullModel`) or a CPU-only fake model.
@@ -234,7 +290,7 @@ impl EngineHandle {
             response_format: req.response_format.clone(),
             include_bos: false,
         };
-        let _ = render_nano_chat(&req.messages, &render_opts)?;
+        let _ = self.shared.info.dialect.render(&req.messages, &render_opts)?;
 
         let seq = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("chatcmpl-swik-{seq}");
@@ -419,7 +475,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
         response_format: job.req.response_format.clone(),
         include_bos: false,
     };
-    let rendered = match render_nano_chat(&job.req.messages, &render_opts) {
+    let rendered = match info.dialect.render(&job.req.messages, &render_opts) {
         Ok(s) => s,
         Err(e) => {
             let _ = job.tx.send(GenerationEvent::Error(e));
@@ -464,7 +520,14 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
         .next()
         .unwrap_or("0")
         .to_string();
-    let mut parser = NanoOutputParser::new(call_prefix, job.req.stop.clone());
+    let mut parser = match info.dialect {
+        Dialect::Nano => OutputParser::Nano(NanoOutputParser::new(call_prefix, job.req.stop.clone())),
+        Dialect::Glimmer => OutputParser::Glimmer(GlimmerOutputParser::new(
+            call_prefix,
+            job.req.stop.clone(),
+            job.req.tools.clone(),
+        )),
+    };
     let mut full_content = String::new();
     let mut full_reasoning = String::new();
     let mut receiver_closed = false;
@@ -488,7 +551,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
                 return Ok(BackendStepControl::Stop);
             }
         }
-        if parser.stop_matched().is_some() {
+        if parser.stopped() {
             return Ok(BackendStepControl::Stop);
         }
         Ok(BackendStepControl::Continue)
@@ -521,7 +584,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
         FinishReason::Cancelled
     } else if !parser.tool_calls().is_empty() {
         FinishReason::ToolCalls
-    } else if stats.stopped_on_eos || parser.stop_matched().is_some() {
+    } else if stats.stopped_on_eos || parser.stopped() {
         FinishReason::Stop
     } else if stats.completion_tokens >= max_tokens && max_tokens > 0 {
         FinishReason::Length
@@ -538,7 +601,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
         prompt_n: stats.prompt_tokens,
         prompt_ms: stats.prompt_secs * 1e3,
         prompt_per_second: if stats.prompt_secs > 0.0 {
-            stats.prompt_tokens as f64 / stats.prompt_secs
+            (stats.prompt_tokens - stats.cached_tokens) as f64 / stats.prompt_secs
         } else {
             0.0
         },
@@ -550,6 +613,26 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: QueuedJob) 
             0.0
         },
     };
+
+    let draft = if stats.drafted > 0 {
+        format!(" | draft {}/{} accepted", stats.accepted, stats.drafted)
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "[swik serve] {} | prompt {} tok ({} cached, {} new) {:.2}s {:.1} tok/s | gen {} tok {:.2}s {:.2} tok/s{} | {}",
+        job.request_id,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.prompt_tokens - stats.cached_tokens,
+        stats.prompt_secs,
+        timings.prompt_per_second,
+        stats.completion_tokens,
+        stats.decode_secs,
+        timings.predicted_per_second,
+        draft,
+        if cancelled || receiver_closed { "cancelled" } else { finish_reason.as_openai_str() }
+    );
 
     let _ = job.tx.send(GenerationEvent::Done(GenerationSummary {
         content: full_content,

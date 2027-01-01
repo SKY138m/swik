@@ -17,6 +17,7 @@
 //        (zero 256-float local array spill; exact F32 activations).
 
 #include "kernels.h"
+#include "kv_store.h"
 #include "quant_tables.h"
 
 #include <hip/hip_fp16.h>
@@ -2130,6 +2131,8 @@ __global__ __launch_bounds__(128) void matmul_quant_q8_1_kv_q8_0_kernel(
     }
 }
 
+extern "C++" {
+template <int FMT>
 __global__ __launch_bounds__(64) void glimmer_qk_norm_rope_kv_dev_kernel(
     float* __restrict__       q,
     const float* __restrict__ k_in,
@@ -2144,7 +2147,8 @@ __global__ __launch_bounds__(64) void glimmer_qk_norm_rope_kv_dev_kernel(
     int32_t                   head_dim,
     int32_t                   is_swa,
     float                     freq_base,
-    float                     eps
+    float                     eps,
+    KvLayout                  kv
 ) {
     const int tid = threadIdx.x; // 0 .. head_dim/2 - 1 (64 threads for head_dim=128)
     const int lane = tid & 31;
@@ -2194,16 +2198,28 @@ __global__ __launch_bounds__(64) void glimmer_qk_norm_rope_kv_dev_kernel(
         q[off + i0] = x0;
         q[off + i1] = x1;
     } else {
+        // The store helper wants 32 lanes of 4 elements, so stage the row: wave
+        // 0 writes K, wave 1 writes V.
         const int kh = h - n_heads;
         const int kv_dim = n_kv_heads * head_dim;
-        const int dst_off = pos * kv_dim + kh * head_dim;
-        const int src_off = kh * head_dim;
-        k_cache[dst_off + i0] = x0;
-        k_cache[dst_off + i1] = x1;
-        v_cache[dst_off + i0] = v_in[src_off + i0];
-        v_cache[dst_off + i1] = v_in[src_off + i1];
+        __shared__ float s_k[128];
+        __shared__ float s_v[128];
+        s_k[i0] = x0;
+        s_k[i1] = x1;
+        s_v[i0] = v_in[kh * head_dim + i0];
+        s_v[i1] = v_in[kh * head_dim + i1];
+        LDS_BARRIER();
+        const size_t dst = static_cast<size_t>(swik_kv_slot(kv, pos)) * kv_dim + kh * head_dim + lane * 4;
+        const float* src = (wave_id == 0 ? s_k : s_v) + lane * 4;
+        const float4 row = {src[0], src[1], src[2], src[3]};
+        if (wave_id == 0) {
+            swik_kv_store4<FMT>(k_cache, kv.k_scale, dst, row);
+        } else {
+            swik_kv_store4<FMT>(v_cache, kv.v_scale, dst, row);
+        }
     }
 }
+} // extern "C++"
 
 int32_t my_hip_post_norm_add_rms_norm_eps_q8_1_f32(
     float*       x,
@@ -2306,11 +2322,11 @@ int32_t my_hip_glimmer_qk_norm_rope_kv_dev_f32(
     void*          stream
 ) {
     if (head_dim != 128) return static_cast<int32_t>(hipErrorInvalidValue);
-    hipLaunchKernelGGL(
-        glimmer_qk_norm_rope_kv_dev_kernel,
+    if (head_dim != 128) return static_cast<int32_t>(hipErrorInvalidValue);
+    SWIK_KV_LAUNCH(glimmer_qk_norm_rope_kv_dev_kernel,
         dim3(n_heads + n_kv_heads), dim3(64), 0, static_cast<hipStream_t>(stream),
         q, k_in, v_in, q_norm, k_norm, k_cache, v_cache, d_pos,
-        n_heads, n_kv_heads, head_dim, is_swa, freq_base, eps
+        n_heads, n_kv_heads, head_dim, is_swa, freq_base, eps, swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
