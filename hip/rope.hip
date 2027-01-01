@@ -232,6 +232,166 @@ __global__ __launch_bounds__(128) void qkvg_post_d128_kernel(
     }
 }
 
+// Fused Glimmer verify QK-Norm + optional SWA interleaved RoPE + KV cache write (head_dim == 128).
+// Replaces 5 launches/layer (q_norm, k_norm, rope_q, rope_k, kv_write) with 1 launch.
+// Exact same wave32 float4 RMSNorm and interleaved (2*i, 2*i+1) RoPE recurrence.
+__global__ __launch_bounds__(128) void glimmer_verify_qk_norm_rope_kv_tree_d128_kernel(
+    float* __restrict__         q,
+    const float* __restrict__   k_in,
+    const float* __restrict__   v_in,
+    const float* __restrict__   q_norm,
+    const float* __restrict__   k_norm,
+    float* __restrict__         k_cache,
+    float* __restrict__         v_cache,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_depths,
+    int32_t                     m,
+    int32_t                     n_heads,
+    int32_t                     n_kv_heads,
+    int32_t                     is_swa,
+    float                       freq_base,
+    float                       eps
+) {
+    const int lane    = threadIdx.x & 31;
+    const int wave_id = threadIdx.x >> 5;
+    const int slot    = blockIdx.x * 4 + wave_id;
+    const int tok     = blockIdx.y;
+    const int total_slots = n_heads + 2 * n_kv_heads;
+    if (slot >= total_slots || tok >= m) return;
+
+    const int pos_start = *d_pos;
+    const int kv_dim    = n_kv_heads * 128;
+
+    // V head slot: direct float4 copy into v_cache[pos_start + tok]
+    if (slot >= n_heads + n_kv_heads) {
+        const int kh = slot - (n_heads + n_kv_heads);
+        const size_t src_off = (static_cast<size_t>(tok) * n_kv_heads + kh) * 128 + lane * 4;
+        const size_t dst_off = static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(kh) * 128 + lane * 4;
+        *reinterpret_cast<float4*>(v_cache + dst_off) = *reinterpret_cast<const float4*>(v_in + src_off);
+        return;
+    }
+
+    const bool is_q = (slot < n_heads);
+    const int h     = is_q ? slot : (slot - n_heads);
+    const size_t in_off = is_q
+        ? ((static_cast<size_t>(tok) * n_heads + h) * 128 + lane * 4)
+        : ((static_cast<size_t>(tok) * n_kv_heads + h) * 128 + lane * 4);
+    const float4 xv = *reinterpret_cast<const float4*>((is_q ? q : k_in) + in_off);
+    const float4 wv = *reinterpret_cast<const float4*>((is_q ? q_norm : k_norm) + lane * 4);
+
+    float ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w)));
+    ss = wave32_allreduce_sum_rope(ss);
+    const float inv_rms = 1.0f / sqrtf(ss * (1.0f / 128.0f) + eps);
+    float4 ov = {
+        xv.x * inv_rms * wv.x,
+        xv.y * inv_rms * wv.y,
+        xv.z * inv_rms * wv.z,
+        xv.w * inv_rms * wv.w
+    };
+
+    if (is_swa) {
+        const int tok_off = d_depths ? d_depths[tok] : tok;
+        const float pos   = static_cast<float>(pos_start + tok_off);
+        const float theta_scale = powf(freq_base, -2.0f / 128.0f);
+        float theta0 = pos;
+        const int i0 = lane * 2;
+        for (int k = 0; k < i0; ++k) {
+            theta0 *= theta_scale;
+        }
+        const float theta1 = theta0 * theta_scale;
+        float s0, c0, s1, c1;
+        sincosf(theta0, &s0, &c0);
+        sincosf(theta1, &s1, &c1);
+        ov = float4{
+            ov.x * c0 - ov.y * s0,
+            ov.x * s0 + ov.y * c0,
+            ov.z * c1 - ov.w * s1,
+            ov.z * s1 + ov.w * c1
+        };
+    }
+
+    if (is_q) {
+        *reinterpret_cast<float4*>(q + in_off) = ov;
+    } else {
+        const size_t dst_off = static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(h) * 128 + lane * 4;
+        *reinterpret_cast<float4*>(k_cache + dst_off) = ov;
+    }
+}
+
+// Fused DFlash QK-Norm + NeoX RoPE + KV-cache write (head_dim == 128).
+// When q == nullptr, only processes K-Norm + NeoX RoPE + K/V cache write (for ingest_taps).
+__global__ __launch_bounds__(128) void dflash_qk_norm_rope_kv_d128_kernel(
+    float* __restrict__         q,       // nullable (if null, K+V only)
+    const float* __restrict__   k_in,
+    const float* __restrict__   v_in,
+    const float* __restrict__   q_norm,  // nullable when q == nullptr
+    const float* __restrict__   k_norm,
+    float* __restrict__         k_cache,
+    float* __restrict__         v_cache,
+    const int32_t* __restrict__ d_pos,
+    int32_t                     m,
+    int32_t                     n_heads, // 0 when q == nullptr
+    int32_t                     n_kv_heads,
+    float                       freq_base,
+    float                       eps
+) {
+    const int lane    = threadIdx.x & 31;
+    const int wave_id = threadIdx.x >> 5;
+    const int slot    = blockIdx.x * 4 + wave_id;
+    const int tok     = blockIdx.y;
+    const int total_slots = n_heads + 2 * n_kv_heads;
+    if (slot >= total_slots || tok >= m) return;
+
+    const int pos_start = *d_pos;
+    const int kv_dim    = n_kv_heads * 128;
+
+    // V head slot
+    if (slot >= n_heads + n_kv_heads) {
+        const int kh = slot - (n_heads + n_kv_heads);
+        const size_t src_off = (static_cast<size_t>(tok) * n_kv_heads + kh) * 128 + lane * 4;
+        const size_t dst_off = static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(kh) * 128 + lane * 4;
+        *reinterpret_cast<float4*>(v_cache + dst_off) = *reinterpret_cast<const float4*>(v_in + src_off);
+        return;
+    }
+
+    // Q or K head slot: RMSNorm + NeoX RoPE (pairs (lane, lane+64) and (lane+32, lane+96))
+    const bool is_q = (slot < n_heads);
+    const int h     = is_q ? slot : (slot - n_heads);
+    const float* src = is_q
+        ? (q + (static_cast<size_t>(tok) * n_heads + h) * 128)
+        : (k_in + (static_cast<size_t>(tok) * n_kv_heads + h) * 128);
+    const float* nw = is_q ? q_norm : k_norm;
+    float* dst = is_q
+        ? (q + (static_cast<size_t>(tok) * n_heads + h) * 128)
+        : (k_cache + static_cast<size_t>(pos_start + tok) * kv_dim + static_cast<size_t>(h) * 128);
+
+    float v0 = src[lane];
+    float v1 = src[lane + 32];
+    float v2 = src[lane + 64];
+    float v3 = src[lane + 96];
+
+    float ss = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+    ss = wave32_allreduce_sum_rope(ss);
+    const float inv_rms = 1.0f / sqrtf(ss * (1.0f / 128.0f) + eps);
+
+    v0 *= inv_rms * nw[lane];
+    v1 *= inv_rms * nw[lane + 32];
+    v2 *= inv_rms * nw[lane + 64];
+    v3 *= inv_rms * nw[lane + 96];
+
+    const float pos = static_cast<float>(pos_start + tok);
+    const float theta0 = pos * powf(freq_base, -2.0f * static_cast<float>(lane) / 128.0f);
+    const float theta1 = pos * powf(freq_base, -2.0f * static_cast<float>(lane + 32) / 128.0f);
+    float s0, c0, s1, c1;
+    sincosf(theta0, &s0, &c0);
+    sincosf(theta1, &s1, &c1);
+
+    dst[lane]      = v0 * c0 - v2 * s0;
+    dst[lane + 64] = v0 * s0 + v2 * c0;
+    dst[lane + 32] = v1 * c1 - v3 * s1;
+    dst[lane + 96] = v1 * s1 + v3 * c1;
+}
+
 } // namespace
 
 extern "C" {
@@ -427,6 +587,73 @@ int32_t my_hip_qkvg_post_dev_f32(
         qkvg, q_norm, k_norm, freq_factors,
         q_out, k_cache, v_cache, gate_out,
         1, 0, d_pos, n_heads, n_kv_heads, n_dims, freq_base, eps
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+    float*         q,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        is_swa,
+    float          freq_base,
+    float          eps,
+    void*          stream
+) {
+    if (!d_pos || m <= 0 || head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const int total_slots = n_heads + 2 * n_kv_heads;
+    const dim3 block(128);
+    const dim3 grid((total_slots + 3) / 4, m);
+    hipLaunchKernelGGL(
+        glimmer_verify_qk_norm_rope_kv_tree_d128_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q, k_in, v_in, q_norm, k_norm, k_cache, v_cache,
+        d_pos, d_depths, m, n_heads, n_kv_heads, is_swa, freq_base, eps
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_dflash_qk_norm_rope_kv_dev_f32(
+    float*         q,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    float          freq_base,
+    float          eps,
+    void*          stream
+) {
+    if (!d_pos || m <= 0 || head_dim != 128 || n_kv_heads <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const int eff_q = (q != nullptr) ? n_heads : 0;
+    const int total_slots = eff_q + 2 * n_kv_heads;
+    const dim3 block(128);
+    const dim3 grid((total_slots + 3) / 4, m);
+    hipLaunchKernelGGL(
+        dflash_qk_norm_rope_kv_d128_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q, k_in, v_in, q_norm, k_norm, k_cache, v_cache,
+        d_pos, m, eff_q, n_kv_heads, freq_base, eps
     );
     return static_cast<int32_t>(hipGetLastError());
 }

@@ -90,7 +90,7 @@ impl DraftTree {
             tokens.push(t);
             parents.push(i as i32);
             depths.push(idx as i32);
-            masks.push(masks[i] | (1i32 << idx));
+            masks.push(masks[i] | ((1u32 << idx) as i32));
         }
         Self { tokens, parents, depths, masks }
     }
@@ -299,7 +299,7 @@ pub fn spec_decode<M: Model, D: Drafter<M>>(
 
     while generated.len() < max_tokens {
         let rem = max_tokens - generated.len();
-        let max_d = rem.saturating_sub(1).min(draft_k).min(15);
+        let max_d = rem.saturating_sub(1).min(draft_k).min(31);
         if max_d == 0 {
             // No room for drafts.  Verify the root alone, exactly like the old
             // loops; no commit is needed because generation ends here.

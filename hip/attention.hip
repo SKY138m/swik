@@ -1269,7 +1269,8 @@ int32_t my_hip_glimmer_attention_step_gate_q8_1_dev_f32(
 }
 
 // Non-causal DFlash-2 GQA attention (head_dim == 128, attends over [start_pos .. kv_len - 1]).
-__global__ __launch_bounds__(128) void attention_dflash_d128_kernel(
+// 8 waves/WG (256 threads) share KCHUNK=32 KV positions in LDS across 4 Q-heads x 2 tokens (8x less KV DRAM reads!).
+__global__ __launch_bounds__(256) void attention_dflash_d128_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
     const float* __restrict__ v_cache,
@@ -1283,13 +1284,18 @@ __global__ __launch_bounds__(128) void attention_dflash_d128_kernel(
 ) {
     const int kv_len  = d_pos ? (*d_pos + m) : kv_len_arg;
     const int lane    = threadIdx.x & 31;
-    const int wave_id = threadIdx.x >> 5;
-    const int h       = blockIdx.x * 4 + wave_id;
-    const int tok     = blockIdx.y;
-    if (h >= n_heads || tok >= m) return;
-
+    const int wave_id = threadIdx.x >> 5; // 0..7
     const int gqa_ratio = n_heads / n_kv_heads;
-    const int kv_h      = h / gqa_ratio;
+    // Group 4 Q-heads (one KV head when gqa_ratio == 4) x 2 tokens per WG
+    const int h_group = blockIdx.x;
+    const int tok_pair = blockIdx.y;
+    const int local_tok = wave_id >> 2;  // 0 or 1
+    const int local_h   = wave_id & 3;   // 0..3
+    const int h         = h_group * 4 + local_h;
+    const int tok       = tok_pair * 2 + local_tok;
+    const bool active   = (h < n_heads) && (tok < m);
+
+    const int kv_h      = (h_group * 4) / gqa_ratio;
     const int kv_stride = n_kv_heads * 128;
     constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
 
@@ -1298,35 +1304,58 @@ __global__ __launch_bounds__(128) void attention_dflash_d128_kernel(
         start_pos = kv_len - swa_window;
     }
 
-    const size_t q_off = (static_cast<size_t>(tok) * n_heads + h) * 128 + lane * 4;
-    const float4 q4    = *reinterpret_cast<const float4*>(q + q_off);
+    const size_t q_off = (static_cast<size_t>(active ? tok : 0) * n_heads + (active ? h : 0)) * 128 + lane * 4;
+    const float4 q4    = active ? *reinterpret_cast<const float4*>(q + q_off) : float4{0, 0, 0, 0};
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
     float4 acc  = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k_pos = start_pos; k_pos < kv_len; ++k_pos) {
-        const size_t kv_off = static_cast<size_t>(k_pos) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-        const float4 k4 = *reinterpret_cast<const float4*>(k_cache + kv_off);
-        float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
-        dot = wave32_allreduce_sum(dot);
-        const float score = dot * scale_log2;
-        const float m_new = fmaxf(m_max, score);
-        const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
-        const float p     = exp2f(score - m_new);
-        const float4 v4   = *reinterpret_cast<const float4*>(v_cache + kv_off);
-        l_sum = l_sum * alpha + p;
-        acc.x = fmaf(p, v4.x, acc.x * alpha);
-        acc.y = fmaf(p, v4.y, acc.y * alpha);
-        acc.z = fmaf(p, v4.z, acc.z * alpha);
-        acc.w = fmaf(p, v4.w, acc.w * alpha);
-        m_max = m_new;
+    constexpr int KCHUNK = 32;
+    __shared__ float s_k[KCHUNK][128];
+    __shared__ float s_v[KCHUNK][128];
+
+    for (int base = start_pos; base < kv_len; base += KCHUNK) {
+        const int n_valid = min(KCHUNK, kv_len - base);
+        #pragma unroll
+        for (int j = 0; j < KCHUNK; j += 8) {
+            const int kp = base + j + wave_id;
+            if (kp < kv_len) {
+                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
+                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+            }
+        }
+        LDS_BARRIER();
+        if (active) {
+            #pragma unroll
+            for (int c = 0; c < KCHUNK; ++c) {
+                if (c >= n_valid) break;
+                const float4 k4 = *reinterpret_cast<const float4*>(&s_k[c][lane * 4]);
+                float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
+                dot = wave32_allreduce_sum_permlane(dot);
+                const float score = dot * scale_log2;
+                const float m_new = fmaxf(m_max, score);
+                const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
+                const float p     = exp2f(score - m_new);
+                const float4 v4   = *reinterpret_cast<const float4*>(&s_v[c][lane * 4]);
+                l_sum = l_sum * alpha + p;
+                acc.x = fmaf(p, v4.x, acc.x * alpha);
+                acc.y = fmaf(p, v4.y, acc.y * alpha);
+                acc.z = fmaf(p, v4.z, acc.z * alpha);
+                acc.w = fmaf(p, v4.w, acc.w * alpha);
+                m_max = m_new;
+            }
+        }
+        LDS_BARRIER();
     }
 
-    const float factor = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    *reinterpret_cast<float4*>(out + q_off) = float4{
-        acc.x * factor, acc.y * factor, acc.z * factor, acc.w * factor
-    };
+    if (active) {
+        const float factor = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        *reinterpret_cast<float4*>(out + q_off) = float4{
+            acc.x * factor, acc.y * factor, acc.z * factor, acc.w * factor
+        };
+    }
 }
 
 int32_t my_hip_attention_batch_dev_f32(
@@ -1355,11 +1384,11 @@ int32_t my_hip_attention_batch_dev_f32(
     return static_cast<int32_t>(hipGetLastError());
 }
 
-struct TreePath16 {
-    int32_t idx[16];
+struct TreePath32 {
+    int32_t idx[32];
 };
 
-// Tree-masked GQA FlashAttention (head_dim == 128, m <= 16, GQA-shared KV in LDS).
+// Tree-masked GQA FlashAttention (head_dim == 128, m <= 32, GQA-shared KV in LDS).
 // Each WG (256 threads = 8 waves) handles 8 Q-heads sharing the SAME kv_h, cutting KV bandwidth 8x!
 __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     const float* __restrict__   q,
@@ -1450,27 +1479,35 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
         process_chunk(n_valid);
     }
 
-    // 2. In-batch ancestor KV (at most 16 positions, filtered by mask)
-    int anc[16];
-    int n_anc = 0;
-    for (int j = 0; j < m; ++j) {
-        if ((mask >> j) & 1u) {
-            anc[n_anc++] = pos_start + j;
+    // 2. In-batch ancestor KV (at most 32 positions, filtered by mask).
+    // Pure register bit-peeling: zero stack spill and zero extra LDS (keeps 32 KiB LDS).
+    const uint32_t valid_mask = (m >= 32) ? mask : (mask & ((1u << m) - 1u));
+    const int n_anc = __popc(valid_mask);
+    if (n_anc > 0) {
+        int kp0 = -1, kp1 = -1, kp2 = -1, kp3 = -1;
+        uint32_t rem = valid_mask;
+        int idx = 0;
+        while (rem) {
+            const int bit = __ffs(rem) - 1;
+            rem &= rem - 1u;
+            if (idx == wave_id)      kp0 = pos_start + bit;
+            if (idx == wave_id + 8)  kp1 = pos_start + bit;
+            if (idx == wave_id + 16) kp2 = pos_start + bit;
+            if (idx == wave_id + 24) kp3 = pos_start + bit;
+            ++idx;
         }
-    }
-    for (int base = 0; base < n_anc; base += KCHUNK) {
-        const int n_valid = min(KCHUNK, n_anc - base);
-        #pragma unroll
-        for (int j = 0; j < KCHUNK; j += 8) {
-            const int ai = base + j + wave_id;
-            if (j + wave_id < n_valid) {
-                const int kp = anc[ai];
+        auto load_anc = [&](int slot, int kp) {
+            if (kp >= 0) {
                 const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
-                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
-                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
+                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
             }
-        }
-        process_chunk(n_valid);
+        };
+        load_anc(wave_id,      kp0);
+        load_anc(wave_id + 8,  kp1);
+        load_anc(wave_id + 16, kp2);
+        load_anc(wave_id + 24, kp3);
+        process_chunk(n_anc);
     }
 
     if (valid_h) {
@@ -1481,11 +1518,191 @@ __global__ __launch_bounds__(256) void attention_tree_d128_kernel(
     }
 }
 
+// Fused tree attention + sigmoid elementwise gate + blk256 INT8 quantization (head_dim == 128).
+// Each WG computes 8 consecutive Q-heads (1024 floats = exactly 4 blk256 blocks) for 1 token,
+// eliminating all intermediate attn_out DRAM traffic and the separate sigmoid_elem_gate_to_i8 launch!
+// 100% bit-exact with attention_tree_d128_kernel + sigmoid_elem_gate_to_i8_blk256_kernel.
+__global__ __launch_bounds__(256) void attention_tree_sig_gate_i8_d128_kernel(
+    const float* __restrict__   q,
+    const float* __restrict__   k_cache,
+    const float* __restrict__   v_cache,
+    const float* __restrict__   elem_gate,
+    int8_t* __restrict__        out_i8,
+    float* __restrict__         out_scales,
+    float* __restrict__         out_sum16, // nullable
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_depths,
+    const int32_t* __restrict__ d_tree_mask,
+    int32_t                     m,
+    int32_t                     n_heads,
+    int32_t                     n_kv_heads,
+    int32_t                     swa_window
+) {
+    const int lane    = threadIdx.x & 31;
+    const int wave_id = threadIdx.x >> 5; // 0..7 -> 8 Q-heads sharing 1 KV head
+    const int h       = blockIdx.x * 8 + wave_id;
+    const int tok     = blockIdx.y;
+    if (tok >= m) return;
+
+    const int pos_start = *d_pos;
+    const int depth     = d_depths[tok];
+    const uint32_t mask = static_cast<uint32_t>(d_tree_mask[tok]);
+    const int q_pos     = pos_start + depth;
+
+    const int gqa_ratio = n_heads / n_kv_heads;
+    const int kv_h      = (blockIdx.x * 8) / gqa_ratio;
+    const int kv_stride = n_kv_heads * 128;
+    constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    int start_pos = 0;
+    if (swa_window > 0 && q_pos + 1 > swa_window) {
+        start_pos = q_pos + 1 - swa_window;
+    }
+
+    const bool valid_h = (h < n_heads);
+    const size_t q_off = (static_cast<size_t>(tok) * n_heads + (valid_h ? h : 0)) * 128 + lane * 4;
+    const float4 q4    = valid_h ? *reinterpret_cast<const float4*>(q + q_off) : float4{0, 0, 0, 0};
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float4 acc  = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    constexpr int KCHUNK = 32;
+    __shared__ float s_k[KCHUNK][128];
+    __shared__ float s_v[KCHUNK][128];
+
+    auto process_chunk = [&](int n_valid) {
+        LDS_BARRIER();
+        if (valid_h) {
+            #pragma unroll
+            for (int c = 0; c < KCHUNK; ++c) {
+                if (c >= n_valid) break;
+                const float4 k4 = *reinterpret_cast<const float4*>(&s_k[c][lane * 4]);
+                float dot = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w)));
+                dot = wave32_allreduce_sum_permlane(dot);
+                const float score = dot * scale_log2;
+                const float m_new = fmaxf(m_max, score);
+                const float alpha = (m_max == -FLT_MAX) ? 0.0f : exp2f(m_max - m_new);
+                const float p     = exp2f(score - m_new);
+                const float4 v4   = *reinterpret_cast<const float4*>(&s_v[c][lane * 4]);
+                l_sum = l_sum * alpha + p;
+                acc.x = fmaf(p, v4.x, acc.x * alpha);
+                acc.y = fmaf(p, v4.y, acc.y * alpha);
+                acc.z = fmaf(p, v4.z, acc.z * alpha);
+                acc.w = fmaf(p, v4.w, acc.w * alpha);
+                m_max = m_new;
+            }
+        }
+        LDS_BARRIER();
+    };
+
+    // 1. Prefix KV [start_pos .. pos_start)
+    for (int base = start_pos; base < pos_start; base += KCHUNK) {
+        const int n_valid = min(KCHUNK, pos_start - base);
+        #pragma unroll
+        for (int j = 0; j < KCHUNK; j += 8) {
+            const int kp = base + j + wave_id;
+            if (kp < pos_start) {
+                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
+                *reinterpret_cast<float4*>(&s_v[j + wave_id][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+            }
+        }
+        process_chunk(n_valid);
+    }
+
+    // 2. In-batch ancestor KV (register bit-peeling, zero spill)
+    const uint32_t valid_mask = (m >= 32) ? mask : (mask & ((1u << m) - 1u));
+    const int n_anc = __popc(valid_mask);
+    if (n_anc > 0) {
+        int kp0 = -1, kp1 = -1, kp2 = -1, kp3 = -1;
+        uint32_t rem = valid_mask;
+        int idx = 0;
+        while (rem) {
+            const int bit = __ffs(rem) - 1;
+            rem &= rem - 1u;
+            if (idx == wave_id)      kp0 = pos_start + bit;
+            if (idx == wave_id + 8)  kp1 = pos_start + bit;
+            if (idx == wave_id + 16) kp2 = pos_start + bit;
+            if (idx == wave_id + 24) kp3 = pos_start + bit;
+            ++idx;
+        }
+        auto load_anc = [&](int slot, int kp) {
+            if (kp >= 0) {
+                const size_t kv_off = static_cast<size_t>(kp) * kv_stride + static_cast<size_t>(kv_h) * 128 + lane * 4;
+                *reinterpret_cast<float4*>(&s_k[slot][lane * 4]) = *reinterpret_cast<const float4*>(k_cache + kv_off);
+                *reinterpret_cast<float4*>(&s_v[slot][lane * 4]) = *reinterpret_cast<const float4*>(v_cache + kv_off);
+            }
+        };
+        load_anc(wave_id,      kp0);
+        load_anc(wave_id + 8,  kp1);
+        load_anc(wave_id + 16, kp2);
+        load_anc(wave_id + 24, kp3);
+        process_chunk(n_anc);
+    }
+
+    // 3. Fused sigmoid elementwise gate + blk256 INT8 quantization (2 waves = 256 elems = 1 blk256)
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    float wmax = 0.0f;
+    if (valid_h) {
+        const float factor = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        const float4 g4 = *reinterpret_cast<const float4*>(elem_gate + q_off);
+        auto sig = [](float x) { return 1.0f / (1.0f + expf(-x)); };
+        v0 = (acc.x * factor) * sig(g4.x);
+        v1 = (acc.y * factor) * sig(g4.y);
+        v2 = (acc.z * factor) * sig(g4.z);
+        v3 = (acc.w * factor) * sig(g4.w);
+
+        if (out_sum16 != nullptr) {
+            // Exact same FP32 association as sigmoid_elem_gate_to_i8_blk256_kernel:
+            // s8 = ((v[0]+v[1]) + (v[2]+v[3])) + (v[4]+v[5]) + (v[6]+v[7]); s16 = s8_even + s8_odd
+            const float p_lo = v0 + v1;
+            const float p_hi = v2 + v3;
+            const float o_lo = __shfl_xor(p_lo, 1);
+            const float o_hi = __shfl_xor(p_hi, 1);
+            const float s8   = (p_lo + p_hi) + o_lo + o_hi;
+            const float s16  = s8 + __shfl_xor(s8, 2);
+            if ((lane & 3) == 0) {
+                const int64_t ib = (static_cast<int64_t>(tok) * (n_heads >> 1)) + (h >> 1);
+                const int sub16  = ((h & 1) << 3) + (lane >> 2);
+                out_sum16[static_cast<size_t>(ib) * 16 + sub16] = s16;
+            }
+        }
+
+        wmax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        wmax = fmaxf(wmax, __shfl_xor(wmax, 16));
+        wmax = fmaxf(wmax, __shfl_xor(wmax, 8));
+        wmax = fmaxf(wmax, __shfl_xor(wmax, 4));
+        wmax = fmaxf(wmax, __shfl_xor(wmax, 2));
+        wmax = fmaxf(wmax, __shfl_xor(wmax, 1));
+    }
+    if (lane == 0) {
+        s_k[0][wave_id] = wmax;
+    }
+    LDS_BARRIER();
+    if (valid_h) {
+        const float amax  = fmaxf(s_k[0][wave_id & ~1], s_k[0][(wave_id & ~1) | 1]);
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        uint32_t pk;
+        int8_t* p8 = reinterpret_cast<int8_t*>(&pk);
+        p8[0] = static_cast<int8_t>(__float2int_rn(v0 * inv_s));
+        p8[1] = static_cast<int8_t>(__float2int_rn(v1 * inv_s));
+        p8[2] = static_cast<int8_t>(__float2int_rn(v2 * inv_s));
+        p8[3] = static_cast<int8_t>(__float2int_rn(v3 * inv_s));
+        *reinterpret_cast<uint32_t*>(out_i8 + q_off) = pk;
+        if (lane == 0 && (h & 1) == 0) {
+            const int64_t ib = (static_cast<int64_t>(tok) * (n_heads >> 1)) + (h >> 1);
+            out_scales[ib] = scale;
+        }
+    }
+}
+
 __global__ __launch_bounds__(256) void compact_kv_rows_f32_kernel(
     float* __restrict__ k_cache,
     float* __restrict__ v_cache,
     int32_t             pos_start,
-    TreePath16          path,
+    TreePath32          path,
     int32_t             n_keep,
     int32_t             kv_dim
 ) {
@@ -1504,7 +1721,7 @@ __global__ __launch_bounds__(256) void compact_kv_rows_f32_kernel(
 
 __global__ __launch_bounds__(256) void compact_rows_f32_kernel(
     float* __restrict__ buf,
-    TreePath16          path,
+    TreePath32          path,
     int32_t             n_keep,
     int32_t             row_len
 ) {
@@ -1533,7 +1750,7 @@ int32_t my_hip_attention_tree_dev_f32(
     int32_t        swa_window,
     void*          stream
 ) {
-    if (!d_pos || !d_depths || !d_tree_mask || m <= 0 || m > 16 || head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
+    if (!d_pos || !d_depths || !d_tree_mask || m <= 0 || m > 32 || head_dim != 128 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
     const dim3 block(256);
@@ -1542,6 +1759,38 @@ int32_t my_hip_attention_tree_dev_f32(
         attention_tree_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
         q, k_cache, v_cache, out, d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_attention_tree_sig_gate_i8_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    const float*   elem_gate,
+    int8_t*        out_i8,
+    float*         out_scales,
+    float*         out_sum16,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    const int32_t* d_tree_mask,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+) {
+    if (!d_pos || !d_depths || !d_tree_mask || !elem_gate || m <= 0 || m > 32 || head_dim != 128 || n_heads <= 0 || (n_heads & 1) != 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const dim3 block(256);
+    const dim3 grid((n_heads + 7) / 8, m);
+    hipLaunchKernelGGL(
+        attention_tree_sig_gate_i8_d128_kernel,
+        grid, block, 0, static_cast<hipStream_t>(stream),
+        q, k_cache, v_cache, elem_gate, out_i8, out_scales, out_sum16,
+        d_pos, d_depths, d_tree_mask, m, n_heads, n_kv_heads, swa_window
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -1555,8 +1804,8 @@ int32_t my_hip_compact_kv_rows_f32(
     int32_t        kv_dim,
     void*          stream
 ) {
-    if (!host_src_idx || n_keep <= 1 || n_keep > 16 || kv_dim <= 0) return static_cast<int32_t>(hipSuccess);
-    TreePath16 p = {};
+    if (!host_src_idx || n_keep <= 1 || n_keep > 32 || kv_dim <= 0) return static_cast<int32_t>(hipSuccess);
+    TreePath32 p = {};
     for (int k = 0; k < n_keep; ++k) p.idx[k] = host_src_idx[k];
     hipLaunchKernelGGL(
         compact_kv_rows_f32_kernel,
@@ -1573,8 +1822,8 @@ int32_t my_hip_compact_rows_f32(
     int32_t        row_len,
     void*          stream
 ) {
-    if (!host_src_idx || n_keep <= 1 || n_keep > 16 || row_len <= 0) return static_cast<int32_t>(hipSuccess);
-    TreePath16 p = {};
+    if (!host_src_idx || n_keep <= 1 || n_keep > 32 || row_len <= 0) return static_cast<int32_t>(hipSuccess);
+    TreePath32 p = {};
     for (int k = 0; k < n_keep; ++k) p.idx[k] = host_src_idx[k];
     hipLaunchKernelGGL(
         compact_rows_f32_kernel,
@@ -1598,8 +1847,8 @@ int32_t my_hip_attention_dflash_f32(
     void*        stream
 ) {
     if (kv_len <= 0 || m <= 0 || head_dim != 128) return static_cast<int32_t>(hipErrorInvalidValue);
-    const dim3 block(128);
-    const dim3 grid((n_heads + 3) / 4, m);
+    const dim3 block(256);
+    const dim3 grid((n_heads + 3) / 4, (m + 1) / 2);
     hipLaunchKernelGGL(
         attention_dflash_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),
@@ -1622,8 +1871,8 @@ int32_t my_hip_attention_dflash_dev_f32(
     void*          stream
 ) {
     if (!d_pos || m <= 0 || head_dim != 128) return static_cast<int32_t>(hipErrorInvalidValue);
-    const dim3 block(128);
-    const dim3 grid((n_heads + 3) / 4, m);
+    const dim3 block(256);
+    const dim3 grid((n_heads + 3) / 4, (m + 1) / 2);
     hipLaunchKernelGGL(
         attention_dflash_d128_kernel,
         grid, block, 0, static_cast<hipStream_t>(stream),

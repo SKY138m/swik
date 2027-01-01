@@ -562,17 +562,61 @@ static __device__ __constant__ const uint32_t kSignAdd4[16] = {
     0x01010000u, 0x01010001u, 0x01010100u, 0x01010101u,
 };
 
+__device__ __forceinline__ uint4 nt_load_u4_dec(const void* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    typedef uint32_t u32x4_dec_t __attribute__((ext_vector_type(4)));
+    const u32x4_dec_t v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_dec_t*>(p));
+    return uint4{v[0], v[1], v[2], v[3]};
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t nt_load_u32_dec(const void* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+#else
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t iq4nl_decode4_dec(uint32_t nibs) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const uint32_t idx = nibs & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, idx);
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, idx);
+    return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((nibs & 0x08080808u) >> 1));
+#else
+    uint32_t out = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t v = static_cast<uint8_t>(kvalues_iq4nl[(nibs >> (8 * i)) & 15u]);
+        out |= static_cast<uint32_t>(v) << (8 * i);
+    }
+    return out;
+#endif
+}
+
 template <bool UseAdd = false>
 __device__ __forceinline__ uint32_t sign_xor_add(
     uint32_t g, const uint32_t* s_xor, uint32_t idx,
     const uint32_t* s_add = nullptr
 ) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    (void)s_xor;
+    (void)s_add;
+    const uint32_t lane_xor = kSignXor4[threadIdx.x & 15];
+    const uint32_t x = static_cast<uint32_t>(
+        __builtin_amdgcn_permlane16_var(0, lane_xor, idx, true, false));
+    return (g ^ x) + (x & 0x01010101u);
+#else
     if constexpr (UseAdd) {
         return (g ^ s_xor[idx]) + s_add[idx];
     } else {
         const uint32_t x = s_xor[idx];
         return (g ^ x) + (x & 0x01010101u);
     }
+#endif
 }
 
 // Zero-LDS 4-byte sign negation: for 4 unsigned bytes in `g` and 4 sign bits in `sg4` (0..15),
@@ -746,6 +790,7 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         }
         return (db * xd) * static_cast<float>(dot);
     } else if constexpr (QT == QT_IQ4_XS) {
+        (void)s_iq4nl;
         const float d = rd_f16(b);
         const uint16_t sh = rd_u16(b + 2);
         const int ls = ((b[4 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 15) | (((sh >> (2 * ib32)) & 3) << 4);
@@ -755,12 +800,8 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t p = rd_u32(qs + 4 * j);
-            const int32_t w_lo = pack_i8x4(
-                s_iq4nl[(p >>  0) & 15], s_iq4nl[(p >>  8) & 15],
-                s_iq4nl[(p >> 16) & 15], s_iq4nl[(p >> 24) & 15]);
-            const int32_t w_hi = pack_i8x4(
-                s_iq4nl[(p >>  4) & 15], s_iq4nl[(p >> 12) & 15],
-                s_iq4nl[(p >> 20) & 15], s_iq4nl[(p >> 28) & 15]);
+            const int32_t w_lo = static_cast<int32_t>(iq4nl_decode4_dec(p & 0x0F0F0F0Fu));
+            const int32_t w_hi = static_cast<int32_t>(iq4nl_decode4_dec((p >> 4) & 0x0F0F0F0Fu));
             dot = rdna4_sdot4(w_lo, xq[j], dot);
             dot = rdna4_sdot4(w_hi, xq[4 + j], dot);
         }
@@ -771,12 +812,17 @@ __device__ __forceinline__ float dot_sb32_q8_1(
         uint8_t s_u8, m_u8;
         get_scale_min_k4(ib32, b + 4, s_u8, m_u8);
         const uint8_t* q = b + 16 + 32 * j64;
+        const uint4 q0 = nt_load_u4_dec(q);
+        const uint4 q1 = nt_load_u4_dec(q + 16);
         int32_t dot = 0;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int32_t w = static_cast<int32_t>((rd_u32(q + 4 * j) >> hi) & 0x0F0F0F0Fu);
-            dot = rdna4_sdot4(w, xq[j], dot);
-        }
+        dot = rdna4_sdot4(static_cast<int32_t>((q0.x >> hi) & 0x0F0F0F0Fu), xq[0], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q0.y >> hi) & 0x0F0F0F0Fu), xq[1], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q0.z >> hi) & 0x0F0F0F0Fu), xq[2], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q0.w >> hi) & 0x0F0F0F0Fu), xq[3], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q1.x >> hi) & 0x0F0F0F0Fu), xq[4], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q1.y >> hi) & 0x0F0F0F0Fu), xq[5], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q1.z >> hi) & 0x0F0F0F0Fu), xq[6], dot);
+        dot = rdna4_sdot4(static_cast<int32_t>((q1.w >> hi) & 0x0F0F0F0Fu), xq[7], dot);
         return fmaf(d * static_cast<float>(s_u8) * xd, static_cast<float>(dot), -mn * static_cast<float>(m_u8) * qx.s);
     }
     return 0.0f;
@@ -792,7 +838,7 @@ __global__ __launch_bounds__(256, 4) void matmul_quant_q8_1_gemv256_4sb_kernel(
     int32_t                      k
 ) {
     constexpr bool kNeedsSign = (QT == QT_IQ3_S || QT == QT_IQ2_S);
-    constexpr bool kNeedsLds  = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S || QT == QT_IQ4_XS);
+    constexpr bool kNeedsLds  = (QT == QT_IQ3_XXS || QT == QT_IQ3_S || QT == QT_IQ2_XXS || QT == QT_IQ2_XS || QT == QT_IQ2_S);
     constexpr bool kUseSAdd   = (QT == QT_IQ3_S);
     __shared__ uint32_t s_xor[kNeedsSign ? 16 : 1];
     __shared__ uint32_t s_add[kUseSAdd ? 16 : 1];
@@ -1041,8 +1087,8 @@ __global__ __launch_bounds__(WAVES_PER_WG * 32, 4) void matmul_quant_q8_1_gemv25
                 const float dl = d * static_cast<float>(sc & 0xF), ml = mn * static_cast<float>(sc >> 4);
                 const int shift = 2 * j;
                 const uint8_t* q = b + 16 + n128 * 32 + half16 * 16 + sub8 * 8;
-                const int32_t w0 = static_cast<int32_t>((rd_u32(q)     >> shift) & 0x03030303u);
-                const int32_t w1 = static_cast<int32_t>((rd_u32(q + 4) >> shift) & 0x03030303u);
+                const int32_t w0 = static_cast<int32_t>((nt_load_u32_dec(q)     >> shift) & 0x03030303u);
+                const int32_t w1 = static_cast<int32_t>((nt_load_u32_dec(q + 4) >> shift) & 0x03030303u);
                 int32_t dot = rdna4_sdot4(w1, x1, rdna4_sdot4(w0, x0, 0));
                 acc[r] = fmaf(xd, fmaf(dl, static_cast<float>(dot), -ml * static_cast<float>(sx8_pre)), acc[r]);
             } else if constexpr (QT == QT_Q3_K) {
@@ -1915,12 +1961,12 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
     }
     ss = wave32_reduce_sum_q(ss);
     if (lane == 0) s_sum[wave_id] = ss;
-    __syncthreads();
+    LDS_BARRIER();
     if (wave_id == 0) {
         const float tot = wave32_reduce_sum_q(s_sum[lane]);
         if (lane == 0) s_sum[0] = rsqrtf(tot * (1.0f / 6656.0f) + post_eps);
     }
-    __syncthreads();
+    LDS_BARRIER();
     const float inv_post = s_sum[0];
 
     float nv[7];
@@ -1938,12 +1984,12 @@ __global__ __launch_bounds__(1024) void post_norm_add_rms_norm_eps_q8_1_6656_ker
     }
     ss2 = wave32_reduce_sum_q(ss2);
     if (lane == 0) s_sum[wave_id] = ss2;
-    __syncthreads();
+    LDS_BARRIER();
     if (wave_id == 0) {
         const float tot = wave32_reduce_sum_q(s_sum[lane]);
         if (lane == 0) s_sum[0] = rsqrtf(tot * (1.0f / 6656.0f) + next_eps);
     }
-    __syncthreads();
+    LDS_BARRIER();
     const float inv_next = s_sum[0];
 
     #pragma unroll

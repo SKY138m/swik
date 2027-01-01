@@ -114,6 +114,12 @@ pub struct GpuQuantMatrix {
     pub is_interleaved: bool,
 }
 
+impl GpuQuantMatrix {
+    pub fn is_wmma16_layout(&self) -> bool {
+        self.is_tile16 || self.is_interleaved
+    }
+}
+
 /// Exec types supported by the lane-contiguous IL verify layout.
 fn il_supported_exec(exec_type: u32) -> bool {
     matches!(exec_type, 8 | 10 | 11 | 12 | 16 | 17 | 18 | 21 | 22 | 23 | 42 | 50)
@@ -472,6 +478,31 @@ fn verify_i8_matmul(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_i8_matmul_m(
+    mat: &GpuQuantMatrix,
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    y: &mut DeviceBuf<f32>,
+    splitk: Option<&mut DeviceBuf<f32>>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    if m > 16 {
+        if !mat.is_interleaved {
+            return Err(format!("verify32 requires interleaved layout (exec_type={})", mat.exec_type));
+        }
+        gpu::matmul_quant_wmma32_i8_il(
+            x_i8, x_scales, x_sum16, &mat.data, y, splitk, mat.exec_type, m, n, k, Some(stream),
+        )
+    } else {
+        verify_i8_matmul(mat, x_i8, x_scales, x_sum16, y, splitk, m, n, k, stream)
+    }
+}
+
 /// FP16 verify matmul that dispatches interleaved matrices to the IL kernel.
 #[allow(clippy::too_many_arguments)]
 fn verify_f16_matmul(
@@ -567,7 +598,7 @@ impl<'a> GlimmerGpuModel<'a> {
             && std::env::var("SWIK_VERIFY_IL").map_or(true, |v| v != "0");
 
         let output_norm = upload_f32_vec(gguf, "output_norm.weight", stream)?;
-        let output_weight = GpuQuantMatrix::upload_with_layout(gguf, "output.weight", use_tile16, false, &mut budget, stream)?;
+        let output_weight = GpuQuantMatrix::upload_with_layout(gguf, "output.weight", use_tile16, il_enabled, &mut budget, stream)?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -591,7 +622,7 @@ impl<'a> GlimmerGpuModel<'a> {
             });
         }
         stream.sync()?;
-        let mut n_il = 0usize;
+        let mut n_il = usize::from(output_weight.is_interleaved);
         for l in &layers {
             for m in [
                 &l.attn_q, &l.attn_k, &l.attn_v, &l.attn_gate, &l.attn_output,
@@ -823,7 +854,7 @@ impl<'a> GlimmerGpuModel<'a> {
 
             self.output_weight.matmul_q8_1(&state.work.q8_1_buf, &mut state.work.logits, s)?;
             // softcap * tanh(x * scale / softcap) is strictly monotonic, so argmax(logits) is identical!
-            gpu::argmax_f32(&state.work.logits, &mut state.work.next_token_idx, s)?;
+            gpu::argmax_batch_fast_f32(&state.work.logits, &mut state.work.verify_splitk, &mut state.work.next_token_idx, 1, self.cfg.n_vocab, s)?;
 
             let exec = stream.end_capture_instantiate()?;
             state.work.decode_graph = Some(exec);
@@ -1011,6 +1042,8 @@ impl<'a> GlimmerGpuModel<'a> {
         self.lookup_embeddings_host(&toks, &mut state.work.host_embd_tmp);
         gpu::copy_prefix_h2d(&mut state.work.x, &state.work.host_embd_tmp, s)?;
         gpu::copy_prefix_h2d(&mut state.work.verify_pos, &[pos as i32], s)?;
+        let depths: Vec<i32> = (0..m as i32).collect();
+        gpu::copy_prefix_h2d(&mut state.work.verify_depths, &depths, s)?;
         gpu::rms_norm_no_weight_f32_inplace(&mut state.work.x, m, n_embd, eps, s)?;
         gpu::rms_norm_f32(&state.work.x, &self.layers[0].attn_norm, &mut state.work.norm_buf, m, n_embd, eps, s)?;
         if use_iu8 {
@@ -1105,13 +1138,35 @@ impl<'a> GlimmerGpuModel<'a> {
             let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
             let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
             *by_op.entry("qk_norm_rope_kv").or_default() += time_op(&mut || {
-                gpu::rms_norm_f32_inplace(&mut state.work.q, &layer.attn_q_norm, m * n_head, head_dim, eps, s)?;
-                gpu::rms_norm_f32_inplace(&mut state.work.k, &layer.attn_k_norm, m * n_kv, head_dim, eps, s)?;
-                if layer.is_swa {
-                    gpu::rope_norm_dev_f32(&mut state.work.q, None, m, n_head, head_dim, head_dim, &state.work.verify_pos, self.cfg.rope_freq_base, s)?;
-                    gpu::rope_norm_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, self.cfg.rope_freq_base, s)?;
+                if head_dim == 128 {
+                    gpu::glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+                        &mut state.work.q,
+                        &state.work.k,
+                        &state.work.v,
+                        &layer.attn_q_norm,
+                        &layer.attn_k_norm,
+                        k_cache,
+                        v_cache,
+                        &state.work.verify_pos,
+                        &state.work.verify_depths,
+                        m,
+                        n_head,
+                        n_kv,
+                        head_dim,
+                        layer.is_swa,
+                        self.cfg.rope_freq_base,
+                        eps,
+                        s,
+                    )
+                } else {
+                    gpu::rms_norm_f32_inplace(&mut state.work.q, &layer.attn_q_norm, m * n_head, head_dim, eps, s)?;
+                    gpu::rms_norm_f32_inplace(&mut state.work.k, &layer.attn_k_norm, m * n_kv, head_dim, eps, s)?;
+                    if layer.is_swa {
+                        gpu::rope_norm_dev_f32(&mut state.work.q, None, m, n_head, head_dim, head_dim, &state.work.verify_pos, self.cfg.rope_freq_base, s)?;
+                        gpu::rope_norm_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, self.cfg.rope_freq_base, s)?;
+                    }
+                    gpu::kv_cache_write_batch_dev_f32(&state.work.k, &state.work.v, k_cache, v_cache, &state.work.verify_pos, m, kv_dim, s)
                 }
-                gpu::kv_cache_write_batch_dev_f32(&state.work.k, &state.work.v, k_cache, v_cache, &state.work.verify_pos, m, kv_dim, s)
             })? as f64;
             *by_op.entry("attention").or_default() += time_op(&mut || {
                 gpu::attention_batch_dev_f32(&state.work.q, k_cache, v_cache, &mut state.work.attn_out, &state.work.verify_pos, m, n_head, n_kv, head_dim, swa, s)
@@ -1241,7 +1296,7 @@ impl<'a> GlimmerGpuModel<'a> {
                 if use_iu8 {
                     verify_i8_matmul(&self.output_weight, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.verify_logits, None, m, self.cfg.n_vocab, n_embd, stream)
                 } else {
-                    gpu::matmul_quant_wmma16_f16(&state.work.verify_x_f16, &self.output_weight.data, &mut state.work.verify_logits, None, self.output_weight.exec_type, m, self.cfg.n_vocab, n_embd, s)
+                    verify_f16_matmul(&self.output_weight, &state.work.verify_x_f16, &mut state.work.verify_logits, None, m, self.cfg.n_vocab, n_embd, stream)
                 }
             })? as f64;
             *by_op.entry("lm_head").or_default() += ms;
@@ -1249,7 +1304,7 @@ impl<'a> GlimmerGpuModel<'a> {
             e.0 += ms; e.1 += self.output_weight.data.len(); e.2 += 1;
         }
         *by_op.entry("argmax").or_default() += time_op(&mut || {
-            gpu::argmax_batch_f32(&state.work.verify_logits, &mut state.work.verify_ids, m, self.cfg.n_vocab, s)
+            gpu::argmax_batch_fast_f32(&state.work.verify_logits, &mut state.work.verify_splitk, &mut state.work.verify_ids, m, self.cfg.n_vocab, s)
         })? as f64;
 
         let tot: f64 = by_op.values().sum();
@@ -1302,7 +1357,7 @@ impl<'a> GlimmerGpuModel<'a> {
             return Err(format!("m={m} exceeds max_batch={}", state.work.max_batch));
         }
         if m == 1 && max_layers.is_none() {
-            if self.output_weight.is_tile16 {
+            if self.output_weight.is_wmma16_layout() {
                 let preds = self.forward_verify_batch(tokens, pos_start, state, stream, taps_out)?;
                 return Ok(if compute_logits { Some(preds[0]) } else { None });
             }
@@ -1741,18 +1796,17 @@ impl<'a> GlimmerGpuModel<'a> {
             gpu::copy_f32(&state.work.x, &mut state.work.last_x_buf, (m - 1) * n_embd, n_embd, s)?;
             gpu::rms_norm_f32(&state.work.last_x_buf, &self.output_norm, &mut state.work.last_norm_buf, 1, n_embd, eps, s)?;
         }
-        if self.output_weight.is_tile16 {
+        if self.output_weight.is_wmma16_layout() {
             gpu::f32_to_f16(&state.work.last_norm_buf, &mut state.work.verify_x_f16, n_embd, s)?;
-            gpu::matmul_quant_wmma16_f16(
+            verify_f16_matmul(
+                &self.output_weight,
                 &state.work.verify_x_f16,
-                &self.output_weight.data,
                 &mut state.work.logits,
                 None,
-                self.output_weight.exec_type,
                 1,
                 self.cfg.n_vocab,
                 n_embd,
-                s,
+                stream,
             )?;
         } else {
             self.output_weight.matmul(&state.work.last_norm_buf, &mut state.work.logits, 1, s)?;
@@ -1770,7 +1824,7 @@ impl<'a> GlimmerGpuModel<'a> {
         Ok(Some(next))
     }
 
-    /// Speculative verification forward pass for `m = 1..16` tokens (linear chain wrapper).
+    /// Speculative verification forward pass for `m = 1..32` tokens (linear chain wrapper).
     pub fn forward_verify_batch(
         &self,
         tokens: &[usize],
@@ -1781,11 +1835,13 @@ impl<'a> GlimmerGpuModel<'a> {
     ) -> Result<Vec<usize>, String> {
         let m = tokens.len();
         let depths: Vec<i32> = (0..m as i32).collect();
-        let masks: Vec<i32> = (0..m).map(|i| (1i32 << (i + 1)) - 1).collect();
+        let masks: Vec<i32> = (0..m)
+            .map(|i| if i == 31 { -1i32 } else { ((1u32 << (i + 1)) - 1) as i32 })
+            .collect();
         self.forward_verify_tree(tokens, &depths, &masks, pos_start, state, stream, taps_out)
     }
 
-    /// Speculative tree verification forward pass for `m = 1..16` tokens with per-node
+    /// Speculative tree verification forward pass for `m = 1..32` tokens with per-node
     /// `depths[m]` (for RoPE) and ancestor bitmasks `tree_masks[m]` (for tree attention).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_verify_tree(
@@ -1798,9 +1854,9 @@ impl<'a> GlimmerGpuModel<'a> {
         stream: &GpuStream,
         mut taps_out: Option<(&mut DeviceBuf<f32>, &[usize])>,
     ) -> Result<Vec<usize>, String> {
-        let m = tokens.len();
-        if m == 0 || m > 16 {
-            return Err(format!("forward_verify_batch expects 1..=16 tokens, got {m}"));
+        let orig_m = tokens.len();
+        if orig_m == 0 || orig_m > 32 {
+            return Err(format!("forward_verify_tree expects 1..=32 tokens, got {orig_m}"));
         }
         let n_embd = self.cfg.n_embd;
         let n_head = self.cfg.n_head;
@@ -1812,14 +1868,28 @@ impl<'a> GlimmerGpuModel<'a> {
         let eps = self.cfg.rms_eps;
         let post_eps = self.cfg.post_norm_eps;
         let s = Some(stream);
+        let kv_cap = state.session.k_caches[0].len() / kv_dim;
 
-        // Fast path: HIP Graph capture/replay for M = 16 Tile16 + WMMA16 verify!
-        if m == 16 && self.output_weight.is_tile16 {
+        // Fast path: HIP Graph capture/replay for M == 16 (verify16) or 17..=32 (padded to 32, verify32)!
+        // Keep orig_m < 16 on the exact baseline path so the final partial round is 100% bit-exact.
+        let target_gm = if orig_m > 16 { 32usize } else { 16usize };
+        let use_iu8_verify = std::env::var_os("SWIK_VERIFY_FP16").is_none();
+        let can_graph = orig_m >= 16
+            && self.output_weight.is_wmma16_layout()
+            && pos_start + target_gm <= kv_cap
+            && (target_gm == 16 || (use_iu8_verify && self.output_weight.is_interleaved));
+
+        if can_graph {
+            let m = target_gm;
             let model_id = self as *const Self as usize;
             let taps_ptr = taps_out.as_ref().map_or(0usize, |(buf, _)| buf.as_ptr() as usize);
             let key = (model_id, state.session.id, taps_ptr);
-            if state.work.verify_graph.is_none() || state.work.verify_graph_key != key {
-                let use_iu8_verify = std::env::var_os("SWIK_VERIFY_FP16").is_none();
+            let need_capture = if m == 32 {
+                state.work.verify32_graph.is_none() || state.work.verify32_graph_key != key
+            } else {
+                state.work.verify_graph.is_none() || state.work.verify_graph_key != key
+            };
+            if need_capture {
                 stream.sync()?;
                 stream.begin_capture()?;
 
@@ -1875,20 +1945,32 @@ impl<'a> GlimmerGpuModel<'a> {
                                     qt: layer.attn_gate.exec_type,
                                 },
                             ];
-                            gpu::matmul_quant_wmma16_i8_il_fused(
-                                &state.work.verify_x_i8,
-                                &state.work.verify_x_scales,
-                                &state.work.verify_x_sum16,
-                                &ops,
-                                m,
-                                n_embd,
-                                Some(stream),
-                            )?;
+                            if m > 16 {
+                                gpu::matmul_quant_wmma32_i8_il_fused(
+                                    &state.work.verify_x_i8,
+                                    &state.work.verify_x_scales,
+                                    &state.work.verify_x_sum16,
+                                    &ops,
+                                    m,
+                                    n_embd,
+                                    Some(stream),
+                                )?;
+                            } else {
+                                gpu::matmul_quant_wmma16_i8_il_fused(
+                                    &state.work.verify_x_i8,
+                                    &state.work.verify_x_scales,
+                                    &state.work.verify_x_sum16,
+                                    &ops,
+                                    m,
+                                    n_embd,
+                                    Some(stream),
+                                )?;
+                            }
                         } else {
-                            verify_i8_matmul(&layer.attn_q, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.q, Some(&mut state.work.verify_splitk), m, q_dim, n_embd, stream)?;
-                            verify_i8_matmul(&layer.attn_k, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.k, Some(&mut state.work.verify_splitk), m, kv_dim, n_embd, stream)?;
-                            verify_i8_matmul(&layer.attn_v, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.v, Some(&mut state.work.verify_splitk), m, kv_dim, n_embd, stream)?;
-                            verify_i8_matmul(&layer.attn_gate, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.attn_gate, Some(&mut state.work.verify_splitk), m, q_dim, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.attn_q, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.q, Some(&mut state.work.verify_splitk), m, q_dim, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.attn_k, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.k, Some(&mut state.work.verify_splitk), m, kv_dim, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.attn_v, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.v, Some(&mut state.work.verify_splitk), m, kv_dim, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.attn_gate, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.attn_gate, Some(&mut state.work.verify_splitk), m, q_dim, n_embd, stream)?;
                         }
                     } else {
                         gpu::matmul_quant_wmma16_f16(&state.work.verify_x_f16, &layer.attn_q.data, &mut state.work.q, Some(&mut state.work.verify_splitk), layer.attn_q.exec_type, m, q_dim, n_embd, s)?;
@@ -1897,27 +1979,94 @@ impl<'a> GlimmerGpuModel<'a> {
                         gpu::matmul_quant_wmma16_f16(&state.work.verify_x_f16, &layer.attn_gate.data, &mut state.work.attn_gate, Some(&mut state.work.verify_splitk), layer.attn_gate.exec_type, m, q_dim, n_embd, s)?;
                     }
 
-                    gpu::rms_norm_f32_inplace(&mut state.work.q, &layer.attn_q_norm, m * n_head, head_dim, eps, s)?;
-                    gpu::rms_norm_f32_inplace(&mut state.work.k, &layer.attn_k_norm, m * n_kv, head_dim, eps, s)?;
-                    if layer.is_swa {
-                        gpu::rope_norm_tree_dev_f32(&mut state.work.q, None, m, n_head, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
-                        gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
-                    }
-
                     let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                     let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
-                    gpu::kv_cache_write_batch_dev_f32(&state.work.k, &state.work.v, k_cache, v_cache, &state.work.verify_pos, m, kv_dim, s)?;
-                    gpu::attention_tree_dev_f32(&state.work.q, k_cache, v_cache, &mut state.work.attn_out, &state.work.verify_pos, &state.work.verify_depths, &state.work.verify_tree_mask, m, n_head, n_kv, head_dim, swa, s)?;
+                    if head_dim == 128 {
+                        gpu::glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+                            &mut state.work.q,
+                            &state.work.k,
+                            &state.work.v,
+                            &layer.attn_q_norm,
+                            &layer.attn_k_norm,
+                            k_cache,
+                            v_cache,
+                            &state.work.verify_pos,
+                            &state.work.verify_depths,
+                            m,
+                            n_head,
+                            n_kv,
+                            head_dim,
+                            layer.is_swa,
+                            self.cfg.rope_freq_base,
+                            eps,
+                            s,
+                        )?;
+                    } else {
+                        gpu::rms_norm_f32_inplace(&mut state.work.q, &layer.attn_q_norm, m * n_head, head_dim, eps, s)?;
+                        gpu::rms_norm_f32_inplace(&mut state.work.k, &layer.attn_k_norm, m * n_kv, head_dim, eps, s)?;
+                        if layer.is_swa {
+                            gpu::rope_norm_tree_dev_f32(&mut state.work.q, None, m, n_head, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
+                            gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
+                        }
+                        gpu::kv_cache_write_batch_dev_f32(&state.work.k, &state.work.v, k_cache, v_cache, &state.work.verify_pos, m, kv_dim, s)?;
+                    }
+                    let fused_attn_gate = std::env::var("SWIK_FUSED_ATTN_GATE").map_or(true, |v| v != "0");
+                    if use_iu8_verify && fused_attn_gate && head_dim == 128 && (n_head & 1) == 0 {
+                        gpu::attention_tree_sig_gate_i8_dev_f32(
+                            &state.work.q,
+                            k_cache,
+                            v_cache,
+                            &state.work.attn_gate,
+                            &mut state.work.verify_x_i8,
+                            &mut state.work.verify_x_scales,
+                            Some(&mut state.work.verify_x_sum16),
+                            &state.work.verify_pos,
+                            &state.work.verify_depths,
+                            &state.work.verify_tree_mask,
+                            m,
+                            n_head,
+                            n_kv,
+                            head_dim,
+                            swa,
+                            s,
+                        )?;
+                    } else {
+                        gpu::attention_tree_dev_f32(&state.work.q, k_cache, v_cache, &mut state.work.attn_out, &state.work.verify_pos, &state.work.verify_depths, &state.work.verify_tree_mask, m, n_head, n_kv, head_dim, swa, s)?;
+                        if use_iu8_verify {
+                            gpu::sigmoid_elem_gate_to_i8_blk256(&state.work.attn_out, &state.work.attn_gate, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16), m * q_dim, s)?;
+                        }
+                    }
 
                     if use_iu8_verify {
-                        gpu::sigmoid_elem_gate_to_i8_blk256(&state.work.attn_out, &state.work.attn_gate, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16), m * q_dim, s)?;
-                        verify_i8_matmul(&layer.attn_output, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.op_out, Some(&mut state.work.verify_splitk), m, n_embd, q_dim, stream)?;
+                        if layer.attn_output.is_interleaved && n_embd == 6656 {
+                            let nsk = if m > 16 {
+                                gpu::matmul_quant_wmma32_i8_il_nosum(
+                                    &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16,
+                                    &layer.attn_output.data, &mut state.work.op_out, &mut state.work.verify_splitk,
+                                    layer.attn_output.exec_type, m, n_embd, q_dim, s,
+                                )?
+                            } else {
+                                gpu::matmul_quant_wmma16_i8_il_nosum(
+                                    &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16,
+                                    &layer.attn_output.data, &mut state.work.op_out, &mut state.work.verify_splitk,
+                                    layer.attn_output.exec_type, m, n_embd, q_dim, s,
+                                )?
+                            };
+                            let delta_src = if nsk > 1 { &state.work.verify_splitk } else { &state.work.op_out };
+                            gpu::post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+                                &mut state.work.x, delta_src, &layer.attn_post_norm,
+                                &layer.ffn_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales,
+                                Some(&mut state.work.verify_x_sum16), m, n_embd, nsk, post_eps, eps, s,
+                            )?;
+                        } else {
+                            verify_i8_matmul_m(&layer.attn_output, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.op_out, Some(&mut state.work.verify_splitk), m, n_embd, q_dim, stream)?;
 
-                        gpu::post_norm_add_rms_norm_eps_to_i8_blk256(
-                            &mut state.work.x, &state.work.op_out, &layer.attn_post_norm,
-                            &layer.ffn_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16),
-                            m, n_embd, post_eps, eps, s,
-                        )?;
+                            gpu::post_norm_add_rms_norm_eps_to_i8_blk256(
+                                &mut state.work.x, &state.work.op_out, &layer.attn_post_norm,
+                                &layer.ffn_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16),
+                                m, n_embd, post_eps, eps, s,
+                            )?;
+                        }
 
                         if layer.ffn_gate.is_interleaved && layer.ffn_up.is_interleaved {
                             let ops = [
@@ -1934,27 +2083,61 @@ impl<'a> GlimmerGpuModel<'a> {
                                     qt: layer.ffn_up.exec_type,
                                 },
                             ];
-                            gpu::matmul_quant_wmma16_i8_il_fused(
-                                &state.work.verify_x_i8,
-                                &state.work.verify_x_scales,
-                                &state.work.verify_x_sum16,
-                                &ops,
-                                m,
-                                n_embd,
-                                Some(stream),
-                            )?;
+                            if m > 16 {
+                                gpu::matmul_quant_wmma32_i8_il_fused(
+                                    &state.work.verify_x_i8,
+                                    &state.work.verify_x_scales,
+                                    &state.work.verify_x_sum16,
+                                    &ops,
+                                    m,
+                                    n_embd,
+                                    Some(stream),
+                                )?;
+                            } else {
+                                gpu::matmul_quant_wmma16_i8_il_fused(
+                                    &state.work.verify_x_i8,
+                                    &state.work.verify_x_scales,
+                                    &state.work.verify_x_sum16,
+                                    &ops,
+                                    m,
+                                    n_embd,
+                                    Some(stream),
+                                )?;
+                            }
                         } else {
-                            verify_i8_matmul(&layer.ffn_gate, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.ffn_gate, None, m, n_ff, n_embd, stream)?;
-                            verify_i8_matmul(&layer.ffn_up, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.ffn_up, None, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.ffn_gate, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.ffn_gate, None, m, n_ff, n_embd, stream)?;
+                            verify_i8_matmul_m(&layer.ffn_up, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.ffn_up, None, m, n_ff, n_embd, stream)?;
                         }
                         gpu::swiglu_to_i8_blk256(&state.work.ffn_gate, &state.work.ffn_up, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16), m * n_ff, s)?;
-                        verify_i8_matmul(&layer.ffn_down, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.op_out, Some(&mut state.work.verify_splitk), m, n_embd, n_ff, stream)?;
+                        if layer.ffn_down.is_interleaved && n_embd == 6656 {
+                            let nsk = if m > 16 {
+                                gpu::matmul_quant_wmma32_i8_il_nosum(
+                                    &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16,
+                                    &layer.ffn_down.data, &mut state.work.op_out, &mut state.work.verify_splitk,
+                                    layer.ffn_down.exec_type, m, n_embd, n_ff, s,
+                                )?
+                            } else {
+                                gpu::matmul_quant_wmma16_i8_il_nosum(
+                                    &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16,
+                                    &layer.ffn_down.data, &mut state.work.op_out, &mut state.work.verify_splitk,
+                                    layer.ffn_down.exec_type, m, n_embd, n_ff, s,
+                                )?
+                            };
+                            let delta_src = if nsk > 1 { &state.work.verify_splitk } else { &state.work.op_out };
+                            gpu::post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+                                &mut state.work.x, delta_src, &layer.ffn_post_norm,
+                                next_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales,
+                                Some(&mut state.work.verify_x_sum16), m, n_embd, nsk, post_eps, eps, s,
+                            )?;
+                        } else {
+                            verify_i8_matmul_m(&layer.ffn_down, &state.work.verify_x_i8, &state.work.verify_x_scales, &state.work.verify_x_sum16, &mut state.work.op_out, Some(&mut state.work.verify_splitk), m, n_embd, n_ff, stream)?;
 
-                        gpu::post_norm_add_rms_norm_eps_to_i8_blk256(
-                            &mut state.work.x, &state.work.op_out, &layer.ffn_post_norm,
-                            next_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16),
-                            m, n_embd, post_eps, eps, s,
-                        )?;
+                            gpu::post_norm_add_rms_norm_eps_to_i8_blk256(
+                                &mut state.work.x, &state.work.op_out, &layer.ffn_post_norm,
+                                next_norm, &mut state.work.verify_x_i8, &mut state.work.verify_x_scales, Some(&mut state.work.verify_x_sum16),
+                                m, n_embd, post_eps, eps, s,
+                            )?;
+                        }
                     } else {
                         gpu::sigmoid_elem_gate_to_f16(&state.work.attn_out, &state.work.attn_gate, &mut state.work.verify_x_f16, m * q_dim, s)?;
                         gpu::matmul_quant_wmma16_f16(&state.work.verify_x_f16, &layer.attn_output.data, &mut state.work.op_out, Some(&mut state.work.verify_splitk), layer.attn_output.exec_type, m, n_embd, q_dim, s)?;
@@ -1985,7 +2168,7 @@ impl<'a> GlimmerGpuModel<'a> {
                 }
 
                 if use_iu8_verify {
-                    verify_i8_matmul(
+                    verify_i8_matmul_m(
                         &self.output_weight,
                         &state.work.verify_x_i8,
                         &state.work.verify_x_scales,
@@ -1998,33 +2181,68 @@ impl<'a> GlimmerGpuModel<'a> {
                         stream,
                     )?;
                 } else {
-                    gpu::matmul_quant_wmma16_f16(
+                    verify_f16_matmul(
+                        &self.output_weight,
                         &state.work.verify_x_f16,
-                        &self.output_weight.data,
                         &mut state.work.verify_logits,
                         None,
-                        self.output_weight.exec_type,
                         m,
                         self.cfg.n_vocab,
                         n_embd,
-                        s,
+                        stream,
                     )?;
                 }
-                gpu::argmax_batch_f32(&state.work.verify_logits, &mut state.work.verify_ids, m, self.cfg.n_vocab, s)?;
+                gpu::argmax_batch_fast_f32(
+                    &state.work.verify_logits,
+                    &mut state.work.verify_splitk,
+                    &mut state.work.verify_ids,
+                    m,
+                    self.cfg.n_vocab,
+                    s,
+                )?;
 
-                state.work.verify_graph = Some(stream.end_capture_instantiate()?);
-                state.work.verify_graph_key = key;
+                let exec = stream.end_capture_instantiate()?;
+                if m == 32 {
+                    state.work.verify32_graph = Some(exec);
+                    state.work.verify32_graph_key = key;
+                } else {
+                    state.work.verify_graph = Some(exec);
+                    state.work.verify_graph_key = key;
+                }
             }
 
-            self.lookup_embeddings_host(tokens, &mut state.work.host_embd_tmp);
+            let mut pad_tokens = [0usize; 32];
+            let mut pad_depths = [0i32; 32];
+            let mut pad_masks = [1i32; 32];
+            for i in 0..m {
+                if i < orig_m {
+                    pad_tokens[i] = tokens[i];
+                    pad_depths[i] = depths[i];
+                    pad_masks[i] = tree_masks[i];
+                } else {
+                    pad_tokens[i] = tokens[0];
+                    pad_depths[i] = 0;
+                    pad_masks[i] = 1;
+                }
+            }
+            self.lookup_embeddings_host(&pad_tokens[..m], &mut state.work.host_embd_tmp);
             gpu::copy_prefix_h2d(&mut state.work.x, &state.work.host_embd_tmp, s)?;
             let pos_i32 = [pos_start as i32];
             gpu::copy_prefix_h2d(&mut state.work.verify_pos, &pos_i32, s)?;
-            gpu::copy_prefix_h2d(&mut state.work.verify_depths, depths, s)?;
-            gpu::copy_prefix_h2d(&mut state.work.verify_tree_mask, tree_masks, s)?;
-            state.work.verify_graph.as_ref().unwrap().launch(stream)?;
-            let ids = state.work.verify_ids.to_vec(s)?;
-            return Ok(ids[..m].iter().map(|&v| v as usize).collect());
+            gpu::copy_prefix_h2d(&mut state.work.verify_depths, &pad_depths[..m], s)?;
+            gpu::copy_prefix_h2d(&mut state.work.verify_tree_mask, &pad_masks[..m], s)?;
+            if m == 32 {
+                state.work.verify32_graph.as_ref().unwrap().launch(stream)?;
+            } else {
+                state.work.verify_graph.as_ref().unwrap().launch(stream)?;
+            }
+            let ids = state.work.verify_ids.to_vec_prefix(orig_m, s)?;
+            return Ok(ids.into_iter().map(|v| v as usize).collect());
+        }
+
+        let m = orig_m;
+        if m > 16 {
+            return Err(format!("non-graph verify path expects m <= 16, got {m}"));
         }
 
         // Upload tree metadata for non-graph m < 16 path too
@@ -2038,7 +2256,7 @@ impl<'a> GlimmerGpuModel<'a> {
         gpu::rms_norm_no_weight_f32_inplace(&mut state.work.x, m, n_embd, eps, s)?;
         gpu::rms_norm_f32(&state.work.x, &self.layers[0].attn_norm, &mut state.work.norm_buf, m, n_embd, eps, s)?;
 
-        let use_wmma16 = self.output_weight.is_tile16;
+        let use_wmma16 = self.output_weight.is_wmma16_layout();
         let use_f32_verify = !use_wmma16 && std::env::var_os("SWIK_VERIFY_F32").is_some();
         if use_wmma16 {
             gpu::f32_to_f16(&state.work.norm_buf, &mut state.work.verify_x_f16, m * n_embd, s)?;
@@ -2179,16 +2397,15 @@ impl<'a> GlimmerGpuModel<'a> {
 
         // 3. Final LM head for all `m` tokens -> batch argmax (softcap is monotonic)
         if use_wmma16 {
-            gpu::matmul_quant_wmma16_f16(
+            verify_f16_matmul(
+                &self.output_weight,
                 &state.work.verify_x_f16,
-                &self.output_weight.data,
                 &mut state.work.verify_logits,
                 None,
-                self.output_weight.exec_type,
                 m,
                 self.cfg.n_vocab,
                 n_embd,
-                s,
+                stream,
             )?;
         } else if use_f32_verify {
             gpu::matmul_quant_f32(
@@ -2297,6 +2514,8 @@ pub struct GlimmerGpuWorkspace {
     pub verify_tree_mask: DeviceBuf<i32>,
     pub verify_graph: Option<GpuGraphExec>,
     pub verify_graph_key: (usize, usize, usize),
+    pub verify32_graph: Option<GpuGraphExec>,
+    pub verify32_graph_key: (usize, usize, usize),
 }
 
 /// Convenience wrapper that owns one session and one workspace.  Existing
@@ -2323,35 +2542,36 @@ impl GlimmerGpuState {
 impl GlimmerGpuWorkspace {
     pub fn new(cfg: &GlimmerConfig, max_batch: usize) -> Result<Self, String> {
         let mb = max_batch.max(1);
+        let mb_v = mb.max(32);
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         let work = GlimmerGpuWorkspace {
             max_batch: mb,
-            host_embd_tmp: Vec::with_capacity(mb * cfg.n_embd),
-            x: DeviceBuf::alloc(mb * cfg.n_embd)?,
-            norm_buf: DeviceBuf::alloc(mb * cfg.n_embd)?,
-            op_out: DeviceBuf::alloc(mb * cfg.n_embd)?,
+            host_embd_tmp: Vec::with_capacity(mb_v * cfg.n_embd),
+            x: DeviceBuf::alloc(mb_v * cfg.n_embd)?,
+            norm_buf: DeviceBuf::alloc(mb_v * cfg.n_embd)?,
+            op_out: DeviceBuf::alloc(mb_v * cfg.n_embd)?,
             last_x_buf: DeviceBuf::alloc(cfg.n_embd)?,
             last_norm_buf: DeviceBuf::alloc(cfg.n_embd)?,
-            q: DeviceBuf::alloc(mb * q_dim)?,
-            k: DeviceBuf::alloc(mb * kv_dim)?,
-            v: DeviceBuf::alloc(mb * kv_dim)?,
-            attn_gate: DeviceBuf::alloc(mb * q_dim)?,
-            attn_out: DeviceBuf::alloc(mb * q_dim)?,
-            ffn_gate: DeviceBuf::alloc(mb * cfg.n_ff)?,
-            ffn_up: DeviceBuf::alloc(mb * cfg.n_ff)?,
-            ffn_hidden: DeviceBuf::alloc(mb * cfg.n_ff)?,
+            q: DeviceBuf::alloc(mb_v * q_dim)?,
+            k: DeviceBuf::alloc(mb_v * kv_dim)?,
+            v: DeviceBuf::alloc(mb_v * kv_dim)?,
+            attn_gate: DeviceBuf::alloc(mb_v * q_dim)?,
+            attn_out: DeviceBuf::alloc(mb_v * q_dim)?,
+            ffn_gate: DeviceBuf::alloc(mb_v * cfg.n_ff)?,
+            ffn_up: DeviceBuf::alloc(mb_v * cfg.n_ff)?,
+            ffn_hidden: DeviceBuf::alloc(mb_v * cfg.n_ff)?,
             q8_1_buf: DeviceBuf::alloc((cfg.n_ff.max(cfg.n_embd).max(q_dim) / 32) * 40)?,
             q8_1_ffn_buf: DeviceBuf::alloc((cfg.n_ff / 32) * 40)?,
             verify_q8_1_buf: DeviceBuf::alloc((16 * cfg.n_embd / 32) * 40)?,
             verify_q8_1_ffn_buf: DeviceBuf::alloc((16 * cfg.n_ff / 32) * 40)?,
-            verify_x_f16: DeviceBuf::alloc(16 * cfg.n_ff.max(cfg.n_embd))?,
-            verify_x_i8: DeviceBuf::alloc(16 * cfg.n_ff.max(cfg.n_embd))?,
-            verify_x_scales: DeviceBuf::alloc(16 * (cfg.n_ff.max(cfg.n_embd) / 256).max(1))?,
-            verify_x_sum16: DeviceBuf::alloc(16 * (cfg.n_ff.max(cfg.n_embd) / 16).max(1))?,
-            verify_splitk: DeviceBuf::alloc(8 * 16 * 8192)?,
-            verify_logits: DeviceBuf::alloc(16 * cfg.n_vocab)?,
-            verify_ids: DeviceBuf::alloc(16)?,
+            verify_x_f16: DeviceBuf::alloc(32 * cfg.n_ff.max(cfg.n_embd))?,
+            verify_x_i8: DeviceBuf::alloc(32 * cfg.n_ff.max(cfg.n_embd))?,
+            verify_x_scales: DeviceBuf::alloc(32 * (cfg.n_ff.max(cfg.n_embd) / 256).max(1))?,
+            verify_x_sum16: DeviceBuf::alloc(32 * (cfg.n_ff.max(cfg.n_embd) / 16).max(1))?,
+            verify_splitk: DeviceBuf::alloc(8 * 32 * 8192)?,
+            verify_logits: DeviceBuf::alloc(32 * cfg.n_vocab)?,
+            verify_ids: DeviceBuf::alloc(32)?,
             w_f16_scratch: DeviceBuf::alloc(if mb >= 2 { cfg.n_ff * cfg.n_embd } else { 1 })?,
             x_f16_scratch: DeviceBuf::alloc(if mb >= 2 { mb * cfg.n_ff } else { 1 })?,
             x_i8_scratch: DeviceBuf::alloc(if mb >= 2 { mb * cfg.n_ff } else { 1 })?,
@@ -2363,10 +2583,12 @@ impl GlimmerGpuWorkspace {
             decode_graph: None,
             decode_graph_key: (0, 0),
             verify_pos: DeviceBuf::alloc(1)?,
-            verify_depths: DeviceBuf::alloc(16)?,
-            verify_tree_mask: DeviceBuf::alloc(16)?,
+            verify_depths: DeviceBuf::alloc(32)?,
+            verify_tree_mask: DeviceBuf::alloc(32)?,
             verify_graph: None,
             verify_graph_key: (0, 0, 0),
+            verify32_graph: None,
+            verify32_graph_key: (0, 0, 0),
         };
         Ok(work)
     }

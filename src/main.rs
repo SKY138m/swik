@@ -60,7 +60,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut gpu_device = 0i32;
     let mut prefill_chunk = None;
     let mut draft = None;
-    let mut draft_k = 15usize;
+    let mut draft_k = 31usize;
     let mut use_suffix = false;
     let mut no_tree = false;
     let mut no_probe = false;
@@ -481,7 +481,7 @@ fn run_glimmer(cli: &CliArgs, gguf: &GgufFile, tok: &Tokenizer) -> Result<(), St
     let max_seq = prompt_tokens.len() + max_tokens + 32;
     let mut dflash: Option<DFlashRuntime> = if let Some((df_model, t_df)) = loaded_draft {
         let df_state = DFlashState::new(&df_model.cfg, model.cfg.n_vocab, max_seq)?;
-        let tap_cap = chunk.max(16) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
+        let tap_cap = chunk.max(32) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
         let taps = DeviceBuf::<f32>::alloc(tap_cap)?;
         eprintln!(
             "[swik] loaded DFlash-2 ({} layers, k={}) in {:.2}s",

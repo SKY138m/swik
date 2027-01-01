@@ -782,6 +782,135 @@ __global__ __launch_bounds__(256) void dflash_conv_add_rms_norm_f32_kernel(
     }
 }
 
+struct ArgmaxPair {
+    float   val;
+    int32_t idx;
+};
+
+__global__ __launch_bounds__(256) void argmax_batch_pass1_f32_kernel(
+    const float* __restrict__ logits,
+    ArgmaxPair* __restrict__  parts,
+    int32_t                   n_vocab,
+    int32_t                   n_blocks
+) {
+    const int row = blockIdx.y;
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* r = logits + static_cast<size_t>(row) * n_vocab;
+
+    float best_val = -FLT_MAX;
+    int32_t best_idx = 0;
+    const int start = bid * 1024 + tid * 4;
+    if (start + 3 < n_vocab) {
+        const float4 v = *reinterpret_cast<const float4*>(r + start);
+        if (v.x > best_val || (v.x == best_val && start < best_idx))     { best_val = v.x; best_idx = start; }
+        if (v.y > best_val || (v.y == best_val && start + 1 < best_idx)) { best_val = v.y; best_idx = start + 1; }
+        if (v.z > best_val || (v.z == best_val && start + 2 < best_idx)) { best_val = v.z; best_idx = start + 2; }
+        if (v.w > best_val || (v.w == best_val && start + 3 < best_idx)) { best_val = v.w; best_idx = start + 3; }
+    } else {
+        for (int i = start; i < start + 4 && i < n_vocab; ++i) {
+            const float v = r[i];
+            if (v > best_val || (v == best_val && i < best_idx)) { best_val = v; best_idx = i; }
+        }
+    }
+
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_val, off);
+        const int32_t oi = __shfl_xor(best_idx, off);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+    }
+    if ((tid & 31) == 0) {
+        s_val[tid >> 5] = best_val;
+        s_idx[tid >> 5] = best_idx;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    if (tid == 0) {
+        float bv = s_val[0];
+        int32_t bi = s_idx[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) { bv = s_val[w]; bi = s_idx[w]; }
+        }
+        parts[static_cast<size_t>(row) * n_blocks + bid] = {bv, bi};
+    }
+}
+
+__global__ __launch_bounds__(256) void argmax_batch_pass2_f32_kernel(
+    const ArgmaxPair* __restrict__ parts,
+    int32_t* __restrict__          out_ids,
+    int32_t                        n_blocks
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const ArgmaxPair* p = parts + static_cast<size_t>(row) * n_blocks;
+    float best_val = -FLT_MAX;
+    int32_t best_idx = 0;
+    for (int i = tid; i < n_blocks; i += 256) {
+        const ArgmaxPair ap = p[i];
+        if (ap.val > best_val || (ap.val == best_val && ap.idx < best_idx)) {
+            best_val = ap.val;
+            best_idx = ap.idx;
+        }
+    }
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_val, off);
+        const int32_t oi = __shfl_xor(best_idx, off);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+    }
+    if ((tid & 31) == 0) {
+        s_val[tid >> 5] = best_val;
+        s_idx[tid >> 5] = best_idx;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    if (tid == 0) {
+        float bv = s_val[0];
+        int32_t bi = s_idx[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) { bv = s_val[w]; bi = s_idx[w]; }
+        }
+        out_ids[row] = bi;
+    }
+}
+
+int32_t my_hip_argmax_batch_fast_f32(
+    const float* logits,
+    void*        scratch,
+    int32_t*     out_ids,
+    int32_t      m,
+    int32_t      n_vocab,
+    void*        stream
+) {
+    if (m <= 0 || n_vocab <= 0 || !scratch) return static_cast<int32_t>(hipErrorInvalidValue);
+    const int n_blocks = (n_vocab + 1023) / 1024;
+    auto* parts = reinterpret_cast<ArgmaxPair*>(scratch);
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        argmax_batch_pass1_f32_kernel,
+        dim3(static_cast<unsigned int>(n_blocks), static_cast<unsigned int>(m)),
+        dim3(256), 0, st,
+        logits, parts, n_vocab, n_blocks
+    );
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return static_cast<int32_t>(err);
+    hipLaunchKernelGGL(
+        argmax_batch_pass2_f32_kernel,
+        dim3(static_cast<unsigned int>(m)), dim3(256), 0, st,
+        parts, out_ids, n_blocks
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
 int32_t my_hip_argmax_batch_f32(
     const float* logits,
     int32_t*     out_ids,
@@ -794,6 +923,169 @@ int32_t my_hip_argmax_batch_f32(
         argmax_batch_f32_kernel,
         dim3(m), dim3(256), 0, static_cast<hipStream_t>(stream),
         logits, out_ids, n_vocab
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+struct Topk16Pair {
+    float   val;
+    int32_t idx;
+};
+
+constexpr int kTopkChunks = 32;
+
+// Pass 1: (kTopkChunks, m) blocks x 256 threads, float4 coalesced loads -> exact per-chunk Top-16.
+__global__ __launch_bounds__(256) void topk16_pass1_f32_kernel(
+    const float* __restrict__ logits,
+    Topk16Pair* __restrict__  partials, // [m, kTopkChunks, 16]
+    int32_t                   n_vocab
+) {
+    const int chunk = blockIdx.x;
+    const int row   = blockIdx.y;
+    const int tid   = threadIdx.x; // 0..255
+    const float* r  = logits + static_cast<size_t>(row) * n_vocab;
+
+    const int n_vec4 = n_vocab >> 2;
+    const int v_start = (chunk * n_vec4) / kTopkChunks;
+    const int v_end   = ((chunk + 1) * n_vec4) / kTopkChunks;
+    const float4* r4  = reinterpret_cast<const float4*>(r);
+
+    float   bv[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    int32_t bi[4] = {0, 0, 0, 0};
+
+    auto consider = [&](float v, int32_t idx) {
+        if (v > bv[3] || (v == bv[3] && idx < bi[3])) {
+            int pos = 3;
+            while (pos > 0 && (v > bv[pos - 1] || (v == bv[pos - 1] && idx < bi[pos - 1]))) {
+                bv[pos] = bv[pos - 1];
+                bi[pos] = bi[pos - 1];
+                --pos;
+            }
+            bv[pos] = v;
+            bi[pos] = idx;
+        }
+    };
+
+    for (int vi = v_start + tid; vi < v_end; vi += 256) {
+        const float4 fv = r4[vi];
+        const int32_t base = vi << 2;
+        consider(fv.x, base + 0);
+        consider(fv.y, base + 1);
+        consider(fv.z, base + 2);
+        consider(fv.w, base + 3);
+    }
+    if (chunk == kTopkChunks - 1) {
+        const int tail = (n_vec4 << 2) + tid;
+        if (tail < n_vocab) consider(r[tail], tail);
+    }
+
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    int cur_slot = 0;
+    Topk16Pair* out = partials + (static_cast<size_t>(row) * kTopkChunks + chunk) * 16;
+
+    for (int k = 0; k < 16; ++k) {
+        s_val[tid] = (cur_slot < 4) ? bv[cur_slot] : -FLT_MAX;
+        s_idx[tid] = (cur_slot < 4) ? bi[cur_slot] : 0;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_val[tid + s] > s_val[tid] ||
+                    (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                    s_val[tid] = s_val[tid + s];
+                    s_idx[tid] = s_idx[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        const int32_t win_idx = s_idx[0];
+        if (tid == 0) {
+            out[k] = Topk16Pair{s_val[0], win_idx};
+        }
+        if (cur_slot < 4 && bi[cur_slot] == win_idx) {
+            ++cur_slot;
+        }
+        __syncthreads();
+    }
+}
+
+// Pass 2: m blocks x 512 threads (32 chunks x 16 = 512 candidates) -> exact Top-16.
+__global__ __launch_bounds__(512) void topk16_pass2_f32_kernel(
+    const Topk16Pair* __restrict__ partials, // [m, 512]
+    int32_t* __restrict__          out_ids,
+    float* __restrict__            out_scores,
+    float                          scale,
+    float                          softcap
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 0..511
+    const Topk16Pair p = partials[static_cast<size_t>(row) * (kTopkChunks * 16) + tid];
+    float   my_val = p.val;
+    int32_t my_idx = p.idx;
+
+    __shared__ float   s_val[512];
+    __shared__ int32_t s_idx[512];
+
+    for (int k = 0; k < 16; ++k) {
+        s_val[tid] = my_val;
+        s_idx[tid] = my_idx;
+        __syncthreads();
+        for (int s = 256; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_val[tid + s] > s_val[tid] ||
+                    (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                    s_val[tid] = s_val[tid + s];
+                    s_idx[tid] = s_idx[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        const int32_t win_idx = s_idx[0];
+        if (tid == 0) {
+            out_ids[row * 16 + k] = win_idx;
+            const float raw = s_val[0];
+            const float sc = (softcap > 0.0f)
+                ? (softcap * tanhf((raw * scale) / softcap))
+                : (raw * scale);
+            out_scores[row * 16 + k] = sc;
+        }
+        if (my_idx == win_idx && my_val == s_val[0]) {
+            my_val = -FLT_MAX;
+        }
+        __syncthreads();
+    }
+}
+
+int32_t my_hip_topk16_logits_fast_f32(
+    const float* logits,
+    void*        scratch,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    float        scale,
+    float        softcap,
+    void*        stream
+) {
+    if (!logits || !scratch || !out_ids || !out_scores || m <= 0 || n_vocab < 16) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    if (n_vocab < kTopkChunks * 64) {
+        return my_hip_topk16_logits_f32(logits, out_ids, out_scores, m, n_vocab, scale, softcap, stream);
+    }
+    Topk16Pair* partials = reinterpret_cast<Topk16Pair*>(scratch);
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        topk16_pass1_f32_kernel,
+        dim3(kTopkChunks, m), dim3(256), 0, st,
+        logits, partials, n_vocab
+    );
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return static_cast<int32_t>(err);
+    hipLaunchKernelGGL(
+        topk16_pass2_f32_kernel,
+        dim3(m), dim3(512), 0, st,
+        partials, out_ids, out_scores, scale, softcap
     );
     return static_cast<int32_t>(hipGetLastError());
 }

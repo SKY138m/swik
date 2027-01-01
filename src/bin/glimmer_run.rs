@@ -25,10 +25,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dump_logits: Option<PathBuf> = None;
     let mut dump_x: Option<PathBuf> = None;
     let mut dump_all_top1: Option<PathBuf> = None;
+    let mut tf_dump: Option<PathBuf> = None;
+    let mut tf_prefix: usize = 0;
+    let mut tf_width: usize = 16;
     let mut prefill_chunk: usize = 3072;
     let mut do_profile = false;
     let mut draft_path: Option<PathBuf> = None;
-    let mut draft_k: usize = 15;
+    let mut draft_k: usize = 31;
     let mut use_suffix = false;
     let mut stop_eos = false;
     let mut no_tree = false;
@@ -61,6 +64,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dump-all-top1" => {
                 dump_all_top1 = Some(PathBuf::from(args.next().ok_or("missing --dump-all-top1")?));
+            }
+            "--tf-dump" => {
+                tf_dump = Some(PathBuf::from(args.next().ok_or("missing --tf-dump")?));
+            }
+            "--tf-prefix" => {
+                tf_prefix = args.next().ok_or("missing --tf-prefix")?.parse()?;
+            }
+            "--tf-width" => {
+                tf_width = args.next().ok_or("missing --tf-width")?.parse()?;
             }
             "--profile" => {
                 do_profile = true;
@@ -109,17 +121,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let is_eos = |tok: usize| -> bool { stop_eos && eos_ids.contains(&tok) };
-    let use_tile16 = (draft_path.is_some() || use_suffix) && std::env::var_os("SWIK_VERIFY_Q8_1").is_none();
+    let use_tile16 = (draft_path.is_some() || use_suffix || (tf_dump.is_some() && tf_width > 1))
+        && std::env::var_os("SWIK_VERIFY_Q8_1").is_none();
     let model = GlimmerGpuModel::load_with_tile16(&gguf, use_tile16, &stream)?;
-    let max_seq = tokens.len() + max_tokens + 32;
-    let chunk = prefill_chunk.min(tokens.len()).max(1);
+    let max_seq = tokens.len() + max_tokens + 64;
+    let prefill_len = if tf_dump.is_some() && tf_prefix > 0 && tf_prefix < tokens.len() {
+        tf_prefix
+    } else {
+        tokens.len()
+    };
+    let chunk = prefill_chunk.min(prefill_len).max(1);
 
     let mut dflash: Option<DFlashRuntime> = if let Some(ref dp) = draft_path {
         let t_df = Instant::now();
         let df_gguf = GgufFile::open(dp)?;
         let df_model = DFlashModel::load(&df_gguf, &model, &stream)?;
         let df_state = DFlashState::new(&df_model.cfg, model.cfg.n_vocab, max_seq)?;
-        let tap_cap = chunk.max(16) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
+        let tap_cap = chunk.max(32) * df_model.cfg.target_layers.len() * model.cfg.n_embd;
         let taps = DeviceBuf::<f32>::alloc(tap_cap)?;
         eprintln!(
             "[glimmer_run] loaded DFlash-2 ({} layers, k={}) in {:.2}s",
@@ -143,27 +161,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // The model adapter owns the workspace; each use creates only a session.
-    let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(16))?;
+    let workspace = GlimmerGpuWorkspace::new(&model.cfg, chunk.max(32))?;
     let mut engine = GlimmerModel::new(&model, &stream, chunk, workspace);
     let mut session = engine.new_session(max_seq)?;
     let use_spec = dflash.is_some() || use_suffix;
 
     // Prefill.  The normal greedy path goes through the model-independent
     // Model trait; profiling and tap/dump paths keep the GPU-specific calls.
-    let use_generic = !use_spec && !do_profile
+    let use_generic = !use_spec && !do_profile && tf_dump.is_none()
         && dump_x.is_none() && dump_all_top1.is_none() && max_layers.is_none()
         && dump_logits.is_none();
     let t_pre = Instant::now();
     let mut pos = 0usize;
     let mut first_next = 0usize;
     if use_generic {
-        let out = engine.prefill(&mut session, &tokens, Select::Greedy)?;
+        let out = engine.prefill(&mut session, &tokens[..prefill_len], Select::Greedy)?;
         first_next = pick_one(out)?;
-        pos = tokens.len();
+        pos = prefill_len;
     } else {
-        while pos < tokens.len() {
-            let end = (pos + chunk).min(tokens.len());
-            let is_last = end == tokens.len();
+        while pos < prefill_len {
+            let end = (pos + chunk).min(prefill_len);
+            let is_last = end == prefill_len;
             if let Some(ref mut df) = dflash {
                 let tap_layers = df.model.cfg.target_layers.clone();
                 if let Some(tok) = engine.forward_chunk(
@@ -189,15 +207,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             pos = end;
         }
-        session.pos = tokens.len();
+        session.pos = prefill_len;
     }
     let pre_s = t_pre.elapsed().as_secs_f32();
     eprintln!(
         "[glimmer prefill] {} tokens in {:.3}s ({:.1} tok/s)",
-        tokens.len(),
+        prefill_len,
         pre_s,
-        tokens.len() as f32 / pre_s.max(1e-6)
+        prefill_len as f32 / pre_s.max(1e-6)
     );
+
+    if let Some(ref tf_path) = tf_dump {
+        let n_vocab = model.cfg.n_vocab;
+        let lscale = model.cfg.logit_scale;
+        let scap = model.cfg.logit_softcap;
+        let mut f = File::create(tf_path)?;
+        let mut n_dumped = 0usize;
+        let mut off = prefill_len;
+        let mut row_buf = vec![0.0f32; n_vocab];
+        while off < tokens.len() {
+            if tf_width <= 1 {
+                let _ = model.forward_batch(&tokens[off..off + 1], pos, &mut engine.run(&mut session), &stream, true, None)?;
+                let raw = engine.work.logits.to_vec(Some(&stream))?;
+                for i in 0..n_vocab {
+                    let v = raw[i];
+                    row_buf[i] = if scap > 0.0 {
+                        scap * ((v * lscale) / scap).tanh()
+                    } else {
+                        v * lscale
+                    };
+                }
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(row_buf.as_ptr() as *const u8, n_vocab * 4)
+                };
+                f.write_all(bytes)?;
+                pos += 1;
+                off += 1;
+                n_dumped += 1;
+            } else {
+                let m = (tokens.len() - off).min(tf_width.min(32));
+                let depths: Vec<i32> = (0..m as i32).collect();
+                let masks: Vec<i32> = (0..m).map(|i| {
+                    if i == 31 { -1i32 } else { ((1u32 << (i + 1)) - 1) as i32 }
+                }).collect();
+                let _ = model.forward_verify_tree(
+                    &tokens[off..off + m],
+                    &depths,
+                    &masks,
+                    pos,
+                    &mut engine.run(&mut session),
+                    &stream,
+                    None,
+                )?;
+                let all_raw = engine.work.verify_logits.to_vec(Some(&stream))?;
+                for r in 0..m {
+                    let raw = &all_raw[r * n_vocab..(r + 1) * n_vocab];
+                    for i in 0..n_vocab {
+                        let v = raw[i];
+                        row_buf[i] = if scap > 0.0 {
+                            scap * ((v * lscale) / scap).tanh()
+                        } else {
+                            v * lscale
+                        };
+                    }
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(row_buf.as_ptr() as *const u8, n_vocab * 4)
+                    };
+                    f.write_all(bytes)?;
+                }
+                pos += m;
+                off += m;
+                n_dumped += m;
+            }
+        }
+        eprintln!(
+            "[glimmer tf_dump] dumped {} positions (width={}, n_vocab={}) to {}",
+            n_dumped,
+            tf_width,
+            n_vocab,
+            tf_path.display()
+        );
+        return Ok(());
+    }
 
     if let Some(ref xp) = dump_x {
         let x_vec = engine.work.x.to_vec(Some(&stream))?;

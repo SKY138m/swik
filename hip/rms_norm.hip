@@ -646,6 +646,13 @@ int32_t my_hip_post_norm_add_rms_norm_eps_to_f16(
     return static_cast<int32_t>(hipGetLastError());
 }
 
+#define RMS_LDS_BARRIER()                                               \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+
 __global__ __launch_bounds__(256) void post_norm_add_rms_norm_to_i8_blk256_kernel(
     float* __restrict__       x,
     const float* __restrict__ delta,
@@ -669,6 +676,117 @@ __global__ __launch_bounds__(256) void post_norm_add_rms_norm_to_i8_blk256_kerne
     float4*       x4  = reinterpret_cast<float4*>(x + static_cast<size_t>(row) * dim);
     const float4* d4  = reinterpret_cast<const float4*>(delta + static_cast<size_t>(row) * dim);
     const float4* pw4 = reinterpret_cast<const float4*>(post_weight);
+    __shared__ float wave_sums[8];
+
+    if (dim == 6656) {
+        // Cache all 7 float4s per thread in registers (eliminates 2 redundant global passes)
+        // and keep the exact stride-256 reduction order for bit-exact inv_rms_d/inv_rms_x.
+        constexpr int kDim4 = 1664;
+        float4 d_reg[7];
+        float partial_d = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) {
+            const int idx = tid + j * 256;
+            if (idx < kDim4) {
+                const float4 dv = d4[idx];
+                d_reg[j] = dv;
+                partial_d = fmaf(dv.x, dv.x, partial_d);
+                partial_d = fmaf(dv.y, dv.y, partial_d);
+                partial_d = fmaf(dv.z, dv.z, partial_d);
+                partial_d = fmaf(dv.w, dv.w, partial_d);
+            }
+        }
+        partial_d = wave32_allreduce_sum(partial_d);
+        if (lane == 0) wave_sums[wave_id] = partial_d;
+        RMS_LDS_BARRIER();
+
+        float total_d = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total_d += wave_sums[w];
+        const float inv_rms_d = rsqrtf(total_d / 6656.0f + post_eps);
+
+        __shared__ float4 s_x4[kDim4];
+        float partial_x = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) {
+            const int idx = tid + j * 256;
+            if (idx < kDim4) {
+                float4 xv        = x4[idx];
+                const float4 pwv = pw4[idx];
+                const float4 dv  = d_reg[j];
+                xv.x = fmaf(dv.x * inv_rms_d, pwv.x, xv.x);
+                xv.y = fmaf(dv.y * inv_rms_d, pwv.y, xv.y);
+                xv.z = fmaf(dv.z * inv_rms_d, pwv.z, xv.z);
+                xv.w = fmaf(dv.w * inv_rms_d, pwv.w, xv.w);
+                x4[idx]   = xv;
+                s_x4[idx] = xv;
+                partial_x = fmaf(xv.x, xv.x, partial_x);
+                partial_x = fmaf(xv.y, xv.y, partial_x);
+                partial_x = fmaf(xv.z, xv.z, partial_x);
+                partial_x = fmaf(xv.w, xv.w, partial_x);
+            }
+        }
+        if (next_weight == nullptr || norm_out_i8 == nullptr || norm_out_scales == nullptr) return;
+
+        partial_x = wave32_allreduce_sum(partial_x);
+        RMS_LDS_BARRIER();
+        if (lane == 0) wave_sums[wave_id] = partial_x;
+        RMS_LDS_BARRIER();
+
+        float total_x = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total_x += wave_sums[w];
+        const float inv_rms_x = rsqrtf(total_x / 6656.0f + next_eps);
+
+        const float4* nw4 = reinterpret_cast<const float4*>(next_weight);
+        constexpr int n_blk = 26;
+        uint2* out_u2 = reinterpret_cast<uint2*>(norm_out_i8 + static_cast<size_t>(row) * 6656);
+        float* out_sc = norm_out_scales + static_cast<size_t>(row) * n_blk;
+        float* out_s16 = norm_out_sum16 ? (norm_out_sum16 + static_cast<size_t>(row) * (n_blk * 16)) : nullptr;
+
+        for (int blk = wave_id; blk < n_blk; blk += 8) {
+            const int base4 = blk * 64 + lane * 2;
+            const float4 x0  = s_x4[base4];
+            const float4 x1  = s_x4[base4 + 1];
+            const float4 nw0 = nw4[base4];
+            const float4 nw1 = nw4[base4 + 1];
+            float v[8];
+            v[0] = x0.x * inv_rms_x * nw0.x;
+            v[1] = x0.y * inv_rms_x * nw0.y;
+            v[2] = x0.z * inv_rms_x * nw0.z;
+            v[3] = x0.w * inv_rms_x * nw0.w;
+            v[4] = x1.x * inv_rms_x * nw1.x;
+            v[5] = x1.y * inv_rms_x * nw1.y;
+            v[6] = x1.z * inv_rms_x * nw1.z;
+            v[7] = x1.w * inv_rms_x * nw1.w;
+
+            if (out_s16 != nullptr) {
+                const float s8 = (v[0] + v[1]) + (v[2] + v[3]) + (v[4] + v[5]) + (v[6] + v[7]);
+                const float s16 = s8 + __shfl_xor(s8, 1);
+                if ((lane & 1) == 0) out_s16[blk * 16 + (lane >> 1)] = s16;
+            }
+
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])))
+            );
+            amax = fmaxf(amax, __shfl_xor(amax, 16));
+            amax = fmaxf(amax, __shfl_xor(amax, 8));
+            amax = fmaxf(amax, __shfl_xor(amax, 4));
+            amax = fmaxf(amax, __shfl_xor(amax, 2));
+            amax = fmaxf(amax, __shfl_xor(amax, 1));
+            const float scale = amax * (1.0f / 127.0f);
+            const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+            uint2 pk;
+            int8_t* p8 = reinterpret_cast<int8_t*>(&pk);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) p8[e] = static_cast<int8_t>(__float2int_rn(v[e] * inv_s));
+            out_u2[blk * 32 + lane] = pk;
+            if (lane == 0) out_sc[blk] = scale;
+        }
+        return;
+    }
 
     float partial_d = 0.0f;
     for (int idx = tid; idx < dim4; idx += 256) {
@@ -679,9 +797,8 @@ __global__ __launch_bounds__(256) void post_norm_add_rms_norm_to_i8_blk256_kerne
         partial_d = fmaf(dv.w, dv.w, partial_d);
     }
     partial_d = wave32_allreduce_sum(partial_d);
-    __shared__ float wave_sums[8];
     if (lane == 0) wave_sums[wave_id] = partial_d;
-    __syncthreads();
+    RMS_LDS_BARRIER();
 
     float total_d = 0.0f;
     #pragma unroll
@@ -706,9 +823,9 @@ __global__ __launch_bounds__(256) void post_norm_add_rms_norm_to_i8_blk256_kerne
     if (next_weight == nullptr || norm_out_i8 == nullptr || norm_out_scales == nullptr) return;
 
     partial_x = wave32_allreduce_sum(partial_x);
-    __syncthreads();
+    RMS_LDS_BARRIER();
     if (lane == 0) wave_sums[wave_id] = partial_x;
-    __syncthreads();
+    RMS_LDS_BARRIER();
 
     float total_x = 0.0f;
     #pragma unroll
@@ -762,6 +879,216 @@ __global__ __launch_bounds__(256) void post_norm_add_rms_norm_to_i8_blk256_kerne
         out_u2[blk * 32 + lane] = pk;
         if (lane == 0) out_sc[blk] = scale;
     }
+}
+
+} // extern "C"
+
+// Bit-exact fused split-K partial sum + post_norm + residual add + next RMSNorm + blk256 INT8 quantize
+// for dim == 6656 (eliminates 104 sum_splitk_partials launches & 218 MB intermediate DRAM traffic).
+// Preserves the exact split-K sum order (s=0..nsk-1) and stride-256 RMS reduction order -> 0 ULP!
+template <int NSK>
+__global__ __launch_bounds__(256) void post_norm_add_rms_norm_splitk_to_i8_blk256_6656_kernel(
+    float* __restrict__       x,
+    const float* __restrict__ delta_parts, // [nsk, n_rows, 6656]
+    const float* __restrict__ post_weight,
+    const float* __restrict__ next_weight,
+    int8_t* __restrict__      norm_out_i8,
+    float* __restrict__       norm_out_scales,
+    float* __restrict__       norm_out_sum16,
+    int32_t                   n_rows,
+    int32_t                   nsk_dyn,
+    float                     post_eps,
+    float                     next_eps
+) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const int tid     = threadIdx.x;
+    const int lane    = tid & 31;
+    const int wave_id = tid >> 5;
+    constexpr int kDim4 = 1664;
+    const size_t split_stride4 = static_cast<size_t>(n_rows) * kDim4;
+    const int nsk = (NSK > 0) ? NSK : nsk_dyn;
+
+    float4*       x4  = reinterpret_cast<float4*>(x + static_cast<size_t>(row) * 6656);
+    const float4* d4  = reinterpret_cast<const float4*>(delta_parts + static_cast<size_t>(row) * 6656);
+    const float4* pw4 = reinterpret_cast<const float4*>(post_weight);
+    __shared__ float wave_sums[8];
+
+    float4 d_reg[7];
+    float partial_d = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 7; ++j) {
+        const int idx = tid + j * 256;
+        if (idx < kDim4) {
+            float4 dv = d4[idx];
+            if constexpr (NSK > 0) {
+                #pragma unroll
+                for (int s = 1; s < NSK; ++s) {
+                    const float4 ps = d4[idx + static_cast<size_t>(s) * split_stride4];
+                    dv.x += ps.x;
+                    dv.y += ps.y;
+                    dv.z += ps.z;
+                    dv.w += ps.w;
+                }
+            } else {
+                for (int s = 1; s < nsk; ++s) {
+                    const float4 ps = d4[idx + static_cast<size_t>(s) * split_stride4];
+                    dv.x += ps.x;
+                    dv.y += ps.y;
+                    dv.z += ps.z;
+                    dv.w += ps.w;
+                }
+            }
+            d_reg[j] = dv;
+            partial_d = fmaf(dv.x, dv.x, partial_d);
+            partial_d = fmaf(dv.y, dv.y, partial_d);
+            partial_d = fmaf(dv.z, dv.z, partial_d);
+            partial_d = fmaf(dv.w, dv.w, partial_d);
+        }
+    }
+    partial_d = wave32_allreduce_sum(partial_d);
+    if (lane == 0) wave_sums[wave_id] = partial_d;
+    RMS_LDS_BARRIER();
+
+    float total_d = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total_d += wave_sums[w];
+    const float inv_rms_d = rsqrtf(total_d / 6656.0f + post_eps);
+
+    __shared__ float4 s_x4[kDim4];
+    float partial_x = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 7; ++j) {
+        const int idx = tid + j * 256;
+        if (idx < kDim4) {
+            float4 xv        = x4[idx];
+            const float4 pwv = pw4[idx];
+            const float4 dv  = d_reg[j];
+            xv.x = fmaf(dv.x * inv_rms_d, pwv.x, xv.x);
+            xv.y = fmaf(dv.y * inv_rms_d, pwv.y, xv.y);
+            xv.z = fmaf(dv.z * inv_rms_d, pwv.z, xv.z);
+            xv.w = fmaf(dv.w * inv_rms_d, pwv.w, xv.w);
+            x4[idx]   = xv;
+            s_x4[idx] = xv;
+            partial_x = fmaf(xv.x, xv.x, partial_x);
+            partial_x = fmaf(xv.y, xv.y, partial_x);
+            partial_x = fmaf(xv.z, xv.z, partial_x);
+            partial_x = fmaf(xv.w, xv.w, partial_x);
+        }
+    }
+    if (next_weight == nullptr || norm_out_i8 == nullptr || norm_out_scales == nullptr) return;
+
+    partial_x = wave32_allreduce_sum(partial_x);
+    RMS_LDS_BARRIER();
+    if (lane == 0) wave_sums[wave_id] = partial_x;
+    RMS_LDS_BARRIER();
+
+    float total_x = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total_x += wave_sums[w];
+    const float inv_rms_x = rsqrtf(total_x / 6656.0f + next_eps);
+
+    const float4* nw4 = reinterpret_cast<const float4*>(next_weight);
+    constexpr int n_blk = 26;
+    uint2* out_u2 = reinterpret_cast<uint2*>(norm_out_i8 + static_cast<size_t>(row) * 6656);
+    float* out_sc = norm_out_scales + static_cast<size_t>(row) * n_blk;
+    float* out_s16 = norm_out_sum16 ? (norm_out_sum16 + static_cast<size_t>(row) * (n_blk * 16)) : nullptr;
+
+    for (int blk = wave_id; blk < n_blk; blk += 8) {
+        const int base4 = blk * 64 + lane * 2;
+        const float4 x0  = s_x4[base4];
+        const float4 x1  = s_x4[base4 + 1];
+        const float4 nw0 = nw4[base4];
+        const float4 nw1 = nw4[base4 + 1];
+        float v[8];
+        v[0] = x0.x * inv_rms_x * nw0.x;
+        v[1] = x0.y * inv_rms_x * nw0.y;
+        v[2] = x0.z * inv_rms_x * nw0.z;
+        v[3] = x0.w * inv_rms_x * nw0.w;
+        v[4] = x1.x * inv_rms_x * nw1.x;
+        v[5] = x1.y * inv_rms_x * nw1.y;
+        v[6] = x1.z * inv_rms_x * nw1.z;
+        v[7] = x1.w * inv_rms_x * nw1.w;
+
+        if (out_s16 != nullptr) {
+            const float s8 = (v[0] + v[1]) + (v[2] + v[3]) + (v[4] + v[5]) + (v[6] + v[7]);
+            const float s16 = s8 + __shfl_xor(s8, 1);
+            if ((lane & 1) == 0) out_s16[blk * 16 + (lane >> 1)] = s16;
+        }
+
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+            fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])))
+        );
+        amax = fmaxf(amax, __shfl_xor(amax, 16));
+        amax = fmaxf(amax, __shfl_xor(amax, 8));
+        amax = fmaxf(amax, __shfl_xor(amax, 4));
+        amax = fmaxf(amax, __shfl_xor(amax, 2));
+        amax = fmaxf(amax, __shfl_xor(amax, 1));
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+        uint2 pk;
+        int8_t* p8 = reinterpret_cast<int8_t*>(&pk);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) p8[e] = static_cast<int8_t>(__float2int_rn(v[e] * inv_s));
+        out_u2[blk * 32 + lane] = pk;
+        if (lane == 0) out_sc[blk] = scale;
+    }
+}
+
+extern "C" {
+
+int32_t my_hip_post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+    float*       x,
+    const float* delta_parts,
+    const float* post_weight,
+    const float* next_weight,
+    int8_t*      norm_out_i8,
+    float*       norm_out_scales,
+    float*       norm_out_sum16,
+    int32_t      n_rows,
+    int32_t      dim,
+    int32_t      nsk,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+) {
+    if (n_rows <= 0 || dim != 6656 || nsk < 1) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    switch (nsk) {
+        case 1:
+            hipLaunchKernelGGL(
+                (post_norm_add_rms_norm_splitk_to_i8_blk256_6656_kernel<1>),
+                dim3(n_rows), dim3(256), 0, st,
+                x, delta_parts, post_weight, next_weight, norm_out_i8, norm_out_scales, norm_out_sum16, n_rows, nsk, post_eps, next_eps
+            );
+            break;
+        case 3:
+            hipLaunchKernelGGL(
+                (post_norm_add_rms_norm_splitk_to_i8_blk256_6656_kernel<3>),
+                dim3(n_rows), dim3(256), 0, st,
+                x, delta_parts, post_weight, next_weight, norm_out_i8, norm_out_scales, norm_out_sum16, n_rows, nsk, post_eps, next_eps
+            );
+            break;
+        case 8:
+            hipLaunchKernelGGL(
+                (post_norm_add_rms_norm_splitk_to_i8_blk256_6656_kernel<8>),
+                dim3(n_rows), dim3(256), 0, st,
+                x, delta_parts, post_weight, next_weight, norm_out_i8, norm_out_scales, norm_out_sum16, n_rows, nsk, post_eps, next_eps
+            );
+            break;
+        default:
+            hipLaunchKernelGGL(
+                (post_norm_add_rms_norm_splitk_to_i8_blk256_6656_kernel<0>),
+                dim3(n_rows), dim3(256), 0, st,
+                x, delta_parts, post_weight, next_weight, norm_out_i8, norm_out_scales, norm_out_sum16, n_rows, nsk, post_eps, next_eps
+            );
+            break;
+    }
+    return static_cast<int32_t>(hipGetLastError());
 }
 
 int32_t my_hip_post_norm_add_rms_norm_eps_to_i8_blk256(

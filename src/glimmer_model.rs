@@ -190,7 +190,7 @@ impl<'m, 'g> Model for GlimmerModel<'m, 'g> {
                 // A one-token chunk goes through verify (Tile16 path) or the
                 // decode graph, both of which leave softcap to the caller.  A
                 // multi-token chunk softcaps inside the batch path.
-                let from_verify = last_chunk_len == 1 && self.model.output_weight.is_tile16;
+                let from_verify = last_chunk_len == 1 && self.model.output_weight.is_wmma16_layout();
                 let apply_softcap = last_chunk_len == 1;
                 Ok(Out::Logits(self.read_logits_rows(1, from_verify, apply_softcap)?))
             }
@@ -204,7 +204,7 @@ impl<'m, 'g> Model for GlimmerModel<'m, 'g> {
         select: Select,
     ) -> Result<Out, String> {
         let pos = session.pos;
-        let from_verify = self.model.output_weight.is_tile16;
+        let from_verify = self.model.output_weight.is_wmma16_layout();
         let t = self
             .forward_chunk(session, &[token], pos, true, None, None)?
             .ok_or_else(|| "decode produced no logits".to_string())?;

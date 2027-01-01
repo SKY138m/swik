@@ -3691,6 +3691,35 @@ pub fn nano_moe_flag_release(
 }
 
 /// Batch argmax over [m, n_vocab] F32 logits -> [m] int32 token IDs.
+/// 2-pass parallel per-row argmax over `[m, n_vocab]` logits.
+/// `scratch` must have at least `m * ceil(n_vocab / 1024) * 2` f32 elements (8 bytes per block).
+pub fn argmax_batch_fast_f32(
+    logits: &DeviceBuf<f32>,
+    scratch: &mut DeviceBuf<f32>,
+    out_ids: &mut DeviceBuf<i32>,
+    m: usize,
+    n_vocab: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let blocks_per_row = (n_vocab + 1023) / 1024;
+    if logits.len() < m * n_vocab || out_ids.len() < m || scratch.len() < m * blocks_per_row * 2 {
+        return Err("argmax_batch_fast_f32 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_argmax_batch_fast_f32(
+                logits.as_ptr(),
+                scratch.as_mut_ptr() as *mut c_void,
+                out_ids.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_vocab).map_err(|_| "n_vocab overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "argmax_batch_fast_f32",
+    )
+}
+
 pub fn argmax_batch_f32(
     logits: &DeviceBuf<f32>,
     out_ids: &mut DeviceBuf<i32>,
@@ -3717,6 +3746,45 @@ pub fn argmax_batch_f32(
 
 /// Per-row Top-16 over [m, n_vocab] logits with logit_scale + softcap applied to winners.
 #[allow(clippy::too_many_arguments)]
+/// 2-pass parallel per-row Top-16 over `[m, n_vocab]` logits.
+/// `scratch` must have at least `m * 32 * 16 * 2` f32 elements (8 bytes per partial).
+#[allow(clippy::too_many_arguments)]
+pub fn topk16_logits_fast_f32(
+    logits: &DeviceBuf<f32>,
+    scratch: &mut DeviceBuf<f32>,
+    out_ids: &mut DeviceBuf<i32>,
+    out_scores: &mut DeviceBuf<f32>,
+    m: usize,
+    n_vocab: usize,
+    scale: f32,
+    softcap: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if logits.len() < m * n_vocab
+        || scratch.len() < m * 32 * 16 * 2
+        || out_ids.len() < m * 16
+        || out_scores.len() < m * 16
+    {
+        return Err("topk16_logits_fast_f32 buffer too small".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_topk16_logits_fast_f32(
+                logits.as_ptr(),
+                scratch.as_mut_ptr() as *mut c_void,
+                out_ids.as_mut_ptr(),
+                out_scores.as_mut_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_vocab).map_err(|_| "n_vocab overflow")?,
+                scale,
+                softcap,
+                stream_ptr(stream),
+            )
+        },
+        "topk16_logits_fast_f32",
+    )
+}
+
 pub fn topk16_logits_f32(
     logits: &DeviceBuf<f32>,
     out_ids: &mut DeviceBuf<i32>,
@@ -5430,6 +5498,196 @@ pub fn matmul_quant_wmma16_i8_il_fused(
     )
 }
 
+/// RDNA4 IU8 WMMA Verify-32 kernel (1..32 tokens) over lane-contiguous IL weights.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma32_i8_il(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    w_il: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    splitk_scratch: Option<&mut DeviceBuf<f32>>,
+    quant_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if m == 0 || m > 32 || n == 0 || n % 16 != 0 || k == 0 || k % 256 != 0 {
+        return Err("matmul_quant_wmma32_i8_il invalid dims".into());
+    }
+    if x_i8.len() < m * k
+        || x_scales.len() < m * (k / 256)
+        || x_sum16.len() < m * (k / 16)
+        || y.len() < m * n
+    {
+        return Err("matmul_quant_wmma32_i8_il buffer too small".into());
+    }
+    let sk_ptr = splitk_scratch.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma32_i8_il(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w_il.as_ptr(),
+                y.as_mut_ptr(),
+                sk_ptr,
+                quant_type as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n).map_err(|_| "n overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma32_i8_il",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma32_i8_il_fused(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    ops: &[FusedIlOp],
+    m: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if ops.is_empty() || ops.len() > 4 || m == 0 || m > 32 || k == 0 || k % 256 != 0 {
+        return Err("matmul_quant_wmma32_i8_il_fused invalid args".into());
+    }
+    if x_i8.len() < m * k
+        || x_scales.len() < m * (k / 256)
+        || x_sum16.len() < m * (k / 16)
+    {
+        return Err("matmul_quant_wmma32_i8_il_fused activation buffer too small".into());
+    }
+    let mut w = [std::ptr::null::<u8>(); 4];
+    let mut y = [std::ptr::null_mut::<f32>(); 4];
+    let mut n = [0i32; 4];
+    let mut qt = [0i32; 4];
+    for (i, op) in ops.iter().enumerate() {
+        if op.w.is_null() || op.y.is_null() {
+            return Err("matmul_quant_wmma32_i8_il_fused null op".into());
+        }
+        w[i] = op.w;
+        y[i] = op.y;
+        n[i] = i32::try_from(op.n).map_err(|_| "n overflow")?;
+        qt[i] = i32::try_from(op.qt).map_err(|_| "qt overflow")?;
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma32_i8_il_fused(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w[0], y[0], n[0], qt[0],
+                w[1], y[1], n[1], qt[1],
+                w[2], y[2], n[2], qt[2],
+                w[3], y[3], n[3], qt[3],
+                ops.len() as i32,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma32_i8_il_fused",
+    )
+}
+
+/// Fused DFlash QK-Norm + NeoX RoPE + KV cache write (head_dim == 128; q == None for K+V only).
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_qk_norm_rope_kv_dev_f32(
+    q: Option<&mut DeviceBuf<f32>>,
+    k_in: &DeviceBuf<f32>,
+    v_in: &DeviceBuf<f32>,
+    q_norm: Option<&DeviceBuf<f32>>,
+    k_norm: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    d_pos: &DeviceBuf<i32>,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let q_ptr = q.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
+    let qn_ptr = q_norm.map_or(std::ptr::null(), |b| b.as_ptr());
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_qk_norm_rope_kv_dev_f32(
+                q_ptr,
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                qn_ptr,
+                k_norm.as_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+                d_pos.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_heads).map_err(|_| "n_heads overflow")?,
+                i32::try_from(n_kv_heads).map_err(|_| "n_kv_heads overflow")?,
+                i32::try_from(head_dim).map_err(|_| "head_dim overflow")?,
+                freq_base,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_qk_norm_rope_kv_dev_f32",
+    )
+}
+
+/// Fused QK-Norm + optional SWA interleaved RoPE + KV cache write for Glimmer verify tree (`head_dim == 128`).
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+    q: &mut DeviceBuf<f32>,
+    k_in: &DeviceBuf<f32>,
+    v_in: &DeviceBuf<f32>,
+    q_norm: &DeviceBuf<f32>,
+    k_norm: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    d_pos: &DeviceBuf<i32>,
+    d_depths: &DeviceBuf<i32>,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    is_swa: bool,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+                q.as_mut_ptr(),
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                q_norm.as_ptr(),
+                k_norm.as_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+                d_pos.as_ptr(),
+                d_depths.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_heads).map_err(|_| "n_heads overflow")?,
+                i32::try_from(n_kv_heads).map_err(|_| "n_kv_heads overflow")?,
+                i32::try_from(head_dim).map_err(|_| "head_dim overflow")?,
+                i32::from(is_swa),
+                freq_base,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "glimmer_verify_qk_norm_rope_kv_tree_dev_f32",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn rope_norm_tree_dev_f32(
     x: &mut DeviceBuf<f32>,
@@ -5498,6 +5756,54 @@ pub fn attention_tree_dev_f32(
             )
         },
         "attention_tree_dev_f32",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tree_sig_gate_i8_dev_f32(
+    q: &DeviceBuf<f32>,
+    k_cache: &DeviceBuf<f32>,
+    v_cache: &DeviceBuf<f32>,
+    elem_gate: &DeviceBuf<f32>,
+    out_i8: &mut DeviceBuf<i8>,
+    out_scales: &mut DeviceBuf<f32>,
+    out_sum16: Option<&mut DeviceBuf<f32>>,
+    d_pos: &DeviceBuf<i32>,
+    d_depths: &DeviceBuf<i32>,
+    d_tree_mask: &DeviceBuf<i32>,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    swa_window: Option<usize>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let sum16_ptr = match out_sum16 {
+        Some(b) => b.as_mut_ptr(),
+        None => std::ptr::null_mut(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_attention_tree_sig_gate_i8_dev_f32(
+                q.as_ptr(),
+                k_cache.as_ptr(),
+                v_cache.as_ptr(),
+                elem_gate.as_ptr(),
+                out_i8.as_mut_ptr(),
+                out_scales.as_mut_ptr(),
+                sum16_ptr,
+                d_pos.as_ptr(),
+                d_depths.as_ptr(),
+                d_tree_mask.as_ptr(),
+                m as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                swa_window.unwrap_or(0) as i32,
+                stream_ptr(stream),
+            )
+        },
+        "attention_tree_sig_gate_i8_dev_f32",
     )
 }
 
@@ -5675,5 +5981,423 @@ pub fn attention_dflash_dev_f32(
             )
         },
         "attention_dflash_dev_f32",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+    x: &mut DeviceBuf<f32>,
+    delta_parts: &DeviceBuf<f32>,
+    post_weight: &DeviceBuf<f32>,
+    next_weight: &DeviceBuf<f32>,
+    norm_out_i8: &mut DeviceBuf<i8>,
+    norm_out_scales: &mut DeviceBuf<f32>,
+    norm_out_sum16: Option<&mut DeviceBuf<f32>>,
+    n_rows: usize,
+    dim: usize,
+    nsk: i32,
+    post_eps: f32,
+    next_eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    let s16 = norm_out_sum16
+        .map(|b| b.as_mut_ptr())
+        .unwrap_or(std::ptr::null_mut());
+    check_hip(
+        unsafe {
+            ffi::my_hip_post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+                x.as_mut_ptr(),
+                delta_parts.as_ptr(),
+                post_weight.as_ptr(),
+                next_weight.as_ptr(),
+                norm_out_i8.as_mut_ptr(),
+                norm_out_scales.as_mut_ptr(),
+                s16,
+                n_rows as i32,
+                dim as i32,
+                nsk,
+                post_eps,
+                next_eps,
+                stream_ptr(stream),
+            )
+        },
+        "post_norm_add_rms_norm_splitk_eps_to_i8_blk256",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma16_i8_il_nosum(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    w_il: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    splitk_scratch: &mut DeviceBuf<f32>,
+    quant_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<i32, String> {
+    let mut nsk = 1i32;
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma16_i8_il_nosum(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w_il.as_ptr(),
+                y.as_mut_ptr(),
+                splitk_scratch.as_mut_ptr(),
+                quant_type as i32,
+                m as i32,
+                n as i32,
+                k as i32,
+                &mut nsk,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma16_i8_il_nosum",
+    )?;
+    Ok(nsk)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant_wmma32_i8_il_nosum(
+    x_i8: &DeviceBuf<i8>,
+    x_scales: &DeviceBuf<f32>,
+    x_sum16: &DeviceBuf<f32>,
+    w_il: &DeviceBuf<u8>,
+    y: &mut DeviceBuf<f32>,
+    splitk_scratch: &mut DeviceBuf<f32>,
+    quant_type: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<i32, String> {
+    let mut nsk = 1i32;
+    check_hip(
+        unsafe {
+            ffi::my_hip_matmul_quant_wmma32_i8_il_nosum(
+                x_i8.as_ptr(),
+                x_scales.as_ptr(),
+                x_sum16.as_ptr(),
+                w_il.as_ptr(),
+                y.as_mut_ptr(),
+                splitk_scratch.as_mut_ptr(),
+                quant_type as i32,
+                m as i32,
+                n as i32,
+                k as i32,
+                &mut nsk,
+                stream_ptr(stream),
+            )
+        },
+        "matmul_quant_wmma32_i8_il_nosum",
+    )?;
+    Ok(nsk)
+}
+
+pub fn dflash_repack_q4_k(
+    src: &DeviceBuf<u8>,
+    dst: &mut DeviceBuf<u8>,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_repack_q4_k(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rows as i32,
+                cols as i32,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_repack_q4_k",
+    )
+}
+
+pub fn dflash_repack_bf16(
+    src: &DeviceBuf<u16>,
+    dst: &mut DeviceBuf<u8>,
+    rows: usize,
+    cols: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_repack_bf16(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rows as i32,
+                cols as i32,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_repack_bf16",
+    )
+}
+
+pub fn dflash_rms_bf16(
+    x: &DeviceBuf<f32>,
+    w: &DeviceBuf<f32>,
+    y_f32: &mut DeviceBuf<f32>,
+    y_bf16: &mut DeviceBuf<u16>,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_rms_bf16(
+                x.as_ptr(),
+                w.as_ptr(),
+                y_f32.as_mut_ptr(),
+                y_bf16.as_mut_ptr(),
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_rms_bf16",
+    )
+}
+
+pub fn dflash_output_norm_15(
+    x: &DeviceBuf<f32>,
+    w: &DeviceBuf<f32>,
+    y_f32: &mut DeviceBuf<f32>,
+    y_f16: &mut DeviceBuf<u16>,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_output_norm_15(
+                x.as_ptr(),
+                w.as_ptr(),
+                y_f32.as_mut_ptr(),
+                y_f16.as_mut_ptr(),
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_output_norm_15",
+    )
+}
+
+pub fn dflash_bf16_conv_proj(
+    x_bf16: &DeviceBuf<u16>,
+    w_packed: &DeviceBuf<u8>,
+    parts: &mut DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_bf16_conv_proj(
+                x_bf16.as_ptr(),
+                w_packed.as_ptr(),
+                parts.as_mut_ptr(),
+                out.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "dflash_bf16_conv_proj",
+    )
+}
+
+pub fn dflash_conv_half(
+    x: &DeviceBuf<f32>,
+    dyn_w: &DeviceBuf<f32>,
+    base: &DeviceBuf<f32>,
+    y_f16: &mut DeviceBuf<u16>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_conv_half(
+                x.as_ptr(),
+                dyn_w.as_ptr(),
+                base.as_ptr(),
+                y_f16.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "dflash_conv_half",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_qkv16_fused(
+    x_f16: &DeviceBuf<u16>,
+    w_q: &DeviceBuf<u8>,
+    w_k: &DeviceBuf<u8>,
+    w_v: &DeviceBuf<u8>,
+    q_norm: &DeviceBuf<f32>,
+    k_norm: &DeviceBuf<f32>,
+    q_out: &mut DeviceBuf<f32>,
+    k_ring_f16: &mut DeviceBuf<u16>,
+    v_ring_f16: &mut DeviceBuf<u16>,
+    d_pos: &DeviceBuf<i32>,
+    parts: &mut DeviceBuf<f32>,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_qkv16_fused(
+                x_f16.as_ptr(),
+                w_q.as_ptr(),
+                w_k.as_ptr(),
+                w_v.as_ptr(),
+                q_norm.as_ptr(),
+                k_norm.as_ptr(),
+                q_out.as_mut_ptr(),
+                k_ring_f16.as_mut_ptr(),
+                v_ring_f16.as_mut_ptr(),
+                d_pos.as_ptr(),
+                parts.as_mut_ptr(),
+                freq_base,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_qkv16_fused",
+    )
+}
+
+pub fn dflash_att_half(
+    q: &DeviceBuf<f32>,
+    k_ring_f16: &DeviceBuf<u16>,
+    v_ring_f16: &DeviceBuf<u16>,
+    out_f16: &mut DeviceBuf<u16>,
+    d_pos: &DeviceBuf<i32>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_att_half(
+                q.as_ptr(),
+                k_ring_f16.as_ptr(),
+                v_ring_f16.as_ptr(),
+                out_f16.as_mut_ptr(),
+                d_pos.as_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "dflash_att_half",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_out16_conv_add(
+    x_f16: &DeviceBuf<u16>,
+    w_q4k: &DeviceBuf<u8>,
+    dyn_w: &DeviceBuf<f32>,
+    base: &DeviceBuf<f32>,
+    residual: &mut DeviceBuf<f32>,
+    parts: &mut DeviceBuf<f32>,
+    k_dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_out16_conv_add(
+                x_f16.as_ptr(),
+                w_q4k.as_ptr(),
+                dyn_w.as_ptr(),
+                base.as_ptr(),
+                residual.as_mut_ptr(),
+                parts.as_mut_ptr(),
+                k_dim as i32,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_out16_conv_add",
+    )
+}
+
+pub fn dflash_gate_up16(
+    x_f16: &DeviceBuf<u16>,
+    w_gate: &DeviceBuf<u8>,
+    w_up: &DeviceBuf<u8>,
+    out_f16: &mut DeviceBuf<u16>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_gate_up16(
+                x_f16.as_ptr(),
+                w_gate.as_ptr(),
+                w_up.as_ptr(),
+                out_f16.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "dflash_gate_up16",
+    )
+}
+
+pub fn dflash_fc_v16_q4_k(
+    x_f16: &DeviceBuf<u16>,
+    w_fc: &DeviceBuf<u8>,
+    parts: &mut DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    t_rows: usize,
+    k_dim: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_fc_v16_q4_k(
+                x_f16.as_ptr(),
+                w_fc.as_ptr(),
+                parts.as_mut_ptr(),
+                out.as_mut_ptr(),
+                t_rows as i32,
+                k_dim as i32,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_fc_v16_q4_k",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_inject_kv_grouped(
+    x_f16: &DeviceBuf<u16>,
+    w_k_ptrs: &[*const u8; 5],
+    w_v_ptrs: &[*const u8; 5],
+    k_norm_ptrs: &[*const f32; 5],
+    k_ring_ptrs: &[*mut u16; 5],
+    v_ring_ptrs: &[*mut u16; 5],
+    parts: &mut DeviceBuf<f32>,
+    d_pos: &DeviceBuf<i32>,
+    t_rows: usize,
+    freq_base: f32,
+    eps: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_inject_kv_grouped(
+                x_f16.as_ptr(),
+                w_k_ptrs.as_ptr(),
+                w_v_ptrs.as_ptr(),
+                k_norm_ptrs.as_ptr(),
+                k_ring_ptrs.as_ptr(),
+                v_ring_ptrs.as_ptr(),
+                parts.as_mut_ptr(),
+                d_pos.as_ptr(),
+                t_rows as i32,
+                freq_base,
+                eps,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_inject_kv_grouped",
     )
 }

@@ -28,6 +28,7 @@ fn build_hip() {
         "hip/shortconv.hip",
         "hip/attention.hip",
         "hip/elementwise.hip",
+        "hip/dflash_fast.hip",
         "hip/probe.hip",
     ];
     println!("cargo:rerun-if-changed=hip/kernels.h");

@@ -1206,11 +1206,34 @@ int32_t my_hip_nano_moe_flag_release(
 );
 
 /// Batch argmax over [m, n_vocab] F32 logits -> [m] int32 token IDs.
+int32_t my_hip_argmax_batch_fast_f32(
+    const float* logits,
+    void*        scratch,
+    int32_t*     out_ids,
+    int32_t      m,
+    int32_t      n_vocab,
+    void*        stream
+);
+
 int32_t my_hip_argmax_batch_f32(
     const float* logits,
     int32_t*     out_ids,
     int32_t      m,
     int32_t      n_vocab,
+    void*        stream
+);
+
+/// 2-pass parallel per-row Top-16 over [m, n_vocab] logits.
+/// `scratch` must hold at least `m * 32 * 16 * 8` bytes.
+int32_t my_hip_topk16_logits_fast_f32(
+    const float* logits,
+    void*        scratch,
+    int32_t*     out_ids,
+    float*       out_scores,
+    int32_t      m,
+    int32_t      n_vocab,
+    float        scale,
+    float        softcap,
     void*        stream
 );
 
@@ -1354,6 +1377,36 @@ int32_t my_hip_quantize_f32_to_i8_blk256_sum16(
 );
 
 /// RDNA4 IU8 WMMA Verify-16 kernel (1..16 tokens, Tile16 weights, Split-K).
+/// RDNA4 IU8 WMMA Verify-32 (1..32 tokens) over lane-contiguous IL weights (100% bit-exact with Verify-16).
+int32_t my_hip_matmul_quant_wmma32_i8_il(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w_il,
+    float*         y,
+    float*         splitk_scratch,
+    int32_t        quant_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    void*          stream
+);
+
+/// Fused multi-op RDNA4 IU8 WMMA Verify-32 over lane-contiguous IL weights.
+int32_t my_hip_matmul_quant_wmma32_i8_il_fused(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w0, float* y0, int32_t n0, int32_t qt0,
+    const uint8_t* w1, float* y1, int32_t n1, int32_t qt1,
+    const uint8_t* w2, float* y2, int32_t n2, int32_t qt2,
+    const uint8_t* w3, float* y3, int32_t n3, int32_t qt3,
+    int32_t        n_ops,
+    int32_t        m,
+    int32_t        k,
+    void*          stream
+);
+
 int32_t my_hip_matmul_quant_wmma16_i8(
     const int8_t*  x_i8,
     const float*   x_scales,
@@ -1419,6 +1472,45 @@ int32_t my_hip_attention_dflash_dev_f32(
     void*          stream
 );
 
+int32_t my_hip_glimmer_verify_qk_norm_rope_kv_tree_dev_f32(
+    float*         q,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        is_swa,
+    float          freq_base,
+    float          eps,
+    void*          stream
+);
+
+/// Fused DFlash QK-Norm + NeoX RoPE + KV cache write (head_dim == 128; q == nullptr for K+V only).
+int32_t my_hip_dflash_qk_norm_rope_kv_dev_f32(
+    float*         q,
+    const float*   k_in,
+    const float*   v_in,
+    const float*   q_norm,
+    const float*   k_norm,
+    float*         k_cache,
+    float*         v_cache,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    float          freq_base,
+    float          eps,
+    void*          stream
+);
+
 /// Interleaved (NORM) RoPE with per-token tree depth offsets `d_depths[m]`.
 int32_t my_hip_rope_norm_tree_dev_f32(
     float*         x,
@@ -1439,6 +1531,25 @@ int32_t my_hip_attention_tree_dev_f32(
     const float*   k_cache,
     const float*   v_cache,
     float*         out,
+    const int32_t* d_pos,
+    const int32_t* d_depths,
+    const int32_t* d_tree_mask,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        swa_window,
+    void*          stream
+);
+
+int32_t my_hip_attention_tree_sig_gate_i8_dev_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    const float*   elem_gate,
+    int8_t*        out_i8,
+    float*         out_scales,
+    float*         out_sum16,
     const int32_t* d_pos,
     const int32_t* d_depths,
     const int32_t* d_tree_mask,
@@ -1531,6 +1642,109 @@ int32_t my_hip_nano_mtp_mxfp4_expert_dot_f32(
     int32_t relu_sqr,
     int32_t x_expert_stride,
     void* stream
+);
+
+// Bit-exact fused split-K sum + post_norm + add + next RMSNorm + blk256 INT8 quantize (dim == 6656)
+int32_t my_hip_post_norm_add_rms_norm_splitk_eps_to_i8_blk256(
+    float*       x,
+    const float* delta_parts,
+    const float* post_weight,
+    const float* next_weight,
+    int8_t*      norm_out_i8,
+    float*       norm_out_scales,
+    float*       norm_out_sum16,
+    int32_t      n_rows,
+    int32_t      dim,
+    int32_t      nsk,
+    float        post_eps,
+    float        next_eps,
+    void*        stream
+);
+int32_t my_hip_matmul_quant_wmma16_i8_il_nosum(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w_il,
+    float*         y,
+    float*         splitk_scratch,
+    int32_t        quant_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    int32_t*       out_nsk,
+    void*          stream
+);
+int32_t my_hip_matmul_quant_wmma32_i8_il_nosum(
+    const int8_t*  x_i8,
+    const float*   x_scales,
+    const float*   x_sum16,
+    const uint8_t* w_il,
+    float*         y,
+    float*         splitk_scratch,
+    int32_t        quant_type,
+    int32_t        m,
+    int32_t        n,
+    int32_t        k,
+    int32_t*       out_nsk,
+    void*          stream
+);
+
+// Fast native FP16/BF16 WMMA DFlash-2 kernels (hip/dflash_fast.hip)
+int32_t my_hip_dflash_repack_q4_k(
+    const uint8_t* src, uint8_t* dst, int32_t rows, int32_t cols, void* stream
+);
+int32_t my_hip_dflash_repack_bf16(
+    const uint16_t* src, uint8_t* dst, int32_t rows, int32_t cols, void* stream
+);
+int32_t my_hip_dflash_rms_bf16(
+    const float* x, const float* w, float* y_f32, uint16_t* y_bf16, float eps, void* stream
+);
+int32_t my_hip_dflash_output_norm_15(
+    const float* x, const float* w, float* y_f32, uint16_t* y_f16, float eps, void* stream
+);
+int32_t my_hip_dflash_bf16_conv_proj(
+    const uint16_t* x_bf16, const uint8_t* w_packed, float* parts, float* out, void* stream
+);
+int32_t my_hip_dflash_conv_half(
+    const float* x, const float* dyn, const float* base, uint16_t* y_f16, void* stream
+);
+int32_t my_hip_dflash_qkv16_fused(
+    const uint16_t* x_f16,
+    const uint8_t* w_q, const uint8_t* w_k, const uint8_t* w_v,
+    const float* q_norm, const float* k_norm,
+    float* q_out, uint16_t* k_ring_f16, uint16_t* v_ring_f16,
+    const int32_t* d_pos, float* parts, float freq_base, float eps, void* stream
+);
+int32_t my_hip_dflash_att_half(
+    const float* q, const uint16_t* k_ring_f16, const uint16_t* v_ring_f16,
+    uint16_t* out_f16, const int32_t* d_pos, void* stream
+);
+int32_t my_hip_dflash_out16_conv_add(
+    const uint16_t* x_f16, const uint8_t* w_q4k,
+    const float* dyn, const float* base, float* residual,
+    float* parts, int32_t k_dim, void* stream
+);
+int32_t my_hip_dflash_gate_up16(
+    const uint16_t* x_f16, const uint8_t* w_gate, const uint8_t* w_up,
+    uint16_t* out_f16, void* stream
+);
+int32_t my_hip_dflash_fc_v16_q4_k(
+    const uint16_t* x_f16, const uint8_t* w_fc,
+    float* parts, float* out, int32_t t_rows, int32_t k_dim, void* stream
+);
+int32_t my_hip_dflash_inject_kv_grouped(
+    const uint16_t* x_f16,
+    const uint8_t* const* w_k_ptrs,
+    const uint8_t* const* w_v_ptrs,
+    const float* const*   k_norm_ptrs,
+    uint16_t* const*      k_ring_ptrs,
+    uint16_t* const*      v_ring_ptrs,
+    float*                parts,
+    const int32_t*        d_pos,
+    int32_t               t_rows,
+    float                 freq_base,
+    float                 eps,
+    void*                 stream
 );
 
 #ifdef __cplusplus
