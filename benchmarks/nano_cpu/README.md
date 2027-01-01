@@ -2106,8 +2106,11 @@ for cross-stride bytes is future work.
 - The option uses the existing GPU pass and `router_stream`; no new VRAM
   buffers or streaming kernels are added.  It is rejected with `--share-kv`,
   `--cpu-experts`, `--freeze-placement`, `--force-resident`,
-  `--defer-prompt-refill`, `--timing`/`--timeline`, and `--mtp-model`; the
-  server rejects CPU-expert, frozen-placement and MTP combinations.
+  `--defer-prompt-refill`, `--timing`/`--timeline`, and (when first added)
+  `--mtp-model`; the server rejects CPU-expert, frozen-placement and MTP
+  combinations.  `nano_run` now accepts `--mtp-model`: verify passes
+  rebalance too, and the accepted tokens of each verify batch count as
+  answer steps.
 - With the flag off, the per-layer observation/promotion order and the
   deferred-observation order are the same as the base.  In the final
   base/off/on check (three interleaved runs each; base is the release binary

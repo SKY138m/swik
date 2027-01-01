@@ -1907,7 +1907,8 @@ impl ExpertWarehouse {
         Ok(changed_blocks)
     }
 
-    /// Count one accepted non-verify answer token and mark a target update at
+    /// Count one accepted answer token (a decode step or an accepted token of
+    /// a verify batch) and mark a target update at
     /// the configured checkpoints.  The target computation itself runs on the
     /// next GPU pass before its sync, overlapping the GPU work.
     pub fn note_answer_step(&mut self) {

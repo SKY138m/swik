@@ -1998,6 +1998,9 @@ impl NanoFullModel {
                 "verify observation mismatch: applied {applied} tokens, expected {accepted}"
             ));
         }
+        for _ in 0..accepted {
+            self.moe.warehouse.note_answer_step();
+        }
         Ok(())
     }
 }

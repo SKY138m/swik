@@ -61,6 +61,25 @@ __device__ inline bool board_wait(const uint32_t* word, uint32_t want, uint32_t*
     return false;
 }
 
+// Speculative verify rows (token >= 1) whose picked expert is outside VRAM.
+// A missed expert is fetched only if token 0 picks it or some pick of it has a
+// combine weight of at least `min_weight` (probability over its row's sum).
+// Otherwise its picks are dropped (`mode` 1: kept weights unchanged, 2: kept
+// weights renormalized) or replaced by the best available expert by router
+// score (3).  The plan and the fetch kernel apply the same rule.
+constexpr uint32_t kDropped = 0xFFFFFFFFu;
+constexpr float kWeightFloor = 6.103515625e-5f;
+
+__device__ inline float spec_row_sum(const float* probs, int row, int used) {
+    float sum = 0.0f;
+    for (int c = 0; c < used; ++c) sum += probs[row * used + c];
+    return sum > kWeightFloor ? sum : kWeightFloor;
+}
+
+__device__ inline bool spec_big(float p, float row_sum, int pick, int used, float min_weight) {
+    return pick < used || p / row_sum >= min_weight;
+}
+
 __device__ inline void board_acquire() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
 __device__ inline void board_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
 

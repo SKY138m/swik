@@ -24,6 +24,20 @@ pub struct SwikWarmLaunch {
     pub size: [u64; 4],
 }
 
+/// `NanoSpecMiss` of `hip/kernels.h`: how a verify batch treats the missed
+/// experts of its speculative rows.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NanoSpecMiss {
+    pub sel: *const f32,
+    pub prob_all: *const f32,
+    pub down_out: *mut f32,
+    pub min_weight: f32,
+    pub mode: i32,
+    pub n_expert: i32,
+    pub d: i32,
+}
+
 unsafe extern "C" {
     pub fn my_hip_error_string(err: i32) -> *const c_char;
 
@@ -1791,6 +1805,7 @@ unsafe extern "C" {
         used: i32,
         norm: i32,
         scale: f32,
+        spec: *const NanoSpecMiss,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1814,6 +1829,10 @@ unsafe extern "C" {
         shapes: *const u32,
         scratch_bases: *const u64,
         scratch_slots: *const i32,
+        probs: *const f32,
+        used: i32,
+        spec_mode: i32,
+        min_weight: f32,
         stream: *mut c_void,
     ) -> i32;
 

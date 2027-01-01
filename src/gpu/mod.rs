@@ -3480,6 +3480,46 @@ pub fn nano_sparse_topk_multi_f32(
     )
 }
 
+/// [`nano_sparse_topk_multi_f32`] for row `row` of a `[rows][score_stride]`
+/// score matrix, with its `fixed_n` cells, writing row `row` of `out_indices`.
+pub fn nano_sparse_topk_multi_row_f32(
+    scores: &DeviceBuf<f32>,
+    row: usize,
+    fixed_n: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    score_stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || scores.len() < (row + 1) * score_stride
+        || out_indices.len() < (row + 1) * k
+        || fixed_n < k
+        || fixed_n > score_stride
+    {
+        return Err(format!(
+            "nano_sparse_topk_multi_row_f32 size mismatch (row={row}, stride={score_stride}, k={k}, n={fixed_n})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_multi_f32(
+                scores.as_ptr().add(row * score_stride),
+                ptr::null(),
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out_indices.as_mut_ptr().add(row * k),
+                1,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_multi_row_f32",
+    )
+}
+
 /// Exact top-k with the sampled lower-bound prefilter for long contexts.
 /// `candidate_keys` is a temporary buffer of `queries * candidate_capacity`
 /// 64-bit entries.  The FFI returns the final indices sorted by cell index.

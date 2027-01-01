@@ -29,6 +29,78 @@ pub struct ExpertHomes {
     pub host_down_offset: usize,
 }
 
+/// What a verify batch does with a missed expert that only its speculative
+/// rows (token >= 1) pick with a small combine weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecMissMode {
+    /// Fetch every missed expert (exact).
+    Off,
+    /// Drop the pick; the other weights of the row stay as they are.
+    Skip,
+    /// Drop the pick and renormalize the weights of the row.
+    Renorm,
+    /// Use the best-scoring expert that is resident or fetched anyway.
+    Substitute,
+}
+
+impl SpecMissMode {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "off" => Some(Self::Off),
+            "skip" => Some(Self::Skip),
+            "renorm" => Some(Self::Renorm),
+            "sub" => Some(Self::Substitute),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Skip => 1,
+            Self::Renorm => 2,
+            Self::Substitute => 3,
+        }
+    }
+}
+
+/// A missed expert is still fetched when token 0 picks it or one of its picks
+/// has a combine weight (probability over its row's sum) of at least
+/// `min_weight`.
+#[derive(Clone, Copy, Debug)]
+pub struct SpecMiss {
+    pub mode: SpecMissMode,
+    pub min_weight: f32,
+}
+
+impl SpecMiss {
+    pub const OFF: Self = Self { mode: SpecMissMode::Off, min_weight: 0.0 };
+
+    pub fn on(&self) -> bool {
+        self.mode != SpecMissMode::Off
+    }
+
+    /// Whether a verify batch of `tokens` tokens uses the rule.  Only 2-token
+    /// batches (one draft token) passed the accuracy check; wider batches,
+    /// such as suffix drafts, stay exact.
+    pub fn applies(&self, tokens: usize) -> bool {
+        self.on() && tokens == 2
+    }
+}
+
+/// [`SpecMiss`] with the buffers the plan of one verify layer needs.
+#[derive(Clone, Copy)]
+pub struct SpecPlan {
+    pub rule: SpecMiss,
+    /// Router scores and probabilities of every expert, `[tokens][n_expert]`.
+    pub sel: *const f32,
+    pub prob_all: *const f32,
+    /// Expert outputs `[tokens * used][d]`; dropped picks get zero rows.
+    pub down_out: *mut f32,
+    pub n_expert: usize,
+    pub d: usize,
+}
+
 /// VRAM slots for the missed experts of one layer at a time.
 #[derive(Clone, Copy)]
 pub struct ScratchSlots {
@@ -126,7 +198,14 @@ impl PassFetch {
         homes: &[Option<ExpertHomes>],
         scratch: &[ScratchSlots],
         after: Option<&GpuEvent>,
+        spec: Option<(&DeviceBuf<f32>, usize, SpecMiss)>,
     ) -> Result<bool, String> {
+        let spec = spec.filter(|(_, used, rule)| rule.on() && *used > 0 && items > *used);
+        if let Some((probs, used, _)) = spec {
+            if probs.len() < items || items % used != 0 {
+                return Err("expert fetch: router probabilities do not match the picks".into());
+            }
+        }
         if items > FETCH_ITEMS || homes.len() > BOARD_LAYERS || scratch.len() != homes.len() {
             return Ok(false);
         }
@@ -184,6 +263,10 @@ impl PassFetch {
                     shapes.as_ptr(),
                     bases.as_ptr(),
                     counts.as_ptr(),
+                    spec.map_or(ptr::null(), |(p, _, _)| p.as_ptr()),
+                    spec.map_or(0, |(_, used, _)| used as i32),
+                    spec.map_or(0, |(_, _, rule)| rule.mode.code()),
+                    spec.map_or(0.0, |(_, _, rule)| rule.min_weight),
                     self.stream.as_ptr(),
                 )
             },
@@ -263,9 +346,19 @@ impl ExpertPlan {
         norm: bool,
         scale: f32,
         marks: Option<FetchMarks>,
+        spec: Option<SpecPlan>,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let items = tokens * used;
+        let spec = spec.filter(|s| s.rule.on() && tokens > 1).map(|s| ffi::NanoSpecMiss {
+            sel: s.sel,
+            prob_all: s.prob_all,
+            down_out: s.down_out,
+            min_weight: s.rule.min_weight,
+            mode: s.rule.mode.code(),
+            n_expert: s.n_expert as i32,
+            d: s.d as i32,
+        });
         if items == 0 || items > PLAN_ITEMS || ids.len() < items || probs.len() < items {
             return Err(format!("expert plan: {tokens} tokens with {used} experts"));
         }
@@ -288,6 +381,7 @@ impl ExpertPlan {
                     small(used, "used")?,
                     norm as i32,
                     scale,
+                    spec.as_ref().map_or(ptr::null(), |s| s as *const ffi::NanoSpecMiss),
                     stream.as_ptr(),
                 )
             },

@@ -339,6 +339,16 @@ impl RouterScratch {
             done: DeviceBuf::from_slice(&[0u32], stream)?,
         })
     }
+
+    /// Selection scores of every expert of the last launch, `[tokens][n_expert]`.
+    pub fn sel_ptr(&self) -> *const f32 {
+        self.sel.as_ptr()
+    }
+
+    /// Probabilities of every expert of the last launch, `[tokens][n_expert]`.
+    pub fn prob_ptr(&self) -> *const f32 {
+        self.prob.as_ptr()
+    }
 }
 
 /// Device-visible host memory for a second copy of the router's picks, which

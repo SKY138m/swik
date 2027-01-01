@@ -182,6 +182,20 @@ impl OverlapTimings {
     }
 }
 
+/// Verify passes counted by the host mirror of the [`gpu::SpecMiss`] rule.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecMissStats {
+    /// GPU verify passes with more than one token.
+    pub passes: u64,
+    /// Missed experts of those passes, and those the rule fetched.
+    pub missed: u64,
+    pub fetched: u64,
+    /// Bytes of the fetched experts.
+    pub fetched_bytes: u64,
+    /// Speculative picks that were dropped or replaced.
+    pub dropped_picks: u64,
+}
+
 /// Time spent in the three MoE phases, in seconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeTimings {
@@ -546,6 +560,10 @@ pub struct NanoMoeModel {
     /// serves the captured-graph and diagnostic paths.
     router_stream: GpuStream,
     router_start_event: GpuEvent,
+    /// How verify batches treat missed experts of their speculative rows.
+    spec_miss: gpu::SpecMiss,
+    /// Verify-pass totals of the host mirror of that rule.
+    pub spec_stats: SpecMissStats,
     /// Task 17 diagnostic: replace post-router misses with resident experts.
     force_resident: bool,
     /// Number of selected slots replaced by the force-resident diagnostic.
@@ -1006,6 +1024,8 @@ impl NanoMoeModel {
             copies_open: false,
             router_stream: GpuStream::new()?,
             router_start_event: GpuEvent::new()?,
+            spec_miss: gpu::SpecMiss::OFF,
+            spec_stats: SpecMissStats::default(),
             force_resident: false,
             force_resident_misses: 0,
             expert_graphs: (0..n_layer).map(|_| None).collect(),
@@ -1109,6 +1129,16 @@ impl NanoMoeModel {
         self.warehouse
             .restore_slot_rebalance_layout(Some(&self.router_stream))?;
         Ok(())
+    }
+
+    /// Let verify batches skip or replace missed experts that only their
+    /// speculative rows pick with a small weight.  Token 0 stays exact.
+    pub fn set_spec_miss(&mut self, rule: gpu::SpecMiss) {
+        self.spec_miss = rule;
+    }
+
+    pub fn spec_miss(&self) -> gpu::SpecMiss {
+        self.spec_miss
     }
 
     pub fn set_force_resident(&mut self, enabled: bool) {
@@ -2649,7 +2679,10 @@ impl NanoMoeModel {
         }
         let used = self.cfg.n_expert_used;
         let moe_layers = self.layers.iter().filter(|l| l.is_some()).count();
-        let retain = used <= gpu::PLAN_COPIES && moe_layers > 0;
+        // `SWIK_VERIFY_POOL_ONLY=1` keeps only the 40-slot pool: MTP decode
+        // rarely runs single tokens, and the VRAM can hold expert slots instead.
+        let pool_only = std::env::var("SWIK_VERIFY_POOL_ONLY").is_ok_and(|v| !v.is_empty() && v != "0");
+        let retain = !pool_only && used <= gpu::PLAN_COPIES && moe_layers > 0;
         let per_layer_slots = if retain { moe_layers.saturating_mul(used) } else { 0 };
         let fits = |slots: usize| {
             let need = slots.saturating_mul(stride);

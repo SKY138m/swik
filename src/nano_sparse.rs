@@ -34,6 +34,15 @@ pub const SPARSE_INDEXER_DIM: usize = 128;
 /// there.  The same threshold selects the entry point in `forward_all`.
 const MULTI_TOPK_MIN_CELLS: usize = 16_384;
 
+/// `SWIK_VERIFY_MULTI_TOPK=1`: verify batches use the multi-block top-k, one
+/// launch sequence per row.
+fn verify_multi_topk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWIK_VERIFY_MULTI_TOPK").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 struct SparseVerifyIdx {
     /// Two halves used in turn.
     pinned: HostPinnedBuf,
@@ -1340,7 +1349,24 @@ impl NanoSparseModel {
             // Prompt, verify and one-token MTP calls keep the single-block
             // kernel.
             let scores = scores.as_ref().ok_or("sparse top-k scores are missing")?;
-            if t == 1 && n_allowed_ref.is_none() && fixed_n >= MULTI_TOPK_MIN_CELLS {
+            let verify_rows = verify_multi_topk()
+                && t > 1
+                && (0..t).all(|i| first_pos + i + 1 >= MULTI_TOPK_MIN_CELLS.max(top_k + 1));
+            if verify_rows {
+                // Opt-in: one multi-block launch per verify row, each with its
+                // own causal length.  Same cells as the single-block kernel.
+                for i in 0..t {
+                    gpu::nano_sparse_topk_multi_row_f32(
+                        scores,
+                        i,
+                        first_pos + i + 1,
+                        &mut selected,
+                        n_total,
+                        top_k,
+                        Some(stream),
+                    )?;
+                }
+            } else if t == 1 && n_allowed_ref.is_none() && fixed_n >= MULTI_TOPK_MIN_CELLS {
                 gpu::nano_sparse_topk_multi_f32(
                     scores,
                     n_allowed_ref,

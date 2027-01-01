@@ -1864,14 +1864,28 @@ int32_t my_hip_nano_expert_batch(
     void*           stream
 );
 
+/// How a verify batch treats the missed experts of its speculative rows (token
+/// >= 1); see nano_expert_plan.h.  `mode` 0 is off.  `sel` and `prob_all` are
+/// the router's scores and probabilities of every expert, [tokens][n_expert];
+/// `down_out` ([tokens * used][d]) gets zero rows for dropped picks.
+typedef struct {
+    const float* sel;
+    const float* prob_all;
+    float*       down_out;
+    float        min_weight;
+    int32_t      mode;
+    int32_t      n_expert;
+    int32_t      d;
+} NanoSpecMiss;
+
 /// Group the router's picks by expert into `plan` (8 KB) and compute the
 /// combine weights.  `table` has the address of every expert of the layer, with
-/// bit 0 set for host memory.
+/// bit 0 set for host memory.  `spec` may be null (off).
 int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
-    void* stream
+    const NanoSpecMiss* spec, void* stream
 );
 
 /// Copy one matrix of the plan's host-resident experts into its scratch slots: the
@@ -1896,11 +1910,15 @@ int32_t my_hip_nano_expert_planned(
 /// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
 /// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
 /// `scratch_bases[l]` and `scratch_slots[l]` give the scratch region of layer l.
+/// With `spec_mode` != 0, `probs` ([items] router probabilities, rows of `used`)
+/// selects which missed experts of speculative rows are copied, as in
+/// NanoSpecMiss.
 int32_t my_hip_nano_pass_fetch(
     void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
-    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
+    const uint64_t* scratch_bases, const int32_t* scratch_slots,
+    const float* probs, int32_t used, int32_t spec_mode, float min_weight, void* stream
 );
 
 /// With `seen`: wait for the first word of `board`, then set `seen`.  Without:
