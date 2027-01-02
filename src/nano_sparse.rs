@@ -439,6 +439,12 @@ impl SparseKvLayerCache {
     /// `tokens` rows, in an order that does not depend on how chunks were
     /// allocated.
     pub(crate) fn row_spans(&self, tokens: usize) -> Result<Vec<(u64, usize)>, String> {
+        if tokens > self.max_tokens {
+            return Err(format!(
+                "sparse cache span request {tokens} exceeds capacity {}",
+                self.max_tokens
+            ));
+        }
         let mut spans = Vec::new();
         for (addrs, width) in [
             (&self.k_addrs, self.key_length),
@@ -602,45 +608,6 @@ impl SparseKvLayerCache {
         }
         self.tokens = tokens;
         Ok(())
-    }
-
-    /// Claim `tokens` rows of an empty cache, to be filled through [`Self::row_spans`].
-    pub fn resume_at(&mut self, tokens: usize, stream: &GpuStream) -> Result<(), String> {
-        self.ensure_chunks(tokens, stream)?;
-        self.tokens = tokens;
-        Ok(())
-    }
-
-    /// `(device address, bytes)` of every run of stored bytes in the first
-    /// `tokens` rows, in an order that does not depend on how chunks were
-    /// allocated.
-    pub fn row_spans(&self, tokens: usize) -> Result<Vec<(u64, usize)>, String> {
-        if tokens > self.max_tokens {
-            return Err(format!(
-                "sparse cache span request {tokens} exceeds capacity {}",
-                self.max_tokens
-            ));
-        }
-        let mut spans = Vec::new();
-        for (chunks, addrs, width) in [
-            (&self.k_chunks, &self.k_addrs, self.key_length),
-            (&self.v_chunks, &self.v_addrs, self.value_length),
-            (&self.idx_chunks, &self.idx_addrs, self.indexer_length),
-        ] {
-            for chunk in 0..tokens.div_ceil(self.chunk_size) {
-                let base = if self.external {
-                    addrs.get(chunk).copied()
-                } else {
-                    chunks.get(chunk).map(|c| c.device_ptr() as u64)
-                }
-                .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
-                let rows = (tokens - chunk * self.chunk_size).min(self.chunk_size);
-                for (part, stride) in row_parts(self.format, self.chunk_size, width) {
-                    spans.push((base + part as u64, rows * stride));
-                }
-            }
-        }
-        Ok(spans)
     }
 
     /// Keep only the newest `keep` rows, shifted to positions `0..keep`.
