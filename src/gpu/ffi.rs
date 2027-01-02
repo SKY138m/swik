@@ -24,6 +24,16 @@ pub struct SwikWarmLaunch {
     pub size: [u64; 4],
 }
 
+/// One cache of `my_hip_compact_kv_layout`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwikKvRows {
+    pub data: *mut f32,
+    pub scale: *mut u16,
+    pub words: i32,
+    pub cap: i32,
+}
+
 unsafe extern "C" {
     pub fn my_hip_error_string(err: i32) -> *const c_char;
 
@@ -1309,6 +1319,8 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_set_kv_layout(k_scale: *mut u16, v_scale: *mut u16, fmt: i32, cap: i32);
+
     pub fn my_hip_kv_cache_write_batch_f32(
         k_in: *const f32,
         v_in: *const f32,
@@ -1592,6 +1604,16 @@ unsafe extern "C" {
 
     pub fn my_hip_compact_kv_rows_f32(
         caches: *const *mut f32,
+        n_caches: i32,
+        pos_start: i32,
+        host_src_idx: *const i32,
+        n_keep: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_compact_kv_layout(
+        caches: *const SwikKvRows,
         n_caches: i32,
         pos_start: i32,
         host_src_idx: *const i32,

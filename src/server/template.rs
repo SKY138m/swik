@@ -40,12 +40,15 @@ impl Role {
     }
 }
 
-/// Mistral 5 Nano reasoning effort level accepted by `[MODEL_SETTINGS]`.
+/// Reasoning effort level.  Nano's `[MODEL_SETTINGS]` knows `low`, `high` and
+/// `max`; Glimmer knows `low`, `medium`, `high` and `xhigh`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Low,
+    Medium,
     #[default]
     High,
+    XHigh,
     Max,
 }
 
@@ -53,21 +56,22 @@ impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
-            Self::High => "high",
-            Self::Max => "max",
+            Self::Medium | Self::High => "high",
+            Self::XHigh | Self::Max => "max",
         }
     }
 
-    /// Parse a reasoning effort string. Accepts `"low"`, `"high"`, `"max"`
-    /// directly, and maps OpenAI's `"medium"` alias to `"high"` because
-    /// NemoChonk's template defines only `low`, `high`, and `max`.
+    /// Parse a reasoning effort string.  Each template maps the levels it
+    /// does not have onto its nearest one.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "low" => Ok(Self::Low),
-            "high" | "medium" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
             "max" => Ok(Self::Max),
             other => Err(format!(
-                "invalid reasoning_effort {other:?}: expected low, high, or max"
+                "invalid reasoning_effort {other:?}: expected low, medium, high, xhigh, or max"
             )),
         }
     }
@@ -202,6 +206,8 @@ enum Segment {
     Control(&'static str),
     /// Everything else, including all text that comes from the request.
     Text(String),
+    /// Control tags and text in which the template broke up every spelled tag.
+    Escaped(String),
 }
 
 /// Rendered prompt that remembers which tags the template wrote.
@@ -216,6 +222,11 @@ pub struct ChatPrompt {
 }
 
 impl ChatPrompt {
+    /// A prompt of a template that escapes the tags in the text it is given.
+    pub(crate) fn escaped(prompt: String) -> Self {
+        Self { segments: vec![Segment::Escaped(prompt)] }
+    }
+
     fn control(&mut self, tag: &'static str) {
         self.segments.push(Segment::Control(tag));
     }
@@ -242,6 +253,7 @@ impl ChatPrompt {
             out.extend(match segment {
                 Segment::Control(tag) => tokenizer.encode(tag, Some(false)),
                 Segment::Text(text) => tokenizer.encode_text(text),
+                Segment::Escaped(text) => tokenizer.encode(text, Some(false)),
             });
         }
         out
@@ -253,7 +265,7 @@ impl fmt::Display for ChatPrompt {
         self.segments.iter().try_for_each(|segment| {
             f.write_str(match segment {
                 Segment::Control(tag) => tag,
-                Segment::Text(text) => text,
+                Segment::Text(text) | Segment::Escaped(text) => text,
             })
         })
     }
