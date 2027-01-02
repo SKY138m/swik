@@ -810,6 +810,20 @@ fn secure_create(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+fn is_owned_state_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("state-") && (name.ends_with(".swik") || name.ends_with(".tmp"))
+        })
+}
+
+fn is_usable_state_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("state-") && name.ends_with(".swik"))
+}
+
 fn read_kv_to_gpu(
     reader: &mut impl Read,
     model: &mut NanoFullModel,
@@ -928,6 +942,7 @@ impl PromptCache {
         if let Some(dir) = cache.config.disk_dir.clone() {
             secure_dir(&dir)?;
             let mut disk = Vec::new();
+            let mut loaded_states = 0usize;
             let entries = fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
             for entry in entries {
                 let entry = match entry {
@@ -938,52 +953,73 @@ impl PromptCache {
                 if !path.is_file() {
                     continue;
                 }
-                match try_read_header(&path) {
-                    Ok(Some((header, header_len))) => {
-                        let file_len = match entry.metadata() {
-                            Ok(meta) => meta.len(),
-                            Err(_) => continue,
-                        };
-                        match validate_header(&header, &cache.key, file_len, header_len) {
-                            Ok(()) => {
-                                let last_used_ns = entry
-                                    .metadata()
-                                    .ok()
-                                    .and_then(|meta| meta.modified().ok())
-                                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                                    .map(|duration| duration.as_nanos() as u64)
-                                    .unwrap_or(0);
-                                disk.push(DiskMeta {
-                                    path,
-                                    id: 0,
-                                    tokens: header.tokens,
-                                    live_pos: header.live_pos,
-                                    checkpoint_positions: header.checkpoints,
-                                    size: file_len,
-                                    last_used_ns,
-                                });
-                            }
-                            Err(reason) => {
-                                if cache.disk_scan_warned < 8 {
-                                    eprintln!(
-                                        "[prompt-cache] ignoring {}: {reason}",
-                                        path.display()
-                                    );
-                                    cache.disk_scan_warned += 1;
+                let metadata = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                let file_len = metadata.len();
+                let last_used_ns = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos() as u64)
+                    .unwrap_or(0);
+                let owned = is_owned_state_file(&path);
+                let mut loaded = None;
+                if is_usable_state_file(&path) {
+                    match try_read_header(&path) {
+                        Ok(Some((header, header_len))) => {
+                            match validate_header(&header, &cache.key, file_len, header_len) {
+                                Ok(()) => {
+                                    loaded = Some(DiskMeta {
+                                        path: path.clone(),
+                                        id: 0,
+                                        tokens: header.tokens,
+                                        live_pos: header.live_pos,
+                                        checkpoint_positions: header.checkpoints,
+                                        size: file_len,
+                                        last_used_ns,
+                                    });
+                                }
+                                Err(reason) => {
+                                    if cache.disk_scan_warned < 8 {
+                                        eprintln!(
+                                            "[prompt-cache] ignoring {}: {reason}",
+                                            path.display()
+                                        );
+                                        cache.disk_scan_warned += 1;
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(None) => {}
-                    Err(reason) => {
-                        if cache.disk_scan_warned < 8 {
-                            eprintln!(
-                                "[prompt-cache] ignoring {}: {reason}",
-                                path.display()
-                            );
-                            cache.disk_scan_warned += 1;
+                        Ok(None) => {}
+                        Err(reason) => {
+                            if cache.disk_scan_warned < 8 {
+                                eprintln!(
+                                    "[prompt-cache] ignoring {}: {reason}",
+                                    path.display()
+                                );
+                                cache.disk_scan_warned += 1;
+                            }
                         }
                     }
+                }
+                if let Some(meta) = loaded {
+                    loaded_states += 1;
+                    disk.push(meta);
+                } else if owned {
+                    // Incompatible, incomplete, or corrupt cache files still
+                    // count against the directory's size limit and are evicted
+                    // oldest-first before new states need room.
+                    disk.push(DiskMeta {
+                        path,
+                        id: 0,
+                        tokens: Vec::new(),
+                        live_pos: 0,
+                        checkpoint_positions: Vec::new(),
+                        size: file_len,
+                        last_used_ns,
+                    });
                 }
             }
             disk.sort_by_key(|meta| meta.last_used_ns);
@@ -992,10 +1028,10 @@ impl PromptCache {
             }
             cache.disk = disk;
             cache.trim_disk(0);
-            if !cache.disk.is_empty() {
+            if loaded_states > 0 {
                 eprintln!(
                     "[prompt-cache] loaded {} saved conversation(s) from {}",
-                    cache.disk.len(),
+                    loaded_states,
                     dir.display()
                 );
             }
@@ -1211,8 +1247,13 @@ impl PromptCache {
             writer
                 .flush()
                 .map_err(|error| format!("prompt cache write: {error}"))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|error| format!("prompt cache write: {error}"))?;
             drop(writer);
             fs::rename(&tmp, &path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let _ = File::open(&dir).and_then(|directory| directory.sync_all());
             Ok(())
         })();
         if let Err(error) = result {
@@ -1548,8 +1589,12 @@ impl PromptCache {
 
         match choice {
             Choice::None => {
-                let spilled = self.active.is_some();
+                let old_id = self.active.as_ref().map(|active| active.id);
                 self.spill_active(model, stream)?;
+                let kept = old_id.is_some_and(|id| {
+                    self.stored.iter().any(|entry| entry.id == id)
+                        || self.disk.iter().any(|meta| meta.id == id)
+                });
                 model.reset_cache_state(stream)?;
                 let id = self.fresh_id();
                 self.active = Some(ActiveConversation::new(id, now));
@@ -1557,7 +1602,13 @@ impl PromptCache {
                 eprintln!(
                     "[prompt-cache] conversation {id}: cold start for {} tokens{}",
                     n,
-                    if spilled { " (previous conversation kept)" } else { "" }
+                    if kept {
+                        " (previous conversation kept)"
+                    } else if old_id.is_some() {
+                        " (previous conversation dropped)"
+                    } else {
+                        ""
+                    }
                 );
                 Ok(Prepared {
                     start: 0,
@@ -1597,7 +1648,10 @@ impl PromptCache {
                     .iter()
                     .find(|checkpoint| checkpoint.pos == pos)
                     .cloned();
+                let old_id = id;
                 self.spill_active(model, stream)?;
+                let kept = self.stored.iter().any(|entry| entry.id == old_id)
+                    || self.disk.iter().any(|meta| meta.id == old_id);
                 if pos < tokens_len {
                     let checkpoint = rollback_checkpoint
                         .ok_or_else(|| format!("no checkpoint at branch position {pos}"))?;
@@ -1618,7 +1672,8 @@ impl PromptCache {
                 self.set_anchor_after_prepare(system_end);
                 self.trim_ram();
                 eprintln!(
-                    "[prompt-cache] conversation {id}: branch at {pos} of {n} tokens; old conversation kept"
+                    "[prompt-cache] conversation {id}: branch at {pos} of {n} tokens; old conversation {}",
+                    if kept { "kept" } else { "dropped" }
                 );
                 Ok(Prepared {
                     start: pos,
@@ -1678,10 +1733,16 @@ impl PromptCache {
                     }
                     Err(error) => {
                         eprintln!(
-                            "[prompt-cache] cannot use {}: {error}",
+                            "[prompt-cache] cannot use {}: {error}; starting from scratch",
                             path.display()
                         );
-                        Err(error)
+                        let _ = fs::remove_file(&path);
+                        model.reset_cache_state(stream)?;
+                        let id = self.fresh_id();
+                        self.active = Some(ActiveConversation::new(id, now));
+                        self.set_anchor_after_prepare(system_end);
+                        self.trim_ram();
+                        Ok(Prepared { start: 0 })
                     }
                 }
             }
@@ -1716,6 +1777,7 @@ pub fn prefill_cached(
         }
     };
     let start = prepared.start;
+    model.moe.set_answer_phase(false);
     let n = prompt.len();
     let interval = cache.config.checkpoint_interval;
 
@@ -1894,7 +1956,9 @@ pub fn prefill_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     fn test_key() -> StateKey {
         StateKey {
@@ -1977,5 +2041,103 @@ mod tests {
         assert_eq!(best_position(10, [2, 6, 9].into_iter(), 1), 0);
         assert_eq!(best_position(10, [2, 6, 9].into_iter(), 10), 10);
         assert_eq!(common_prefix(&[1, 2, 3, 4], &[1, 2, 9]), 2);
+    }
+
+    fn test_cache(
+        ram_limit_bytes: u64,
+        disk_dir: Option<PathBuf>,
+        disk_limit_bytes: u64,
+    ) -> PromptCache {
+        PromptCache {
+            config: PromptCacheConfig {
+                enabled: true,
+                checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+                max_checkpoints: DEFAULT_MAX_CHECKPOINTS,
+                ram_limit_bytes,
+                disk_dir,
+                disk_limit_bytes,
+            },
+            key: test_key(),
+            active: None,
+            stored: Vec::new(),
+            disk: Vec::new(),
+            next_id: 1,
+            disk_scan_warned: 0,
+        }
+    }
+
+    #[test]
+    fn ram_cap_evicts_the_oldest_conversation() {
+        let mut cache = test_cache(500, None, 0);
+        let empty = || GdpSnapshot { layers: Vec::new() };
+        cache.stored.push(RamConversation::new(
+            1,
+            vec![1; 100],
+            empty(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+            10,
+        ));
+        cache.stored.push(RamConversation::new(
+            2,
+            vec![2; 100],
+            empty(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            0,
+            20,
+        ));
+        assert_eq!(cache.ram_bytes(), 800);
+        cache.trim_ram();
+        assert_eq!(cache.stored.len(), 1);
+        assert_eq!(cache.stored[0].id, 2);
+        assert_eq!(cache.ram_bytes(), 400);
+    }
+
+    #[test]
+    fn disk_cap_counts_owned_files_and_evicts_oldest() {
+        let dir = std::env::temp_dir().join(format!(
+            "swik-prompt-cache-unit-{}-disk-cap",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("state-old.swik");
+        let new = dir.join("state-new.swik");
+        let temp = dir.join("state-incomplete.tmp");
+        let unrelated = dir.join("unrelated.txt");
+        for path in [&old, &new, &temp] {
+            fs::write(path, [0u8; 10]).unwrap();
+        }
+        fs::write(&unrelated, [0u8; 100]).unwrap();
+        assert!(is_owned_state_file(&old));
+        assert!(is_owned_state_file(&temp));
+        assert!(is_usable_state_file(&old));
+        assert!(!is_usable_state_file(&temp));
+        assert!(!is_owned_state_file(&unrelated));
+
+        let mut cache = test_cache(1024, Some(dir.clone()), 25);
+        for (index, (path, stamp)) in [(&old, 1), (&new, 2), (&temp, 3)].into_iter().enumerate() {
+            cache.disk.push(DiskMeta {
+                path: path.clone(),
+                id: index as u64 + 1,
+                tokens: Vec::new(),
+                live_pos: 0,
+                checkpoint_positions: Vec::new(),
+                size: 10,
+                last_used_ns: stamp,
+            });
+        }
+        assert_eq!(cache.disk.iter().map(|meta| meta.size).sum::<u64>(), 30);
+        cache.trim_disk(0);
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert!(temp.exists());
+        assert!(unrelated.exists(), "unrelated files must not be touched");
+        assert_eq!(cache.disk.iter().map(|meta| meta.size).sum::<u64>(), 20);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

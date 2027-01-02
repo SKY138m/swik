@@ -7,7 +7,8 @@
 //!   nano_cache_check --model PATH --mode drafter [options] (--mtp-model PATH | --dflash-model PATH)
 //!   nano_cache_check --model PATH --mode 262k [options]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -633,8 +634,19 @@ fn run_restart(
             base[index].wrapping_add(1) % 100_000
         };
     }
+    let mut third = base[..4096.min(base.len())].to_vec();
+    for (index, token) in third.iter_mut().enumerate().skip(12) {
+        let candidate = extra[(index + 7) % extra.len()];
+        *token = if candidate != base[index] {
+            candidate
+        } else {
+            base[index].wrapping_add(2) % 100_000
+        };
+    }
     let mut a2 = base.to_vec();
     a2.extend_from_slice(&extra[..16]);
+    let mut b2 = second.clone();
+    b2.extend_from_slice(&extra[..16]);
 
     {
         let mut backend1 = NanoChatBackend::load(&backend_config(args, args.ctx, cache.clone()))?;
@@ -644,6 +656,7 @@ fn run_restart(
         let cancel = AtomicBool::new(false);
         let _ = generate(&mut backend1, base, anchor, 1, &cancel)?;
         let _ = generate(&mut backend1, &second, anchor, 1, &cancel)?;
+        let _ = generate(&mut backend1, &third, anchor, 1, &cancel)?;
         check_permissions(&dir)?;
     }
 
@@ -680,6 +693,54 @@ fn run_restart(
                 "restart KLD {forward:.6}/{backward:.6} exceeds 0.01"
             ));
         }
+
+        // The remaining saved state belongs to B.  Corrupt its payload; the
+        // request must fall back to a cold start instead of failing.
+        let mut remaining: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|error| format!("{}: {error}", dir.display()))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        remaining.sort();
+        if remaining.len() != 1 {
+            return Err(format!(
+                "restart: expected one remaining state file, found {}",
+                remaining.len()
+            ));
+        }
+        let corrupt_path = remaining.remove(0);
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&corrupt_path)
+                .map_err(|error| format!("{}: {error}", corrupt_path.display()))?;
+            let len = file
+                .metadata()
+                .map_err(|error| format!("{}: {error}", corrupt_path.display()))?
+                .len();
+            if len < 8 {
+                return Err("restart: state file is too small to corrupt".into());
+            }
+            let at = len - 5;
+            let mut byte = [0u8; 1];
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.read_exact(&mut byte).unwrap();
+            byte[0] ^= 0xff;
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&byte).unwrap();
+            file.sync_all().unwrap();
+        }
+        let (_, corrupt_reuse) = collect_cached(&mut backend, &b2, anchor, &steps[..0], None)?;
+        if corrupt_reuse != 0 {
+            return Err(format!(
+                "restart: corrupt state was reused for {corrupt_reuse} tokens"
+            ));
+        }
+        if corrupt_path.exists() {
+            return Err("restart: corrupt state file was not removed".into());
+        }
+        println!("[restart] corrupt state file fell back to a cold start (reuse=0)");
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
