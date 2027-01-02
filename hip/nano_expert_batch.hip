@@ -177,7 +177,12 @@ __device__ __forceinline__ void find_matrix(
     uint32_t waited = 0;
     if ((home & 1) && a.copied != nullptr) {
         waited = 1;
-        if (!board_wait(a.copied, a.want, a.lost, a.want, kLayerPolls)) {
+        const bool timed = __hip_atomic_load(a.lost + 1, __ATOMIC_RELAXED, // stats_on
+                                             __HIP_MEMORY_SCOPE_AGENT) != 0;
+        const uint64_t t0 = timed ? wall_clock64() : 0;
+        const bool there = board_wait(a.copied, a.want, a.lost, a.want, kLayerPolls);
+        if (there && timed) board_note_wait(a.lost, a.copied, wall_clock64() - t0);
+        if (!there) {
             __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             int copy = a.plan->n_copies - 1; // the slots ascend
             while (copy > 0 && a.plan->copy_dst[copy] > at) --copy;

@@ -8,6 +8,8 @@
 use super::*;
 use crate::gpu::{self, DeviceBuf, HostPinnedBuf};
 use serde_json::json;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 pub fn route_predict_enabled() -> bool {
@@ -17,6 +19,93 @@ pub fn route_predict_enabled() -> bool {
         std::env::var_os("SWIK_NANO_ROUTE_PREDICT")
             .is_some_and(|value| !value.is_empty() && value != "0")
     })
+}
+
+/// `SWIK_NANO_ROUTE_DUMP=<dir>` (with `SWIK_NANO_ROUTE_PREDICT`): write each
+/// decode token's router inputs and picks for offline predictor training.
+struct RouteDump {
+    /// Router inputs as BF16 bits, `[records][n_embd]`.
+    inputs: BufWriter<File>,
+    /// `u32` records: token index, token id, layer ordinal, layer,
+    /// `used` selected experts (sorted), `used` "not in VRAM" flags.
+    picks: BufWriter<File>,
+    /// `u32` token id followed by its F32 embedding, one per decode token.
+    embeddings: BufWriter<File>,
+    host: HostPinnedBuf,
+    n_embd: usize,
+}
+
+impl RouteDump {
+    fn open(n_embd: usize, used: usize, n_expert: usize, moe_layers: &[usize]) -> Result<Option<Self>, String> {
+        let Some(dir) = std::env::var_os("SWIK_NANO_ROUTE_DUMP") else {
+            return Ok(None);
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("route dump dir: {e}"))?;
+        let meta = json!({"n_embd": n_embd, "used": used, "n_expert": n_expert, "moe_layers": moe_layers});
+        std::fs::write(dir.join("meta.json"), meta.to_string()).map_err(|e| format!("route dump meta: {e}"))?;
+        let create = |name: &str| {
+            File::create(dir.join(name))
+                .map(|f| BufWriter::with_capacity(1 << 20, f))
+                .map_err(|e| format!("route dump {name}: {e}"))
+        };
+        Ok(Some(Self {
+            inputs: create("inputs.bf16")?,
+            picks: create("picks.u32")?,
+            embeddings: create("embeddings.bin")?,
+            host: HostPinnedBuf::alloc(n_embd * std::mem::size_of::<f32>(), false)?,
+            n_embd,
+        }))
+    }
+
+    fn layer(
+        &mut self,
+        head: [u32; 4],
+        x: &DeviceBuf<f32>,
+        selected: &[u32],
+        misses: &[u32],
+        used: usize,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        gpu::memcpy_d2h_async(
+            self.host.as_mut_ptr() as *mut c_void,
+            x.as_ptr() as *const c_void,
+            self.n_embd * std::mem::size_of::<f32>(),
+            Some(stream),
+        )?;
+        stream.sync()?;
+        // SAFETY: the pinned buffer holds `n_embd` floats and the copy is done.
+        let values = unsafe { std::slice::from_raw_parts(self.host.as_ptr() as *const f32, self.n_embd) };
+        let half: Vec<u8> = values
+            .iter()
+            .flat_map(|v| (((v.to_bits().wrapping_add(0x7fff)) >> 16) as u16).to_le_bytes())
+            .collect();
+        let mut record = Vec::with_capacity(4 + 2 * used);
+        record.extend_from_slice(&head);
+        for i in 0..used {
+            record.push(selected.get(i).copied().unwrap_or(u32::MAX));
+        }
+        for i in 0..used {
+            record.push(selected.get(i).is_some_and(|id| misses.contains(id)) as u32);
+        }
+        let bytes: Vec<u8> = record.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.inputs.write_all(&half).and_then(|()| self.picks.write_all(&bytes)).map_err(|e| format!("route dump write: {e}"))
+    }
+
+    fn embedding(&mut self, token: u32, values: &[f32]) -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(4 + 4 * values.len());
+        bytes.extend_from_slice(&token.to_le_bytes());
+        bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        self.embeddings.write_all(&bytes).map_err(|e| format!("route dump write: {e}"))
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        self.inputs
+            .flush()
+            .and_then(|()| self.picks.flush())
+            .and_then(|()| self.embeddings.flush())
+            .map_err(|e| format!("route dump flush: {e}"))
+    }
 }
 
 /// One MoE layer's candidate sets and the rate counters behind them.
@@ -72,6 +161,7 @@ pub(super) struct RoutePredict {
     p2_2k: Vec<Vec<u32>>,
     token_selected: Vec<Vec<u32>>,
     token_misses: Vec<Vec<u32>>,
+    dump: Option<RouteDump>,
 }
 
 fn read_u32(ptr: *const u8, n: usize) -> Vec<u32> {
@@ -148,7 +238,9 @@ impl RoutePredict {
         let host_2k = HostPinnedBuf::alloc(2 * used * std::mem::size_of::<u32>(), false)?;
         let n_moe = moe_layers.len();
         let stats = (0..n_moe).map(|_| LayerStats::default()).collect();
+        let dump = RouteDump::open(cfg.n_embd, used, cfg.n_expert, &moe_layers)?;
         Ok(Self {
+            dump,
             active: false,
             tokens: 0,
             used,
@@ -557,6 +649,19 @@ impl NanoMoeModel {
         }
     }
 
+    pub(crate) fn route_dump_active(&self) -> bool {
+        self.route_predict
+            .as_ref()
+            .is_some_and(|runtime| runtime.active && runtime.dump.is_some())
+    }
+
+    pub(crate) fn route_dump_embedding(&mut self, token: u32, values: &[f32]) -> Result<(), String> {
+        match self.route_predict.as_mut().and_then(|runtime| runtime.dump.as_mut()) {
+            Some(dump) => dump.embedding(token, values),
+            None => Ok(()),
+        }
+    }
+
     /// One decode token ended: score P2 and update the route memory.
     pub(crate) fn route_predict_end_token(&mut self) {
         let NanoMoeModel {
@@ -630,6 +735,16 @@ impl NanoMoeModel {
             .copied()
             .filter(|&id| warehouse.vram_addr(layer as u32, id).is_none())
             .collect();
+        if let (Some(dump), Some(token)) = (runtime.dump.as_mut(), runtime.current_token) {
+            dump.layer(
+                [runtime.tokens as u32, token, ord as u32, layer as u32],
+                shortcut.f32()?,
+                &selected,
+                &misses,
+                used,
+                stream,
+            )?;
+        }
         runtime.token_selected[ord] = selected.clone();
         runtime.token_misses[ord] = misses.clone();
         if runtime
@@ -671,10 +786,13 @@ impl NanoMoeModel {
     }
 
     /// Print the accumulated P1 counts and optionally write the JSON artifact.
-    pub fn route_predict_report(&self) -> Result<(), String> {
-        if let Some(runtime) = self.route_predict.as_ref()
+    pub fn route_predict_report(&mut self) -> Result<(), String> {
+        if let Some(runtime) = self.route_predict.as_mut()
             && runtime.active
         {
+            if let Some(dump) = runtime.dump.as_mut() {
+                dump.flush()?;
+            }
             runtime.report()?;
         }
         Ok(())

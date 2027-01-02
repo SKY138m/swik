@@ -109,9 +109,14 @@ pub struct ScratchSlots {
     pub count: usize,
 }
 
-/// `struct FetchBoard` of `hip/nano_expert_plan.h`.
-const BOARD_BYTES: usize = 1024;
+/// `struct FetchBoard` of `hip/nano_expert_plan.h`, and the offsets in it.
+const BOARD_BYTES: usize = 16384;
 const BOARD_LAYERS: usize = 64;
+/// Most predicted experts of one layer.
+pub const PRED_MAX: usize = 16;
+const BOARD_PREDICTED: usize = 776;
+const BOARD_PRED_IDS: usize = 1288;
+const BOARD_STATS: usize = 5896;
 const FETCH_GROUPS: u32 = 16;
 /// Passes between two syncs of the copy stream.  ROCm 7.2 hung after 120
 /// launches with 2 KB of arguments on a stream that nobody synchronized.
@@ -134,6 +139,58 @@ pub struct PassFetch {
     lost: u32,
     /// Whether the last pass set `late`, leaving its scratch incomplete.
     last_lost: bool,
+    /// Counters read before a lost pass cleared the board.
+    kept: Option<PrefetchStats>,
+}
+
+/// Copies of predicted experts ahead of the router, into VRAM slots of their
+/// own.  `k` 0 predicts nothing.
+#[derive(Clone, Copy, Default)]
+pub struct Prefetch {
+    /// `slots` expert slots of the scratch stride.
+    pub region: u64,
+    pub slots: usize,
+    pub k: usize,
+    /// Bit l: a prediction is launched for layer l in this pass.
+    pub layers: u64,
+    /// The kernels record what they waited for.
+    pub stats: bool,
+}
+
+/// Where a prediction for one layer goes.
+#[derive(Clone, Copy)]
+pub struct PredictMarks {
+    pub ids: *mut u32,
+    pub predicted: *mut u32,
+    pub pass: u32,
+}
+
+/// What the prefetch did since the board was last cleared.
+pub struct PrefetchStats {
+    pub real_layers: u64,
+    pub real_misses: u64,
+    pub served: u64,
+    pub listed: u64,
+    pub ready: u64,
+    /// Per layer, 100 MHz ticks and count: from the picks to the last copy.
+    pub pick: Vec<(u64, u64)>,
+    /// Per layer: expert workgroups that waited for a copy.
+    pub wait: Vec<(u64, u64)>,
+}
+
+impl PrefetchStats {
+    fn add(&mut self, other: &Self) {
+        self.real_layers += other.real_layers;
+        self.real_misses += other.real_misses;
+        self.served += other.served;
+        self.listed += other.listed;
+        self.ready += other.ready;
+        for (mine, theirs) in [(&mut self.pick, &other.pick), (&mut self.wait, &other.wait)] {
+            for (a, b) in mine.iter_mut().zip(theirs) {
+                (a.0, a.1) = (a.0 + b.0, a.1 + b.1);
+            }
+        }
+    }
 }
 
 /// How the kernels of one layer talk to [`PassFetch`].
@@ -167,6 +224,7 @@ impl PassFetch {
             passes: 0,
             lost: 0,
             last_lost: false,
+            kept: None,
         };
         new.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;
         let board = new.board.device_ptr_mut();
@@ -199,6 +257,7 @@ impl PassFetch {
         scratch: &[ScratchSlots],
         after: Option<&GpuEvent>,
         spec: Option<(&DeviceBuf<f32>, usize, SpecMiss)>,
+        pre: Prefetch,
     ) -> Result<bool, String> {
         let spec = spec.filter(|(_, used, rule)| rule.on() && *used > 0 && items > *used);
         if let Some((probs, used, _)) = spec {
@@ -267,6 +326,11 @@ impl PassFetch {
                     spec.map_or(0, |(_, used, _)| used as i32),
                     spec.map_or(0, |(_, _, rule)| rule.mode.code()),
                     spec.map_or(0.0, |(_, _, rule)| rule.min_weight),
+                    pre.region,
+                    pre.layers,
+                    small(pre.slots, "prefetch slots")?,
+                    small(pre.k, "predicted experts")?,
+                    pre.stats as u32,
                     self.stream.as_ptr(),
                 )
             },
@@ -292,6 +356,59 @@ impl PassFetch {
         })
     }
 
+    /// Where the prediction of `layer` for the pass last launched goes.
+    pub fn predict_marks(&mut self, layer: usize) -> PredictMarks {
+        assert!(layer < BOARD_LAYERS);
+        let board = self.board.device_ptr_mut() as *mut u8;
+        // SAFETY: both offsets lie inside the board.
+        unsafe {
+            PredictMarks {
+                ids: board.add(BOARD_PRED_IDS + layer * PRED_MAX * 4) as *mut u32,
+                predicted: board.add(BOARD_PREDICTED + layer * 4) as *mut u32,
+                pass: self.pass,
+            }
+        }
+    }
+
+    /// Passes launched, and how often their copies were lost.
+    pub fn pass_counts(&self) -> (u64, u64) {
+        (u64::from(self.passes), u64::from(self.lost))
+    }
+
+    /// Read the counters of the whole run.  Waits for the copy stream.
+    pub fn stats(&self) -> Result<PrefetchStats, String> {
+        let mut now = self.board_stats()?;
+        if let Some(kept) = &self.kept {
+            now.add(kept);
+        }
+        Ok(now)
+    }
+
+    fn board_stats(&self) -> Result<PrefetchStats, String> {
+        self.stream.sync()?;
+        let mut bytes = vec![0u8; BOARD_BYTES];
+        self.board.copy_to_host(&mut bytes, None)?;
+        let word = |at: usize| {
+            let from = BOARD_STATS + 8 * at;
+            u64::from_le_bytes(bytes[from..from + 8].try_into().expect("8 bytes"))
+        };
+        let pairs = |ticks: usize, count: usize| (0..BOARD_LAYERS).map(|l| (word(ticks + l), word(count + l))).collect();
+        let pick: Vec<(u64, u64)> = pairs(5, 5 + BOARD_LAYERS);
+        // Up and down matrices waits, one after the other in the board.
+        let waits = 5 + 2 * BOARD_LAYERS;
+        let up: Vec<(u64, u64)> = pairs(waits, waits + 2 * BOARD_LAYERS);
+        let down: Vec<(u64, u64)> = pairs(waits + BOARD_LAYERS, waits + 3 * BOARD_LAYERS);
+        Ok(PrefetchStats {
+            real_layers: word(0),
+            real_misses: word(1),
+            served: word(2),
+            listed: word(3),
+            ready: word(4),
+            pick,
+            wait: up.iter().zip(&down).map(|(a, b)| (a.0 + b.0, a.1 + b.1)).collect(),
+        })
+    }
+
     /// After the pass has ended.  False once the copies were lost too often to
     /// be worth it.
     pub fn end_pass(&mut self) -> Result<bool, String> {
@@ -302,6 +419,10 @@ impl PassFetch {
             self.stream.sync()?;
         }
         if lost {
+            if std::env::var_os("SWIK_NANO_PREFETCH_STATS").is_some() {
+                eprintln!("[prefetch] copies lost at pass {}", self.passes);
+                self.kept = Some(self.stats()?);
+            }
             // The copies may have stopped halfway, so count from zero again.
             self.take_late();
             self.board.copy_from_host(&[0u8; BOARD_BYTES], None)?;

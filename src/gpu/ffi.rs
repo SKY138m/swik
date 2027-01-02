@@ -1863,6 +1863,29 @@ unsafe extern "C" {
         used: i32,
         spec_mode: i32,
         min_weight: f32,
+        pre_region: u64,
+        pre_layers: u64,
+        pre_slots: i32,
+        pre_k: i32,
+        stats_on: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_router_predict(
+        x: *const f32,
+        gate: *const c_void,
+        gate_bf16: i32,
+        bias: *const f32,
+        offset: *const f32,
+        scratch_sel: *mut f32,
+        scratch_prob: *mut f32,
+        scratch_done: *mut u32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
+        picked: *mut u32,
+        pass: u32,
+        n_expert: i32,
+        used: i32,
         stream: *mut c_void,
     ) -> i32;
 

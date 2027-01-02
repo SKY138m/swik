@@ -1293,6 +1293,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         eprintln!("[counts] --defer-prompt-refill ignored: it needs the GPU-only path without MTP");
     }
     let mut current = next_token.ok_or("prompt produced no next token")? as usize;
+    model.moe.prefetch_start(&stream)?;
     model.moe.route_predict_start(
         prompt_tokens.last().copied().map(|token| token as u32),
         &stream,
@@ -1368,7 +1369,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
         let count = parse_usize(args, "--tf-count", 0)?;
         let reject = has_flag(args, "--tf-reject");
-        return teacher_force(&mut model, &forced_path, &out, batch, count, reject, &stream);
+        teacher_force(&mut model, &forced_path, &out, batch, count, reject, &stream)?;
+        return model.moe.prefetch_report();
     }
     let frees_before = swik::gpu::free_stats();
     let decode_stats_before = if hit_timeline || show_warehouse {
@@ -1502,6 +1504,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     }
     let decode_secs = decode_start.elapsed().as_secs_f64();
     model.moe.route_predict_report()?;
+    model.moe.prefetch_report()?;
     if mtp_calibration {
         let out = get_opt(args, "--mtp-calibrate-out")?
             .or(get_opt(args, "--mtp-counts")?)

@@ -230,6 +230,12 @@ impl NanoMoeModel {
             bias_on_logits,
             Some(stream),
         )?;
+        if pass.on && pass.fetching && !verify && tokens == 1 {
+            if let (Some(prefetch), Some(Some(fetch))) = (self.prefetch.as_mut(), pass.fetch.as_mut())
+            {
+                prefetch.predict(layer, shortcut, &self.layers, fetch, stream)?;
+            }
+        }
         self.route_predict_after_router(layer, shortcut, tokens, verify, stream)?;
         Ok(MoeRun {
             layer,
@@ -786,6 +792,10 @@ impl NanoMoeModel {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let v = self.verify.as_ref().ok_or("verify buffers are missing")?;
+            let pre = match self.prefetch.as_mut() {
+                Some(prefetch) if !verify && tokens == 1 => prefetch.pass_args(v.scratch_stride)?,
+                _ => gpu::Prefetch::default(),
+            };
             let p = if verify { &v.picks } else { &self.decode_picks };
             let spec = (verify && self.spec_miss.applies(tokens))
                 .then_some((&p.probs_dev, used, self.spec_miss));
@@ -793,7 +803,7 @@ impl NanoMoeModel {
             let after = pass.promoted.as_ref().filter(|_| pass.promoting);
             if let Some(Some(fetch)) = pass.fetch.as_mut() {
                 pass.fetching =
-                    fetch.launch(&p.ids_dev, tokens * used, &homes, &scratch, after, spec)?;
+                    fetch.launch(&p.ids_dev, tokens * used, &homes, &scratch, after, spec, pre)?;
                 if !pass.fetching {
                     pass.per_layer_scratch = false;
                 }
@@ -833,6 +843,21 @@ impl NanoMoeModel {
             stride: v.scratch_stride,
             count,
         })
+    }
+
+    /// The counters of the copy kernel, if it ever ran.
+    pub(super) fn gpu_pass_stats(&self) -> Result<Option<gpu::PrefetchStats>, String> {
+        match &self.gpu_pass.fetch {
+            Some(Some(fetch)) => fetch.stats().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn gpu_pass_counts(&self) -> (u64, u64) {
+        match &self.gpu_pass.fetch {
+            Some(Some(fetch)) => fetch.pass_counts(),
+            _ => (0, 0),
+        }
     }
 
     pub(crate) fn gpu_pass_on(&self) -> bool {

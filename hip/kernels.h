@@ -1946,12 +1946,27 @@ int32_t my_hip_nano_expert_planned(
 /// With `spec_mode` != 0, `probs` ([items] router probabilities, rows of `used`)
 /// selects which missed experts of speculative rows are copied, as in
 /// NanoSpecMiss.
+/// With `pre_k` > 0, bit l of `pre_layers` says that a prediction of `pre_k`
+/// experts is launched for layer l; those outside VRAM are copied into the
+/// `pre_slots` slots at `pre_region` until the router of layer l has its picks.
+/// `stats_on`: the kernels record what they waited for.
 int32_t my_hip_nano_pass_fetch(
     void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
     const uint64_t* scratch_bases, const int32_t* scratch_slots,
-    const float* probs, int32_t used, int32_t spec_mode, float min_weight, void* stream
+    const float* probs, int32_t used, int32_t spec_mode, float min_weight, uint64_t pre_region,
+    uint64_t pre_layers, int32_t pre_slots, int32_t pre_k, uint32_t stats_on, void* stream
+);
+
+/// The `used` experts that `gate` (plus `offset` on the logits, may be null)
+/// expects for one router input row: ids into `topk_ids`, then `pass` into
+/// `picked`.  Scores are sigmoid(logit) + bias.
+int32_t my_hip_nano_router_predict(
+    const float* x, const void* gate, int32_t gate_bf16, const float* bias, const float* offset,
+    float* scratch_sel, float* scratch_prob, uint32_t* scratch_done, float* topk_probs,
+    uint32_t* topk_ids, uint32_t* picked, uint32_t pass, int32_t n_expert, int32_t used,
+    void* stream
 );
 
 /// With `seen`: wait for the first word of `board`, then set `seen`.  Without:

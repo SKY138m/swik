@@ -723,6 +723,10 @@ impl NanoFullModel {
         let token_start = Instant::now();
         nano_profile::begin_token();
         moe.route_predict_begin_token(token);
+        if moe.route_dump_active() {
+            let embedding = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            moe.route_dump_embedding(token, &embedding)?;
+        }
         let host_begin_gpu_pass = nano_profile::host_mark();
         let gpu_pass = !timing && moe.begin_gpu_pass(1, false, stream)?;
         nano_profile::host_done("begin_gpu_pass", host_begin_gpu_pass);

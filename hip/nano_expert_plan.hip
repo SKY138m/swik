@@ -338,26 +338,141 @@ struct PassFetchArgs {
     int32_t         used;
     int32_t         spec_mode;
     float           min_weight;
+    // Prefetch into `pre_slots` VRAM slots: bit l of pre_layers says that
+    // layer l has a prediction of pre_k experts.  pre_k 0: off.
+    uint64_t        pre_region;
+    uint64_t        pre_layers;
+    int32_t         pre_slots;
+    int32_t         pre_k;
+    uint32_t        stats_on;
     PassLayer       layer[kBoardLayers];
 };
 static_assert(sizeof(PassFetchArgs) <= 4096, "kernel arguments are limited to 4 KB");
 
+// With prefetch the kernel copies, while a layer still computes, the experts
+// that the layer before predicted for the next one into slots of their own.
+// It stops as soon as that layer's router has its picks, except for the expert
+// it is copying when that one was picked; so a wrong prediction delays a needed
+// copy by no more than a few pieces.  A picked expert that every block has
+// prefetched then moves from its VRAM slot instead of over PCIe.
 __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const PassFetchArgs a) {
     __shared__ uint32_t s_id[kFetchBlock];
     __shared__ uint64_t s_miss[kFetchBlock]; // host address of a missed expert, at its first pick
     __shared__ uint64_t s_src[kPlanCopies];
+    __shared__ uint8_t s_near[kPlanCopies];  // the source is a prefetch slot
+    __shared__ uint32_t s_pre_id[kPredMax];
+    __shared__ uint64_t s_pre_src[kPredMax];
+    __shared__ int32_t s_pre;                // experts to prefetch
+    __shared__ int32_t s_stop;               // 1: finish this expert and stop, 2: stop now
     __shared__ int32_t s_copies;             // -1: the pass has stopped
     __shared__ uint32_t s_big[kFetchBlock];  // spec: this pick may cause a copy
     const int i = threadIdx.x;
     const bool spec = a.spec_mode != 0 && a.items > a.used;
+    const bool leader_block = blockIdx.x == 0;
+    const uint32_t all = a.pass * kFetchGroups;
+    if (i == 0 && leader_block) {
+        __hip_atomic_store(&a.board->stats_on, a.stats_on, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_AGENT);
+    }
+    int prev = -1;
     for (int l = 0; l < kBoardLayers; ++l) {
         const PassLayer& layer = a.layer[l];
         if (layer.table == nullptr) continue;
+        const bool predicted = a.pre_k > 0 && (a.pre_layers >> l & 1) != 0;
+        if (predicted) {
+            if (i == 0) {
+                // The prefetch slots are free once every block has copied from
+                // them for the layer before.
+                const bool there =
+                    (prev < 0 || board_wait(&a.board->copied[1][prev], all, &a.board->lost, all,
+                                            kFetchPolls)) &&
+                    board_wait(&a.board->predicted[l], a.pass, &a.board->lost, all, kFetchPolls);
+                if (!there) __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                s_copies = there ? 0 : -1;
+                s_stop = 0;
+            }
+            expert_barrier();
+            if (s_copies < 0) return;
+            board_acquire();
+            if (i < a.pre_k) {
+                s_pre_id[i] = a.board->pred_ids[l][i];
+                const uint64_t home = layer.table[s_pre_id[i]];
+                s_pre_src[i] = home & 1 ? home : 0;
+            }
+            expert_barrier();
+            if (i == 0) {
+                int n = 0;
+                for (int j = 0; j < a.pre_k; ++j) {
+                    if (s_pre_src[j] == 0 || n >= a.pre_slots) continue;
+                    s_pre_id[n] = s_pre_id[j];
+                    s_pre_src[n] = s_pre_src[j] & ~static_cast<uint64_t>(1);
+                    ++n;
+                }
+                s_pre = n;
+            }
+            expert_barrier();
+
+            const int n_pre = s_pre;
+            int done = 0;
+            for (int job = 0; job < n_pre; ++job) {
+                bool stopped = false;
+                for (int part = 0; part < 2 && !stopped; ++part) {
+                    const uint32_t units = layer.units[part];
+                    const int pieces = (units + kFetchBlock - 1) / kFetchBlock;
+                    const int rounds = (pieces + kFetchGroups - 1) / kFetchGroups;
+                    for (int r = 0; r < rounds; ++r) {
+                        if ((r & 3) == 0) {
+                            expert_barrier();
+                            if (i == 0 && s_stop != 1 &&
+                                static_cast<int32_t>(__hip_atomic_load(
+                                    &a.board->picked[l], __ATOMIC_ACQUIRE,
+                                    __HIP_MEMORY_SCOPE_AGENT) - a.pass) >= 0) {
+                                board_acquire();
+                                int stop = 2;
+                                for (int j = 0; j < a.items; ++j) {
+                                    if (a.ids[j] == s_pre_id[job]) stop = 1;
+                                }
+                                s_stop = stop;
+                            }
+                            expert_barrier();
+                            if (s_stop == 2) {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        const int piece = blockIdx.x + r * kFetchGroups;
+                        if (piece >= pieces) continue;
+                        const uint32_t unit = static_cast<uint32_t>(piece) * kFetchBlock + i;
+                        if (unit >= units) continue;
+                        const uint64_t at = static_cast<uint64_t>(unit) * 16;
+                        const uint4 v = *reinterpret_cast<const uint4*>(
+                            s_pre_src[job] + layer.host_offset[part] + at);
+                        *reinterpret_cast<uint4*>(
+                            a.pre_region + a.scratch_stride * job + layer.offset[part] + at) = v;
+                    }
+                }
+                if (stopped) break;
+                ++done;
+                expert_barrier();
+                if (s_stop != 0) break; // the picks are in
+            }
+            board_release();
+            expert_barrier();
+            if (i == 0) {
+                __hip_atomic_fetch_max(&a.board->spec_min[l],
+                                       static_cast<uint64_t>(a.pass) << 8 | (255 - done),
+                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_fetch_add(&a.board->spec_gate[l], 1u, __ATOMIC_RELEASE,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        uint64_t t_picks = 0;
         if (i == 0) {
             const bool there = board_wait(&a.board->picked[l], a.pass, &a.board->lost,
-                                          a.pass * kFetchGroups, kFetchPolls);
+                                          all, kFetchPolls);
             if (!there) __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             s_copies = there ? 0 : -1;
+            t_picks = wall_clock64();
         }
         expert_barrier();
         if (s_copies < 0) return;
@@ -393,12 +508,43 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
         s_miss[i] = miss;
         expert_barrier();
         if (i == 0) {
-            int n = 0;
+            int ready = 0;
+            if (predicted) {
+                // Every block has left the prefetch loop before the slots are read.
+                if (!board_wait(&a.board->spec_gate[l], all, &a.board->lost, all, kFetchPolls)) {
+                    __hip_atomic_store(a.late, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                const uint64_t v = __hip_atomic_load(&a.board->spec_min[l], __ATOMIC_ACQUIRE,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+                if (v >> 8 == a.pass) ready = 255 - static_cast<int>(v & 255);
+                board_acquire();
+            }
+            int n = 0, near = 0;
             for (int j = 0; j < a.items; ++j) {
-                if (s_miss[j] != 0 && n < layer.scratch_slots)
-                    s_src[n++] = s_miss[j] & ~static_cast<uint64_t>(1);
+                if (s_miss[j] == 0 || n >= layer.scratch_slots) continue;
+                s_src[n] = s_miss[j] & ~static_cast<uint64_t>(1);
+                s_near[n] = 0;
+                for (int q = 0; q < ready; ++q) {
+                    if (s_pre_id[q] != s_id[j]) continue;
+                    s_src[n] = a.pre_region + a.scratch_stride * q;
+                    s_near[n] = 1;
+                    ++near;
+                    break;
+                }
+                ++n;
             }
             s_copies = n;
+            if (a.stats_on != 0 && leader_block) {
+                if (n > 0) {
+                    board_add(&a.board->real_layers, 1);
+                    board_add(&a.board->real_misses, n);
+                    board_add(&a.board->served, near);
+                }
+                if (predicted) {
+                    board_add(&a.board->listed, s_pre);
+                    board_add(&a.board->ready, ready);
+                }
+            }
         }
         expert_barrier();
 
@@ -411,7 +557,8 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
                 const uint32_t unit = static_cast<uint32_t>(piece % pieces) * kFetchBlock + i;
                 if (unit >= units) continue;
                 const uint64_t at = static_cast<uint64_t>(unit) * 16;
-                const uint4 v = *reinterpret_cast<const uint4*>(s_src[job] + layer.host_offset[part] + at);
+                const uint32_t from = s_near[job] ? layer.offset[part] : layer.host_offset[part];
+                const uint4 v = *reinterpret_cast<const uint4*>(s_src[job] + from + at);
                 *reinterpret_cast<uint4*>(
                     layer.scratch + a.scratch_stride * job + layer.offset[part] + at) = v;
             }
@@ -422,6 +569,12 @@ __global__ void __launch_bounds__(kFetchBlock) nano_pass_fetch_kernel(const Pass
                                        __HIP_MEMORY_SCOPE_AGENT);
             }
         }
+        if (i == 0 && leader_block && a.stats_on != 0 && copies > 0 &&
+            board_wait(&a.board->copied[1][l], all, &a.board->lost, all, kFetchPolls)) {
+            board_add(&a.board->pick_ticks[l], wall_clock64() - t_picks);
+            board_add(&a.board->pick_count[l], 1);
+        }
+        prev = l;
         expert_barrier();
     }
 }
@@ -454,11 +607,14 @@ int32_t my_hip_nano_pass_fetch(
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
     const uint64_t* scratch_bases, const int32_t* scratch_slots,
-    const float* probs, int32_t used, int32_t spec_mode, float min_weight, void* stream
+    const float* probs, int32_t used, int32_t spec_mode, float min_weight, uint64_t pre_region,
+    uint64_t pre_layers, int32_t pre_slots, int32_t pre_k, uint32_t stats_on, void* stream
 ) {
     if (board == nullptr || late == nullptr || ids == nullptr || scratch_stride == 0 || items <= 0 ||
         items > kFetchBlock || n_layers <= 0 ||
         (spec_mode != 0 && (probs == nullptr || used <= 0 || items % used != 0)) ||
+        pre_k < 0 || pre_k > kPredMax ||
+        (pre_k > 0 && (pre_region == 0 || pre_slots <= 0 || pre_slots > kPredMax)) ||
         n_layers > kBoardLayers || tables == nullptr || shapes == nullptr ||
         scratch_bases == nullptr || scratch_slots == nullptr) {
         return static_cast<int32_t>(hipErrorInvalidValue);
@@ -474,6 +630,11 @@ int32_t my_hip_nano_pass_fetch(
     a.used = used;
     a.spec_mode = spec_mode;
     a.min_weight = min_weight;
+    a.pre_region = pre_region;
+    a.pre_layers = pre_layers;
+    a.pre_slots = pre_slots;
+    a.pre_k = pre_k;
+    a.stats_on = stats_on;
     for (int32_t l = 0; l < n_layers; ++l) {
         const uint32_t* s = shapes + 4 * l;
         // Both layouts pad the matrices to 16 bytes.

@@ -52,6 +52,7 @@ use crate::warehouse::{
     PromptRefillPlan, PromptRefillProgress, WarehouseStats,
 };
 
+mod prefetch;
 mod route_predict;
 mod run;
 pub use route_predict::route_predict_enabled;
@@ -612,6 +613,7 @@ pub struct NanoMoeModel {
     verify_cpu: Option<VerifyCpu>,
     /// Env-gated Stage 2b-0 route prediction instrumentation.
     route_predict: Option<RoutePredict>,
+    prefetch: Option<prefetch::Prefetch>,
 }
 
 /// Persistent inputs and intermediates for one captured expert-compute graph.
@@ -1062,6 +1064,7 @@ impl NanoMoeModel {
             verify_scratch_stride,
             verify_tokens: 8,
             route_predict: None,
+            prefetch: None,
         })
     }
 
