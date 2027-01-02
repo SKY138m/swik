@@ -15,6 +15,8 @@ pub mod glimmer_template;
 pub mod http;
 #[cfg(feature = "hip")]
 pub mod nano_backend;
+#[cfg(feature = "hip")]
+pub mod nano_prompt_cache;
 pub mod openai;
 pub mod parser;
 pub mod template;

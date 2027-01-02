@@ -70,6 +70,11 @@ path = "src/bin/nano_prompt_check.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_cache_check"
+path = "src/bin/nano_cache_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_kernel_check"
 path = "src/bin/nano_kernel_check.rs"
 required-features = ["hip"]

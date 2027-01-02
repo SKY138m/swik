@@ -443,6 +443,7 @@ fn sampling_params_and_greedy_terminal_parity() {
                 max_tokens: 10,
                 sampling: SamplingParams::greedy(),
                 ignore_eos: false,
+                system_prompt_tokens: None,
             },
             &cancel,
             &mut |_tid, b| {
