@@ -52,7 +52,7 @@ pub fn parse_chat_completions_request(
     let reasoning_effort = match obj.get("reasoning_effort") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(ReasoningEffort::parse(s)?),
-        Some(_) => return Err("`reasoning_effort` must be a string (low, high, or max)".into()),
+        Some(_) => return Err("`reasoning_effort` must be a string (low, medium, high, xhigh, or max)".into()),
     };
 
     let max_tokens = match obj.get("max_completion_tokens").or_else(|| obj.get("max_tokens")) {
@@ -636,6 +636,7 @@ pub fn build_sse_usage_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::engine::Dialect;
 
     fn test_info() -> ModelInfo {
         ModelInfo {
@@ -644,6 +645,7 @@ mod tests {
             created: 1700000000,
             default_sampling: SamplingParams::nano_default(),
             default_reasoning_effort: ReasoningEffort::High,
+            dialect: Dialect::Nano,
         }
     }
 

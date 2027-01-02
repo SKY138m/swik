@@ -6102,6 +6102,58 @@ pub fn shortconv_batch_f32(
     )
 }
 
+thread_local! {
+    static KV_LAYOUT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How one layer's KV cache is stored.  Same meaning as `KvLayout` in `hip/kv_store.h`.
+#[derive(Clone, Copy, Debug)]
+pub struct KvLayout {
+    /// FP16 scales of 32 elements each; null for F32.
+    pub k_scale: *mut u16,
+    pub v_scale: *mut u16,
+    /// 0 = F32, 1 = Q8, 2 = Q4.
+    pub fmt: i32,
+    /// Ring positions, 0 = one slot per position.
+    pub cap: i32,
+}
+
+impl KvLayout {
+    /// F32 in a ring of `cap` positions, or with 0 in one slot per position.
+    pub fn f32(cap: usize) -> Self {
+        Self { k_scale: ptr::null_mut(), v_scale: ptr::null_mut(), fmt: 0, cap: cap as i32 }
+    }
+
+    fn is_default(&self) -> bool {
+        self.fmt == 0 && self.cap == 0
+    }
+
+    /// Makes the KV kernels launched while the guard lives use this layout.
+    /// `kv_cache_write_batch_*`, `attention_batch_*`, `attention_tree_dev_f32`,
+    /// `glimmer_attention_decode_q8_1_f32`, `glimmer_tree_attention` and
+    /// `glimmer_context_kv` follow it; no other KV kernel may run meanwhile.
+    pub fn bind(self) -> KvLayoutGuard {
+        unsafe { ffi::my_hip_set_kv_layout(self.k_scale, self.v_scale, self.fmt, self.cap) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(!self.is_default()));
+        KvLayoutGuard(())
+    }
+}
+
+pub struct KvLayoutGuard(());
+
+impl Drop for KvLayoutGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::my_hip_set_kv_layout(ptr::null_mut(), ptr::null_mut(), 0, 0) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(false));
+    }
+}
+
+/// Whether a buffer of `len` F32 holds positions `0..end`; always true while a
+/// ring or quantized layout is bound, whose buffers the session sizes itself.
+fn kv_holds(len: usize, end: usize, kv_dim: usize) -> bool {
+    KV_LAYOUT_ACTIVE.with(|a| a.get()) || end * kv_dim <= len
+}
+
 /// Write `m` tokens of K and V starting at `pos_start` into the GPU KV cache.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_cache_write_batch_f32(
@@ -6116,8 +6168,8 @@ pub fn kv_cache_write_batch_f32(
 ) -> Result<(), String> {
     if k_in.len() < m * kv_dim
         || v_in.len() < m * kv_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("kv_cache_write_batch_f32 bounds error".into());
     }
@@ -6157,8 +6209,8 @@ pub fn attention_batch_f32(
     let kv_dim = n_kv_heads * head_dim;
     if q.len() < m * q_dim
         || out.len() < m * q_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("attention_batch_f32 bounds error".into());
     }
@@ -6778,6 +6830,50 @@ impl KvCacheTable {
         let all = || k_caches.iter().chain(v_caches);
         let at: Vec<u64> = all().map(|c| c.as_ptr() as u64).collect();
         Ok(Self(DeviceBuf::from_slice(&at, None)?, all().map(|c| c.len()).min().unwrap_or(0)))
+    }
+}
+
+/// The same for caches of which some are rings or quantized.
+pub struct KvRowsTable(DeviceBuf<u64>, usize);
+
+impl KvRowsTable {
+    /// The K and V caches and the layout of every layer, which must outlive the table.
+    pub fn new(layers: &[(&DeviceBuf<f32>, &DeviceBuf<f32>, KvLayout)], kv_dim: usize) -> Result<Self, String> {
+        const WORDS: usize = std::mem::size_of::<ffi::SwikKvRows>() / 8;
+        let mut at = Vec::with_capacity(2 * layers.len() * WORDS);
+        for (k, v, l) in layers {
+            let words = kv_dim / [1, 4, 8][l.fmt as usize];
+            for (data, scale) in [(k, l.k_scale), (v, l.v_scale)] {
+                let row = ffi::SwikKvRows { data: data.as_ptr() as *mut f32, scale, words: words as i32, cap: l.cap };
+                // Two pointers and two i32 have no padding.
+                at.extend(unsafe { std::mem::transmute::<ffi::SwikKvRows, [u64; WORDS]>(row) });
+            }
+        }
+        Ok(Self(DeviceBuf::from_slice(&at, None)?, 2 * layers.len()))
+    }
+
+    /// `compact_kv_rows_f32` for these caches.  The caller checks that they hold the rows.
+    pub fn compact(&self, pos_start: usize, src_idx: &[i32], kv_dim: usize, stream: Option<&GpuStream>) -> Result<(), String> {
+        if src_idx.len() <= 1 {
+            return Ok(());
+        }
+        if !src_idx.iter().enumerate().all(|(k, &s)| s >= k as i32) {
+            return Err("compact_kv_layout invalid rows".into());
+        }
+        check_hip(
+            unsafe {
+                ffi::my_hip_compact_kv_layout(
+                    self.0.as_ptr() as *const ffi::SwikKvRows,
+                    self.1 as i32,
+                    i32::try_from(pos_start).map_err(|_| "pos overflow")?,
+                    src_idx.as_ptr(),
+                    i32::try_from(src_idx.len()).map_err(|_| "n_keep overflow")?,
+                    i32::try_from(kv_dim).map_err(|_| "kv_dim overflow")?,
+                    stream_ptr(stream),
+                )
+            },
+            "compact_kv_layout",
+        )
     }
 }
 

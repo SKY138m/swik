@@ -20,7 +20,7 @@ use crate::spec_policy::WidthPolicy;
 use crate::probe::{default_cache_path, load_cache};
 use crate::sampling::{SamplingParams, TokenSampler};
 use crate::server::engine::{
-    BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
+    BackendRequest, BackendStats, BackendStepControl, ChatBackend, Dialect, ModelInfo,
 };
 use crate::server::parser::ControlTokenIds;
 use crate::server::template::{ChatPrompt, ReasoningEffort};
@@ -211,6 +211,7 @@ impl NanoChatBackend {
             created: ModelInfo::now_unix(),
             default_sampling: cfg.default_sampling,
             default_reasoning_effort: cfg.default_reasoning_effort,
+            dialect: Dialect::Nano,
         };
 
         Ok(Self {
@@ -544,6 +545,7 @@ impl ChatBackend for NanoChatBackend {
             stopped_on_eos,
             stopped_on_cancel,
             stopped_on_callback,
+            ..Default::default()
         })
     }
 }

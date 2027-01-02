@@ -23,12 +23,25 @@ pub struct ServeArgs {
     pub port: u16,
     pub served_model_name: Option<String>,
     pub ctx_size: usize,
+    /// `--kv fp8|f16` (Nano).
     pub kv_format: KvFormat,
+    pub kv_format_set: bool,
+    /// `--ctx` was given (Glimmer otherwise sizes the context from free VRAM).
+    pub ctx_set: bool,
     pub reasoning_effort: ReasoningEffort,
+    pub reasoning_set: bool,
+    pub temperature_set: bool,
+    pub draft: Option<PathBuf>,
+    pub draft_k: usize,
+    pub use_suffix: bool,
+    pub no_tree: bool,
+    /// `--kv q8` (Glimmer); the global layers use Q4 otherwise.
+    pub kv_q8: Option<bool>,
     pub sampling: SamplingParams,
     pub device: i32,
     pub expert_slots: usize,
     pub prefill_chunk: usize,
+    pub prefill_chunk_set: bool,
     pub no_prefill_batch: bool,
     pub cpu_experts: bool,
     pub cpu_threads: Option<usize>,
@@ -72,11 +85,21 @@ impl Default for ServeArgs {
             served_model_name: None,
             ctx_size: 32768,
             kv_format: KvFormat::default(),
+            kv_format_set: false,
+            ctx_set: false,
             reasoning_effort: ReasoningEffort::High,
+            reasoning_set: false,
+            temperature_set: false,
+            draft: None,
+            draft_k: 15,
+            use_suffix: false,
+            no_tree: false,
             sampling: SamplingParams::nano_default(),
             device: 0,
             expert_slots: 14_336,
             prefill_chunk: 8192,
+            prefill_chunk_set: false,
+            kv_q8: None,
             no_prefill_batch: false,
             cpu_experts: false,
             cpu_threads: None,
@@ -111,7 +134,7 @@ impl Default for ServeArgs {
 }
 
 pub fn usage() -> String {
-    "swik serve: OpenAI-compatible HTTP/SSE server for Mistral 5 Nano\n\
+    "swik serve: OpenAI-compatible HTTP/SSE server for Muse Glimmer 1.5 and Mistral 5 Nano\n\
      \n\
      Usage:\n\
        swik serve --model <path.gguf> [options]\n\
@@ -127,6 +150,14 @@ pub fn usage() -> String {
        --top-p <f>                 Default top-p (default: 1.0)\n\
        --top-k <N>                 Default top-k (default: 0)\n\
        --min-p <f>                 Default min-p (default: 0.005)\n\
+     \n\
+     Glimmer options (defaults: temperature 0, reasoning xhigh, ctx from free VRAM):\n\
+       --draft <path.gguf>         DFlash-2 draft GGUF (used on greedy requests)\n\
+       --draft-k <N>               Draft tokens per round (default: 15)\n\
+       --suffix                    CPU n-gram suffix drafter\n\
+       --no-tree                   Linear drafts only\n\
+       --kv <q4|q8>                KV format of the global layers (default q4)\n\
+       --prefill-chunk <N>         Default 512 (256 with --kv q8); smaller leaves more room for context\n\
      \n\
      Nano engine options:\n\
        --device <id>               HIP GPU device index (default: 0)\n\
@@ -201,16 +232,28 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                 cfg.ctx_size = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid {arg}: {raw}"))?;
+                cfg.ctx_set = true;
             }
+            "--draft" => cfg.draft = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--draft-k" => {
+                let raw = next(&mut i, arg)?;
+                cfg.draft_k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --draft-k: {raw}"))?;
+            }
+            "--suffix" => cfg.use_suffix = true,
+            "--no-tree" => cfg.no_tree = true,
             "--reasoning-effort" => {
                 let raw = next(&mut i, arg)?;
                 cfg.reasoning_effort = ReasoningEffort::parse(&raw)?;
+                cfg.reasoning_set = true;
             }
             "--temperature" => {
                 let raw = next(&mut i, arg)?;
                 cfg.sampling.temperature = raw
                     .parse::<f32>()
                     .map_err(|_| format!("invalid --temperature: {raw}"))?;
+                cfg.temperature_set = true;
             }
             "--top-p" => {
                 let raw = next(&mut i, arg)?;
@@ -236,7 +279,6 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<i32>()
                     .map_err(|_| format!("invalid --device: {raw}"))?;
             }
-            "--kv" => cfg.kv_format = KvFormat::parse(&next(&mut i, arg)?)?,
             "--expert-slots" => {
                 let raw = next(&mut i, arg)?;
                 cfg.expert_slots = raw
@@ -248,7 +290,17 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                 cfg.prefill_chunk = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --prefill-chunk: {raw}"))?;
+                cfg.prefill_chunk_set = true;
             }
+            // Glimmer and Nano store different formats; `check_kv` knows the model.
+            "--kv" => match next(&mut i, arg)?.as_str() {
+                "q4" => cfg.kv_q8 = Some(false),
+                "q8" => cfg.kv_q8 = Some(true),
+                raw => {
+                    cfg.kv_format = KvFormat::parse(raw)?;
+                    cfg.kv_format_set = true;
+                }
+            },
             "--no-prefill-batch" => cfg.no_prefill_batch = true,
             "--cpu-experts" => cfg.cpu_experts = true,
             "--cpu-threads" => {
@@ -371,7 +423,79 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
     if cfg.fake && cfg.model.is_some() {
         return Err("give either `--model` or `--fake`, not both".into());
     }
+    if cfg.fake {
+        check_kv(&cfg, false)?;
+    }
     Ok(cfg)
+}
+
+fn check_kv(cfg: &ServeArgs, glimmer: bool) -> Result<(), String> {
+    if glimmer && cfg.kv_format_set {
+        return Err("--kv fp8 and f16 are for Nano; Glimmer takes q4 or q8".into());
+    }
+    if !glimmer && cfg.kv_q8.is_some() {
+        return Err("--kv q4 and q8 are for Glimmer; Nano takes fp8 or f16".into());
+    }
+    Ok(())
+}
+
+fn is_glimmer(path: &std::path::Path) -> Result<bool, String> {
+    let gguf = crate::gguf::GgufFile::open(path)?;
+    let arch = gguf
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Ok(crate::engine::Architecture::from_name(arch).is_ok())
+}
+
+#[cfg(feature = "hip")]
+fn spawn_glimmer(cfg: &ServeArgs) -> Result<ServerEngine, String> {
+    use crate::glimmer_gpu::KvFormat;
+    use crate::server::glimmer_backend::{GlimmerBackendConfig, GlimmerChatBackend};
+
+    if cfg.mtp_model.is_some() {
+        return Err("--mtp-model is a Nano option; Glimmer uses --draft".into());
+    }
+    check_kv(cfg, true)?;
+    // Drafting only works on greedy requests, so greedy is the default.
+    let mut sampling = cfg.sampling;
+    if !cfg.temperature_set {
+        sampling.temperature = 0.0;
+    }
+    let glimmer = GlimmerBackendConfig {
+        model_path: cfg.model.clone().expect("validated above"),
+        served_model_name: cfg.served_model_name.clone(),
+        device: cfg.device,
+        ctx_size: cfg.ctx_set.then_some(cfg.ctx_size),
+        // The prefill buffers grow with the chunk and take VRAM from the context.
+        // Q8 needs the smaller chunk to reach 262,144 tokens on 16 GB.
+        prefill_chunk: match (cfg.prefill_chunk_set, cfg.kv_q8) {
+            (true, _) => cfg.prefill_chunk,
+            (false, Some(true)) => 256,
+            (false, _) => 512,
+        },
+        kv: if cfg.kv_q8 == Some(true) { KvFormat::Q8 } else { KvFormat::Q4 },
+        draft: cfg.draft.clone(),
+        draft_k: cfg.draft_k,
+        use_suffix: cfg.use_suffix,
+        no_tree: cfg.no_tree,
+        default_sampling: sampling,
+        default_reasoning_effort: if cfg.reasoning_set {
+            cfg.reasoning_effort
+        } else {
+            ReasoningEffort::XHigh
+        },
+    };
+    ServerEngine::spawn_with(move || {
+        let backend = GlimmerChatBackend::load(&glimmer)?;
+        Ok(Box::new(backend))
+    })
+}
+
+#[cfg(not(feature = "hip"))]
+fn spawn_glimmer(_cfg: &ServeArgs) -> Result<ServerEngine, String> {
+    Err("serving Glimmer requires GPU support (the default `hip` feature)".into())
 }
 
 /// Entry point invoked by `swik serve ...`.
@@ -396,7 +520,13 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         let backend = FakeChatBackend::demo(model_id, cfg.ctx_size)
             .with_reasoning_effort(cfg.reasoning_effort);
         ServerEngine::spawn(Box::new(backend))
+    } else if is_glimmer(cfg.model.as_deref().expect("validated above"))? {
+        spawn_glimmer(&cfg)?
     } else {
+        if cfg.draft.is_some() || cfg.use_suffix {
+            return Err("--draft and --suffix are Glimmer options; Nano uses --mtp-model".into());
+        }
+        check_kv(&cfg, false)?;
         #[cfg(feature = "hip")]
         {
             use crate::nano_spec::{
@@ -600,6 +730,14 @@ mod tests {
         assert_eq!(fixed.dflash_draft, Some(7));
         assert!(parse(&["--fake", "--dflash-draft", "16"]).is_err());
         assert!(parse(&["--fake", "--dflash-model"]).is_err());
+    }
+
+    #[test]
+    fn kv_formats_belong_to_one_model() {
+        let kv = |raw: &str| parse(&["--model", "m.gguf", "--kv", raw]).unwrap();
+        assert!(check_kv(&kv("q8"), true).is_ok() && check_kv(&kv("q8"), false).is_err());
+        assert!(check_kv(&kv("fp8"), false).is_ok() && check_kv(&kv("fp8"), true).is_err());
+        assert!(check_kv(&parse(&["--model", "m.gguf"]).unwrap(), true).is_ok());
     }
 
     #[test]
