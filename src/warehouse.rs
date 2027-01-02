@@ -2480,7 +2480,8 @@ impl ExpertWarehouse {
         self.deferred_observe = None;
     }
 
-    /// Identifies the model file and its expert layout.
+    /// Identifies the model file and its expert layout, for saved state that
+    /// must not be reused with another model.
     pub fn model_fingerprint(&self) -> &str {
         &self.model_fingerprint
     }

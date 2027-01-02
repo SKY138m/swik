@@ -892,7 +892,7 @@ fn build_warehouse_config(
         .pinned_ram
         .unwrap_or_else(|| startup.map(|s| s.pin_ram).unwrap_or(false));
 
-    let ram_limit_bytes = match cfg.ram_experts_gib {
+    let mut ram_limit_bytes = match cfg.ram_experts_gib {
         Some(gib) if !gib.is_finite() || gib < 0.0 => {
             return Err(format!("invalid --ram-experts-gib: {gib}"));
         }
@@ -905,6 +905,9 @@ fn build_warehouse_config(
             )
         }
     };
+    if prompt_cache_effective(cfg) {
+        ram_limit_bytes = ram_limit_bytes.saturating_sub(cfg.prompt_cache.ram_limit_bytes);
+    }
 
     let counts = cfg.counts_file.as_ref().map(|path| CountsConfig {
         path: path.clone(),
