@@ -1182,6 +1182,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         );
     } else if batch_prompt {
         let n_chunks = prompt_tokens.len().div_ceil(prefill_chunk);
+        let dflash_from = dflash
+            .as_ref()
+            .map_or(0, |d| d.first_needed_pos(prompt_tokens.len()));
         for (ci, part) in prompt_tokens.chunks(prefill_chunk).enumerate() {
             let last = ci + 1 == n_chunks;
             let part_u32: Vec<u32> = part
@@ -1194,7 +1197,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 prompt_tokens.len(),
             );
             let pos0 = model.state.pos;
-            let (step, tail, taps) = if dflash.is_some() {
+            let (step, tail, taps) = if dflash.is_some() && pos0 + part_u32.len() > dflash_from {
                 let (step, tail, taps) = model.forward_prompt_chunk_with_taps(
                     &part_u32,
                     false,
