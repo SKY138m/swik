@@ -95,6 +95,19 @@ fn model_fingerprint(model_path: Option<&Path>, specs: &[ExpertSpec]) -> String 
     format!("{h:016x}")
 }
 
+/// `SWIK_DIAG_NO_MISS_COPY=1`: timing diagnostic that points every expert
+/// outside VRAM at a resident one in the GPU table.  Changes answers.
+fn no_miss_copy_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("SWIK_DIAG_NO_MISS_COPY").is_ok_and(|v| !v.is_empty() && v != "0");
+        if on {
+            eprintln!("[diag] SWIK_DIAG_NO_MISS_COPY: GPU passes read resident experts in place of misses; answers differ");
+        }
+        on
+    })
+}
+
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) / a * a
 }
@@ -1894,7 +1907,8 @@ impl ExpertWarehouse {
         Ok(changed_blocks)
     }
 
-    /// Count one accepted non-verify answer token and mark a target update at
+    /// Count one accepted answer token (a decode step or an accepted token of
+    /// a verify batch) and mark a target update at
     /// the configured checkpoints.  The target computation itself runs on the
     /// next GPU pass before its sync, overlapping the GPU work.
     pub fn note_answer_step(&mut self) {
@@ -2464,6 +2478,63 @@ impl ExpertWarehouse {
     /// Drop any remaining deferred selections (the rejected draft suffix).
     pub fn discard_deferred_observe(&mut self) {
         self.deferred_observe = None;
+    }
+
+    /// Identifies the model file and its expert layout, for saved state that
+    /// must not be reused with another model.
+    pub fn model_fingerprint(&self) -> &str {
+        &self.model_fingerprint
+    }
+
+    /// The counters that placement and replacement decide from, bit for bit.
+    pub fn export_usage(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [self.states.len() as u64, self.token_clock, self.clock] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (i, st) in self.states.iter().enumerate() {
+            for v in [
+                st.use_count,
+                st.decode_count,
+                st.miss_count,
+                st.last_use,
+                st.fast.to_bits(),
+                st.slow.to_bits(),
+                self.prior_fast[i].to_bits(),
+                self.prior_slow[i].to_bits(),
+            ] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Replace the usage counters with ones from [`Self::export_usage`].
+    pub fn import_usage(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let words: Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            .collect();
+        let n = self.states.len();
+        if bytes.len() % 8 != 0 || words.len() != 3 + 8 * n || words[0] != n as u64 {
+            return Err(format!("expert usage does not fit {n} experts"));
+        }
+        self.token_clock = words[1];
+        self.clock = words[2];
+        for (i, w) in words[3..].chunks_exact(8).enumerate() {
+            let st = &mut self.states[i];
+            st.use_count = w[0];
+            st.decode_count = w[1];
+            st.miss_count = w[2];
+            st.last_use = w[3];
+            st.fast = f64::from_bits(w[4]);
+            st.slow = f64::from_bits(w[5]);
+            self.prior_fast[i] = f64::from_bits(w[6]);
+            self.prior_slow[i] = f64::from_bits(w[7]);
+        }
+        self.ram_victim_both.clear();
+        self.ram_victim_only.clear();
+        Ok(())
     }
 
     pub fn usage_snapshot(&self) -> UsageSnapshot {
@@ -3241,6 +3312,39 @@ impl ExpertWarehouse {
             .map(|&i| self.states[i].vram_slot.is_some())
     }
 
+    /// Bytes of one expert's up and down matrices, for the env-gated
+    /// route-prediction instrumentation.
+    pub fn expert_total_bytes(&self, layer: u32, expert: u32) -> Option<usize> {
+        self.lookup
+            .get(&(layer, expert))
+            .map(|&i| self.specs[i].total_bytes())
+    }
+
+    /// Env-gated Stage 2b-0 P2 lookup through the existing route memory.
+    pub fn route_predict_choices(
+        &self,
+        prev: u32,
+        token: u32,
+        wide: bool,
+    ) -> Option<Vec<(u32, u32)>> {
+        let ahead = self.ahead.as_ref()?;
+        let picks = if wide {
+            ahead.predictor.predict_wide(prev, token)
+        } else {
+            ahead.predictor.predict(prev, token)
+        }?;
+        Some(
+            picks
+                .iter()
+                .filter_map(|&idx| {
+                    self.specs
+                        .get(idx as usize)
+                        .map(|spec| (spec.layer, spec.expert))
+                })
+                .collect(),
+        )
+    }
+
     /// GPU address of an expert that has a VRAM slot.
     /// Read the experts that are neither in VRAM nor in RAM, in place of RAM
     /// copies of VRAM experts.  False when those do not make enough room.
@@ -3365,6 +3469,17 @@ impl ExpertWarehouse {
                 (None, None) => return Ok(false),
             };
             entries[at] = addr;
+        }
+        if no_miss_copy_diag() {
+            // Diagnostic only: every expert outside VRAM points at a VRAM slot
+            // of the same layer, so the GPU pass copies nothing.  Answers differ.
+            for row in entries.chunks_mut(self.gpu_table_row) {
+                if let Some(&vram) = row.iter().find(|&&a| a != 0 && a & 1 == 0) {
+                    for a in row.iter_mut().filter(|a| **a & 1 == 1) {
+                        *a = vram;
+                    }
+                }
+            }
         }
         Ok(true)
     }

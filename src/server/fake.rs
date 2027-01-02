@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::sampling::{SamplingParams, TokenSampler};
 use crate::server::engine::{
-    BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
+    BackendRequest, BackendStats, BackendStepControl, ChatBackend, Dialect, ModelInfo,
 };
 use crate::server::parser::ControlTokenIds;
 use crate::server::template::{ChatPrompt, ReasoningEffort};
@@ -135,6 +135,7 @@ impl FakeChatBackend {
                 created: ModelInfo::now_unix(),
                 default_sampling: SamplingParams::nano_default(),
                 default_reasoning_effort: ReasoningEffort::High,
+                dialect: Dialect::Nano,
             },
             tokenizer: build_nano_test_tokenizer(),
             behavior,
@@ -342,6 +343,7 @@ impl ChatBackend for FakeChatBackend {
             stopped_on_eos,
             stopped_on_cancel,
             stopped_on_callback,
+            ..Default::default()
         })
     }
 }
@@ -485,6 +487,7 @@ mod tests {
                     max_tokens: 12,
                     sampling: SamplingParams::greedy(),
                     ignore_eos: false,
+                    system_prompt_tokens: None,
                 },
                 &cancel,
                 &mut |_tid, bytes| {

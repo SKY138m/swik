@@ -339,6 +339,16 @@ impl RouterScratch {
             done: DeviceBuf::from_slice(&[0u32], stream)?,
         })
     }
+
+    /// Selection scores of every expert of the last launch, `[tokens][n_expert]`.
+    pub fn sel_ptr(&self) -> *const f32 {
+        self.sel.as_ptr()
+    }
+
+    /// Probabilities of every expert of the last launch, `[tokens][n_expert]`.
+    pub fn prob_ptr(&self) -> *const f32 {
+        self.prob.as_ptr()
+    }
 }
 
 /// Device-visible host memory for a second copy of the router's picks, which
@@ -353,6 +363,59 @@ pub struct HostPicks {
     /// The same in VRAM, for launches of another stream.
     pub picked: *mut u32,
     pub pass: u32,
+}
+
+/// The `used` experts that `gate` (plus `offset` on the logits) expects for
+/// one router input row, written to `ids` in VRAM; `picked` then gets `pass`.
+///
+/// # Safety
+/// `ids` must have room for `used` words and `picked` for one, both in VRAM and
+/// alive until the launch has run.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn nano_router_predict(
+    x: &DeviceBuf<f32>,
+    gate: &RouterGate,
+    bias: &DeviceBuf<f32>,
+    offset: Option<&DeviceBuf<f32>>,
+    scratch: &mut RouterScratch,
+    probs: &mut DeviceBuf<f32>,
+    ids: *mut u32,
+    picked: *mut u32,
+    pass: u32,
+    used: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    let n_expert = gate.n_expert;
+    if x.len() < gate.n_embd
+        || bias.len() < n_expert
+        || offset.is_some_and(|o| o.len() < n_expert)
+        || scratch.sel.len() < n_expert
+        || probs.len() < used
+    {
+        return Err(format!("nano_router_predict size mismatch (n_expert={n_expert}, used={used})"));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_router_predict(
+                x.as_ptr(),
+                gate.data.as_ptr() as *const c_void,
+                gate.bf16 as i32,
+                bias.as_ptr(),
+                offset.map_or(ptr::null(), |o| o.as_ptr()),
+                scratch.sel.as_mut_ptr(),
+                scratch.prob.as_mut_ptr(),
+                scratch.done.as_mut_ptr(),
+                probs.as_mut_ptr(),
+                ids,
+                picked,
+                pass,
+                n_expert as i32,
+                used as i32,
+                stream.as_ptr(),
+            )
+        },
+        "nano_router_predict",
+    )
 }
 
 /// Router scores and top-k for `tokens` rows.  `host` optionally receives a

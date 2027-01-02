@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::dflash::SuffixDrafter;
+use crate::mtp_profile;
 use crate::nano_dflash::NanoDFlash;
 use crate::gpu::{self, GpuStream};
 use crate::nano::cpu::NanoCpuModel;
@@ -1040,6 +1041,18 @@ impl SpecSession {
             dflash: !suffix,
         };
         self.stats.record(&record);
+        if std::env::var_os("SWIK_ROUND_LOG").is_some() {
+            eprintln!(
+                "[round] dflash={} w={} acc={} draft_ms={:.2} verify_ms={:.2} round_ms={:.2} h2d={}",
+                u8::from(record.dflash),
+                record.width,
+                record.accepted,
+                record.draft_s * 1e3,
+                record.verify_s * 1e3,
+                record.round_s * 1e3,
+                model.moe.warehouse.stats().h2d_bytes
+            );
+        }
         if let (Some(p), true) = (&mut self.policy, judged) {
             p.record_dflash(&margins, accepted, draft_s, verify_s, misses);
         }
@@ -1259,6 +1272,10 @@ impl SpecSession {
     ) -> Result<SpecRound, String> {
         let use_mtp = !self.stats.disabled;
         let suffix = suffix_draft.is_some();
+        let profile_round = use_mtp && !suffix && mtp_profile::enabled();
+        mtp_profile::round_begin(profile_round);
+        let verify_prof = std::env::var_os("SWIK_NANO_VERIFY_PROFILE").is_some();
+        let wh_round_start = if verify_prof { Some(model.moe.warehouse_stats()) } else { None };
         let round_start = Instant::now();
         let start_cache = if use_mtp {
             if !suffix {
@@ -1326,6 +1343,16 @@ impl SpecSession {
         candidates.push(current);
         candidates.extend_from_slice(&drafts);
         model.moe.warehouse.note_verify_tokens(self.prev, &candidates);
+        let verify_snap = if verify_prof {
+            Some((model.moe.verify_prof_stats(), model.moe.verify_union_stats(), model.moe.warehouse_stats()))
+        } else {
+            None
+        };
+        let profile_before = if profile_round {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
         let verify_start = Instant::now();
         let mut plan = if let Some(s) = sampler.as_deref() {
             model.forward_verify_sampled(&candidates, s.window(), self.cfg.timing, stream)?
@@ -1333,6 +1360,11 @@ impl SpecSession {
             model.forward_verify_argmax_timed(&candidates, self.cfg.timing, stream)?
         };
         let verify_s = verify_start.elapsed().as_secs_f64();
+        let profile_after = if profile_round {
+            Some(model.moe.warehouse_stats())
+        } else {
+            None
+        };
 
         let mut accepted = 0usize;
         let bonus = loop {
@@ -1420,7 +1452,41 @@ impl SpecSession {
             sampled: sampler.is_some(),
             dflash: false,
         };
+        if verify_prof {
+            let snap = verify_snap.unwrap();
+            let wh0 = wh_round_start.unwrap();
+            let p_end = model.moe.verify_prof_stats();
+            let u_end = model.moe.verify_union_stats();
+            let wh_end = model.moe.warehouse_stats();
+            let t = &plan.timings;
+            println!(
+                "[verify-prof] width={} accepted={} kept={} round_ms={:.3} draft_ms={:.3} verify_ms={:.3} total_ms={:.3} | router={:.3} copy={:.3} experts={:.3} gdp={:.3} attn={:.3} output={:.3} other={:.3} | miss_groups={} miss_items={} unique_experts={} moe_layers={} verify_tokens={} | h2d_draft={} h2d_verify={} ssd_verify={} vram_loads_draft={} vram_loads_verify={}",
+                record.width, record.accepted, 1 + record.accepted,
+                record.round_s * 1e3, record.draft_s * 1e3, record.verify_s * 1e3, t.total_s * 1e3,
+                t.router_s * 1e3, t.copy_s * 1e3, t.experts_s * 1e3, t.gdp_s * 1e3,
+                t.attention_s * 1e3, t.output_s * 1e3, t.other_s * 1e3,
+                p_end.3 - snap.0.3, p_end.4 - snap.0.4,
+                u_end.0 - snap.1.0, u_end.1 - snap.1.1, u_end.2 - snap.1.2,
+                snap.2.h2d_bytes - wh0.h2d_bytes,
+                wh_end.h2d_bytes - snap.2.h2d_bytes,
+                wh_end.ssd_bytes - snap.2.ssd_bytes,
+                snap.2.vram_loads - wh0.vram_loads,
+                wh_end.vram_loads - snap.2.vram_loads,
+            );
+        }
         self.stats.record(&record);
+        if std::env::var_os("SWIK_ROUND_LOG").is_some() {
+            eprintln!(
+                "[round] dflash={} w={} acc={} draft_ms={:.2} verify_ms={:.2} round_ms={:.2} h2d={}",
+                u8::from(record.dflash),
+                record.width,
+                record.accepted,
+                record.draft_s * 1e3,
+                record.verify_s * 1e3,
+                record.round_s * 1e3,
+                model.moe.warehouse.stats().h2d_bytes
+            );
+        }
         if let (Some(p), true) = (&mut self.policy, judged) {
             p.record(
                 &margins,
@@ -1457,6 +1523,24 @@ impl SpecSession {
         self.prev = candidates[accepted];
         if let (Some(source), Some(s)) = (source, &self.suffix) {
             self.copy_resume.note(source, accepted, s.history().len());
+        }
+        if profile_round {
+            let (h2d_bytes, ssd_bytes, ssd_reads) = match (&profile_before, &profile_after) {
+                (Some(before), Some(after)) => (
+                    after.h2d_bytes.saturating_sub(before.h2d_bytes),
+                    after.ssd_bytes.saturating_sub(before.ssd_bytes),
+                    after.ssd_reads.saturating_sub(before.ssd_reads),
+                ),
+                _ => (0, 0, 0),
+            };
+            mtp_profile::round_end(mtp_profile::RoundEnd {
+                round_ms: record.round_s * 1e3,
+                draft_ms: record.draft_s * 1e3,
+                verify_ms: record.verify_s * 1e3,
+                h2d_bytes,
+                ssd_bytes,
+                ssd_reads,
+            });
         }
         Ok(SpecRound {
             tokens: candidates,

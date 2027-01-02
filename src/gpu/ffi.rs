@@ -24,6 +24,30 @@ pub struct SwikWarmLaunch {
     pub size: [u64; 4],
 }
 
+/// `NanoSpecMiss` of `hip/kernels.h`: how a verify batch treats the missed
+/// experts of its speculative rows.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NanoSpecMiss {
+    pub sel: *const f32,
+    pub prob_all: *const f32,
+    pub down_out: *mut f32,
+    pub min_weight: f32,
+    pub mode: i32,
+    pub n_expert: i32,
+    pub d: i32,
+}
+
+/// One cache of `my_hip_compact_kv_layout`; same fields as in `hip/kernels.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwikKvRows {
+    pub data: *mut f32,
+    pub scale: *mut u16,
+    pub words: i32,
+    pub cap: i32,
+}
+
 unsafe extern "C" {
     pub fn my_hip_error_string(err: i32) -> *const c_char;
 
@@ -46,6 +70,7 @@ unsafe extern "C" {
 
     pub fn my_hip_malloc(ptr_out: *mut *mut c_void, bytes: usize) -> i32;
     pub fn my_hip_free(ptr: *mut c_void) -> i32;
+    pub fn my_hip_trim_default_pool(keep: usize, reserved_before_out: *mut usize) -> i32;
     pub fn my_hip_memcpy_h2d(
         dst_dev: *mut c_void,
         src_host: *const c_void,
@@ -898,6 +923,19 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_topk_multi_prepare(stream: *mut c_void) -> i32;
+
+    pub fn my_hip_nano_sparse_topk_multi_f32(
+        scores: *const f32,
+        n_allowed: *const i32,
+        fixed_n: i32,
+        out_indices: *mut u32,
+        queries: i32,
+        score_stride: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_nano_sparse_topk_prefilter_f32(
         scores: *const f32,
         n_allowed: *const i32,
@@ -927,6 +965,35 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_indexer_scores_list_f32(
+        q: *const f32,
+        weights: *const f32,
+        idx_table: *const u64,
+        list: *const u32,
+        m: i32,
+        first_new: i32,
+        n_cand: i32,
+        scores: *mut f32,
+        chunk_size: i32,
+        kv_fp8: i32,
+        weight_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_nano_sparse_candidates_to_cells_u32(
+        selected: *mut u32,
+        list: *const u32,
+        m: i32,
+        first_new: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_nano_sparse_count_common_u32(
+        a: *const u32,
+        b: *const u32,
+        k: i32,
+        count: *mut u32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn my_hip_nano_sparse_fill_dense_indices_u32(
         n_allowed: *const i32,
         fixed_n: i32,
@@ -1309,6 +1376,8 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_set_kv_layout(k_scale: *mut u16, v_scale: *mut u16, fmt: i32, cap: i32);
+
     pub fn my_hip_kv_cache_write_batch_f32(
         k_in: *const f32,
         v_in: *const f32,
@@ -1561,6 +1630,35 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_dflash_ring_write_f32(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        pos_start: i32,
+        d_pos: *const i32,
+        m: i32,
+        kv_dim: i32,
+        ring_mask: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_attention_dflash_causal_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        block_pos: i32,
+        d_pos: *const i32,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        window: i32,
+        ring_mask: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn my_hip_rope_norm_tree_dev_f32(
         x: *mut f32,
         freq_factors: *const f32,
@@ -1592,6 +1690,16 @@ unsafe extern "C" {
 
     pub fn my_hip_compact_kv_rows_f32(
         caches: *const *mut f32,
+        n_caches: i32,
+        pos_start: i32,
+        host_src_idx: *const i32,
+        n_keep: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_compact_kv_layout(
+        caches: *const SwikKvRows,
         n_caches: i32,
         pos_start: i32,
         host_src_idx: *const i32,
@@ -1778,6 +1886,7 @@ unsafe extern "C" {
         used: i32,
         norm: i32,
         scale: f32,
+        spec: *const NanoSpecMiss,
         stream: *mut c_void,
     ) -> i32;
 
@@ -1801,6 +1910,33 @@ unsafe extern "C" {
         shapes: *const u32,
         scratch_bases: *const u64,
         scratch_slots: *const i32,
+        probs: *const f32,
+        used: i32,
+        spec_mode: i32,
+        min_weight: f32,
+        pre_region: u64,
+        pre_layers: u64,
+        pre_slots: i32,
+        pre_k: i32,
+        stats_on: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn my_hip_nano_router_predict(
+        x: *const f32,
+        gate: *const c_void,
+        gate_bf16: i32,
+        bias: *const f32,
+        offset: *const f32,
+        scratch_sel: *mut f32,
+        scratch_prob: *mut f32,
+        scratch_done: *mut u32,
+        topk_probs: *mut f32,
+        topk_ids: *mut u32,
+        picked: *mut u32,
+        pass: u32,
+        n_expert: i32,
+        used: i32,
         stream: *mut c_void,
     ) -> i32;
 

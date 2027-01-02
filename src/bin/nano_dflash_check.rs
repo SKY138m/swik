@@ -8,10 +8,13 @@
 //! `topk` compares the generalized Top-K logits kernel with a CPU sort for
 //! both selector sizes (16 and 32).
 //!
+//! `attn` checks the causal DFlash-2 attention over a ring K/V cache against a
+//! CPU reference, at positions before, across and far past a ring wrap.
+//!
 //! Usage:
-//!   nano_dflash_check [conv|topk|all]
+//!   nano_dflash_check [conv|topk|attn|all]
 
-use swik::gpu::{self, DeviceBuf, GpuStream};
+use swik::gpu::{self, DeviceBuf, DflashPos, GpuStream};
 
 fn next_u32(state: &mut u64) -> u32 {
     let mut x = *state;
@@ -241,6 +244,111 @@ fn check_topk16_wrapper(stream: &GpuStream) -> Result<(), String> {
     Ok(())
 }
 
+fn check_attn(stream: &GpuStream, block_pos: usize, window: usize) -> Result<(), String> {
+    const M: usize = 16;
+    const NH: usize = 16;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+    const KV: usize = NKV * HD;
+    let slots = (window + 4 * M).next_power_of_two();
+    let mask = slots as i32 - 1;
+
+    let q: Vec<f32> = make_vec(M * NH * HD, 0x71 + block_pos as u64);
+    // One row per position, small enough that the softmax stays spread out.
+    let row = |pos: usize, salt: u64| -> Vec<f32> {
+        make_vec(KV, salt + 7919 * pos as u64)
+            .into_iter()
+            .map(|v| v * 0.4)
+            .collect()
+    };
+    let mut k_cache = DeviceBuf::<f32>::alloc(slots * KV)?;
+    let mut v_cache = DeviceBuf::<f32>::alloc(slots * KV)?;
+    let first = block_pos.saturating_sub(window + M);
+    let end = block_pos + M;
+    let mut pos = first;
+    while pos < end {
+        let n = (end - pos).min(M);
+        let k: Vec<f32> = (pos..pos + n).flat_map(|p| row(p, 0x1111)).collect();
+        let v: Vec<f32> = (pos..pos + n).flat_map(|p| row(p, 0x2222)).collect();
+        let k_dev = DeviceBuf::from_slice(&k, Some(stream))?;
+        let v_dev = DeviceBuf::from_slice(&v, Some(stream))?;
+        gpu::dflash_ring_write_f32(
+            &k_dev,
+            &v_dev,
+            &mut k_cache,
+            &mut v_cache,
+            DflashPos::Host(pos),
+            n,
+            KV,
+            mask,
+            Some(stream),
+        )?;
+        pos += n;
+    }
+
+    let q_dev = DeviceBuf::from_slice(&q, Some(stream))?;
+    let mut out_dev = DeviceBuf::<f32>::alloc(M * NH * HD)?;
+    let pos_dev = DeviceBuf::from_slice(&[block_pos as i32], Some(stream))?;
+    gpu::attention_dflash_causal_f32(
+        &q_dev,
+        &k_cache,
+        &v_cache,
+        &mut out_dev,
+        DflashPos::Device(&pos_dev),
+        M,
+        NH,
+        NKV,
+        HD,
+        window,
+        mask,
+        Some(stream),
+    )?;
+    let got = out_dev.to_vec(Some(stream))?;
+
+    let keys: Vec<Vec<f32>> = (first..end).map(|p| row(p, 0x1111)).collect();
+    let vals: Vec<Vec<f32>> = (first..end).map(|p| row(p, 0x2222)).collect();
+    let mut want = vec![0.0f32; M * NH * HD];
+    for t in 0..M {
+        let q_pos = block_pos + t;
+        let start = if window > 0 { (q_pos + 1).saturating_sub(window) } else { 0 };
+        for h in 0..NH {
+            let kv_h = h / (NH / NKV);
+            let qv = &q[(t * NH + h) * HD..(t * NH + h + 1) * HD];
+            let scores: Vec<f64> = (start..=q_pos)
+                .map(|p| {
+                    let k = &keys[p - first][kv_h * HD..(kv_h + 1) * HD];
+                    qv.iter().zip(k).map(|(a, b)| (*a * *b) as f64).sum::<f64>()
+                        / (HD as f64).sqrt()
+                })
+                .collect();
+            let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            let out = &mut want[(t * NH + h) * HD..(t * NH + h + 1) * HD];
+            for (w, p) in weights.iter().zip(start..=q_pos) {
+                let v = &vals[p - first][kv_h * HD..(kv_h + 1) * HD];
+                for (o, x) in out.iter_mut().zip(v) {
+                    *o += (*w / total) as f32 * x;
+                }
+            }
+        }
+    }
+    let (max_abs, rel) = stats(&got, &want);
+    println!("[attn] causal block_pos={block_pos} window={window} ring={slots} max_abs={max_abs:.3e} rel_l2={rel:.3e}");
+    if rel > 1e-3 || max_abs > 1e-3 {
+        return Err(format!("causal attention at {block_pos} differs from CPU reference"));
+    }
+    Ok(())
+}
+
+fn check_attn_all(stream: &GpuStream) -> Result<(), String> {
+    // empty context, partial window, ring wrap, far into a 262K context
+    for pos in [0usize, 5, 1000, 2047, 4090, 8193, 261_000] {
+        check_attn(stream, pos, 2048)?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("all");
@@ -255,14 +363,16 @@ fn run() -> Result<(), String> {
             check_topk(&stream, 32)?;
             check_topk16_wrapper(&stream)?;
         }
+        "attn" => check_attn_all(&stream)?,
         "all" => {
             check_conv(&stream, "nano", 3072, 4, 16)?;
             check_conv(&stream, "glimmer", 6656, 2, 16)?;
             check_topk(&stream, 16)?;
             check_topk(&stream, 32)?;
             check_topk16_wrapper(&stream)?;
+            check_attn_all(&stream)?;
         }
-        other => return Err(format!("unknown mode {other} (use conv, topk, or all)")),
+        other => return Err(format!("unknown mode {other} (use conv, topk, attn, or all)")),
     }
     Ok(())
 }

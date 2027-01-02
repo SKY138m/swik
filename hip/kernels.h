@@ -41,6 +41,7 @@ int32_t my_hip_versions(int32_t* runtime_out, int32_t* driver_out);
 
 int32_t my_hip_malloc(void** ptr_out, size_t bytes);
 int32_t my_hip_free(void* ptr);
+int32_t my_hip_trim_default_pool(size_t keep, size_t* reserved_before_out);
 int32_t my_hip_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, void* stream);
 int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, void* stream);
 int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void* stream);
@@ -1110,6 +1111,26 @@ int32_t my_hip_nano_sparse_topk_f32(
     void*          stream
 );
 
+/// Allocate and zero the multi-block top-k scratch.  Call once before the
+/// first decode that can use it and outside any graph capture.  The scratch is
+/// bound to this stream; a later call on another stream falls back to the
+/// single-block kernel.
+int32_t my_hip_nano_sparse_topk_multi_prepare(void* stream);
+
+/// Multi-block exact top-k for one query.  It falls back to the single-block
+/// path when queries != 1, n_allowed != NULL, fixed_n <= k, the scratch was
+/// not prepared, or the call is on a different stream.
+int32_t my_hip_nano_sparse_topk_multi_f32(
+    const float*   scores,
+    const int32_t* n_allowed,
+    int32_t        fixed_n,
+    uint32_t*      out_indices,
+    int32_t        queries,
+    int32_t        score_stride,
+    int32_t        k,
+    void*          stream
+);
+
 /// Sampled lower-bound exact top-k for long contexts.  Candidate keys are
 /// temporary 64-bit slots of length queries * candidate_capacity.  The result
 /// is sorted by cell index.  candidate_counts may be NULL.
@@ -1146,6 +1167,38 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
 
 /// Fill dense query rows with 0..n_allowed-1.  Rows with n_allowed > k are
 /// left to the top-k kernel.
+// Candidate reuse: score the cells `list[0..m)` and `first_new ..` up to
+// `n_cand` candidates for one query, exactly as the full scan scores them.
+int32_t my_hip_nano_sparse_indexer_scores_list_f32(
+    const float* q,
+    const float* weights,
+    const uint64_t* idx_table,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t n_cand,
+    float* scores,
+    int32_t chunk_size,
+    int32_t kv_fp8,
+    float weight_scale,
+    void* stream
+);
+int32_t my_hip_nano_sparse_candidates_to_cells_u32(
+    uint32_t* selected,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t k,
+    void* stream
+);
+int32_t my_hip_nano_sparse_count_common_u32(
+    const uint32_t* a,
+    const uint32_t* b,
+    int32_t k,
+    uint32_t* count,
+    void* stream
+);
+
 int32_t my_hip_nano_sparse_fill_dense_indices_u32(
     const int32_t* n_allowed,
     int32_t fixed_n,
@@ -1389,6 +1442,39 @@ int32_t my_hip_attention_dflash_f32(
     void*        stream
 );
 
+/// K/V write for DFlash-2 caches: position `p` goes to slot `p & ring_mask`.
+/// `d_pos` (nullable) replaces `pos_start` for captured graphs.
+int32_t my_hip_dflash_ring_write_f32(
+    const float*   k_in,
+    const float*   v_in,
+    float*         k_cache,
+    float*         v_cache,
+    int32_t        pos_start,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        kv_dim,
+    int32_t        ring_mask,
+    void*          stream
+);
+
+/// Causal DFlash-2 GQA attention: row `t` (position `block_pos + t`) sees the
+/// keys `(pos - window, pos]` of a ring cache (head_dim == 128).
+int32_t my_hip_attention_dflash_causal_f32(
+    const float*   q,
+    const float*   k_cache,
+    const float*   v_cache,
+    float*         out,
+    int32_t        block_pos,
+    const int32_t* d_pos,
+    int32_t        m,
+    int32_t        n_heads,
+    int32_t        n_kv_heads,
+    int32_t        head_dim,
+    int32_t        window,
+    int32_t        ring_mask,
+    void*          stream
+);
+
 /// Logit scaling + softcap: `logits[i] = softcap * tanh((logits[i] * scale) / softcap)`.
 int32_t my_hip_logit_scale_softcap_f32(
     float*  logits,
@@ -1569,6 +1655,31 @@ int32_t my_hip_compact_kv_rows_f32(
     int32_t        kv_dim,
     void*          stream
 );
+
+/// One K or V cache of my_hip_compact_kv_layout.
+typedef struct {
+    uint32_t* data;
+    uint16_t* scale; // null for F32
+    int32_t   words; // of `data` per position
+    int32_t   cap;   // ring positions, 0 = one slot per position
+} SwikKvRows;
+
+/// my_hip_compact_kv_rows_f32 for caches that are rings or quantized.
+int32_t my_hip_compact_kv_layout(
+    const SwikKvRows* caches, // on the device
+    int32_t           n_caches,
+    int32_t           pos_start,
+    const int32_t*    host_src_idx,
+    int32_t           n_keep,
+    int32_t           kv_dim,
+    void*             stream
+);
+
+/// How the KV kernels launched next by this thread store a layer (see
+/// hip/kv_store.h).  Null scales, fmt 0 and cap 0: F32, one slot per position.
+/// Only the batch writers, the batch and tree attention, and the Glimmer
+/// attention and context kernels follow it.
+void my_hip_set_kv_layout(uint16_t* k_scale, uint16_t* v_scale, int32_t fmt, int32_t cap);
 
 /// In-place topological row compaction (e.g. DFlash taps buffer, `src_idx[k] >= k`).
 int32_t my_hip_compact_rows_f32(
@@ -1844,14 +1955,28 @@ int32_t my_hip_nano_expert_batch(
     void*           stream
 );
 
+/// How a verify batch treats the missed experts of its speculative rows (token
+/// >= 1); see nano_expert_plan.h.  `mode` 0 is off.  `sel` and `prob_all` are
+/// the router's scores and probabilities of every expert, [tokens][n_expert];
+/// `down_out` ([tokens * used][d]) gets zero rows for dropped picks.
+typedef struct {
+    const float* sel;
+    const float* prob_all;
+    float*       down_out;
+    float        min_weight;
+    int32_t      mode;
+    int32_t      n_expert;
+    int32_t      d;
+} NanoSpecMiss;
+
 /// Group the router's picks by expert into `plan` (8 KB) and compute the
 /// combine weights.  `table` has the address of every expert of the layer, with
-/// bit 0 set for host memory.
+/// bit 0 set for host memory.  `spec` may be null (off).
 int32_t my_hip_nano_expert_plan(
     const uint32_t* ids, const float* probs, const uint64_t* table, float* weights, void* plan,
     uint64_t scratch, uint64_t scratch_stride, int32_t scratch_slots, uint32_t down_offset,
     uint32_t host_down_offset, int32_t tokens, int32_t used, int32_t norm, float scale,
-    void* stream
+    const NanoSpecMiss* spec, void* stream
 );
 
 /// Copy one matrix of the plan's host-resident experts into its scratch slots: the
@@ -1876,11 +2001,30 @@ int32_t my_hip_nano_expert_planned(
 /// `tables[l]` as above, null without experts; `shapes[4 l ..]`: bytes of the up
 /// and the down matrix, offset of the down matrix in VRAM slots and in host memory.
 /// `scratch_bases[l]` and `scratch_slots[l]` give the scratch region of layer l.
+/// With `spec_mode` != 0, `probs` ([items] router probabilities, rows of `used`)
+/// selects which missed experts of speculative rows are copied, as in
+/// NanoSpecMiss.
+/// With `pre_k` > 0, bit l of `pre_layers` says that a prediction of `pre_k`
+/// experts is launched for layer l; those outside VRAM are copied into the
+/// `pre_slots` slots at `pre_region` until the router of layer l has its picks.
+/// `stats_on`: the kernels record what they waited for.
 int32_t my_hip_nano_pass_fetch(
     void* board, uint32_t* late, const uint32_t* ids, uint64_t scratch_stride,
     int32_t items, uint32_t pass, int32_t n_layers,
     const uint64_t* const* tables, const uint32_t* shapes,
-    const uint64_t* scratch_bases, const int32_t* scratch_slots, void* stream
+    const uint64_t* scratch_bases, const int32_t* scratch_slots,
+    const float* probs, int32_t used, int32_t spec_mode, float min_weight, uint64_t pre_region,
+    uint64_t pre_layers, int32_t pre_slots, int32_t pre_k, uint32_t stats_on, void* stream
+);
+
+/// The `used` experts that `gate` (plus `offset` on the logits, may be null)
+/// expects for one router input row: ids into `topk_ids`, then `pass` into
+/// `picked`.  Scores are sigmoid(logit) + bias.
+int32_t my_hip_nano_router_predict(
+    const float* x, const void* gate, int32_t gate_bf16, const float* bias, const float* offset,
+    float* scratch_sel, float* scratch_prob, uint32_t* scratch_done, float* topk_probs,
+    uint32_t* topk_ids, uint32_t* picked, uint32_t pass, int32_t n_expert, int32_t used,
+    void* stream
 );
 
 /// With `seen`: wait for the first word of `board`, then set `seen`.  Without:

@@ -20,7 +20,10 @@ use crate::spec_policy::WidthPolicy;
 use crate::probe::{default_cache_path, load_cache};
 use crate::sampling::{SamplingParams, TokenSampler};
 use crate::server::engine::{
-    BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo,
+    BackendRequest, BackendStats, BackendStepControl, ChatBackend, Dialect, ModelInfo,
+};
+use crate::server::nano_prompt_cache::{
+    prefill_cached, PromptCache, PromptCacheConfig,
 };
 use crate::server::parser::ControlTokenIds;
 use crate::server::template::{ChatPrompt, ReasoningEffort};
@@ -75,6 +78,7 @@ pub struct NanoBackendConfig {
     pub dflash_model: Option<PathBuf>,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
+    pub prompt_cache: PromptCacheConfig,
 }
 
 /// GPU-backed Mistral 5 Nano [`ChatBackend`].
@@ -91,10 +95,14 @@ pub struct NanoChatBackend {
     widths: Option<WidthPolicy>,
     mtp_prefill: usize,
     dflash: Option<NanoDFlash>,
+    cache: Option<PromptCache>,
 }
 
 impl NanoChatBackend {
     pub fn load(cfg: &NanoBackendConfig) -> Result<Self, String> {
+        if cfg.prompt_cache.enabled {
+            cfg.prompt_cache.validate()?;
+        }
         if cfg.freeze_placement && !cfg.cpu_experts {
             return Err("--freeze-placement requires --cpu-experts".into());
         }
@@ -190,6 +198,19 @@ impl NanoChatBackend {
         if dflash.is_some() {
             model.moe.warehouse.enable_read_ahead()?;
         }
+        let cache = if prompt_cache_effective(cfg) {
+            Some(PromptCache::new(cfg.prompt_cache.clone(), &model)?)
+        } else {
+            if cfg.prompt_cache.enabled {
+                let reason = if model.mtp.is_some() || dflash.is_some() {
+                    "MTP/DFlash drafter state is not cached"
+                } else {
+                    "prompt cache is off"
+                };
+                eprintln!("[prompt-cache] disabled: {reason}");
+            }
+            None
+        };
 
         let slot_gib = model.moe.slot_bytes_total() as f64 / (GIB as f64);
         let free_gib = gpu::free_mem_bytes(cfg.device).unwrap_or(0) as f64 / (GIB as f64);
@@ -211,6 +232,7 @@ impl NanoChatBackend {
             created: ModelInfo::now_unix(),
             default_sampling: cfg.default_sampling,
             default_reasoning_effort: cfg.default_reasoning_effort,
+            dialect: Dialect::Nano,
         };
 
         Ok(Self {
@@ -225,6 +247,311 @@ impl NanoChatBackend {
             widths: None,
             mtp_prefill: cfg.mtp_prefill,
             dflash,
+            cache,
+        })
+    }
+
+    /// Whether this backend is running with the prompt cache active.
+    pub fn prompt_cache_active(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    /// Whether the live cache currently owns the model state.
+    pub fn prompt_cache_has_active(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| cache.has_active())
+    }
+
+    /// Drop all cached prompt states (diagnostic use).
+    #[doc(hidden)]
+    pub fn debug_clear_cache(&mut self) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.clear_all();
+        }
+    }
+
+    /// Run a prompt through the ordinary, uncached prompt path and return the
+    /// last-token logits.  Diagnostic use only; leaves the cache invalidated.
+    #[doc(hidden)]
+    pub fn debug_reference_prefill(&mut self, prompt: &[u32]) -> Result<Vec<f32>, String> {
+        if prompt.is_empty() {
+            return Err("debug prefill needs at least one token".into());
+        }
+        if self.model.mtp.is_some() || self.dflash.is_some() {
+            return Err("debug prompt paths need a backend without MTP/DFlash".into());
+        }
+        self.stream.sync()?;
+        self.model.reset_cache_state(&self.stream)?;
+        if let Some(cache) = self.cache.as_mut() {
+            cache.invalidate_active();
+        }
+        let mut logits = None;
+        let batched = prompt.len() > 100 && !self.no_prefill_batch;
+        if batched {
+            let n_chunks = prompt.len().div_ceil(self.prefill_chunk);
+            for (ci, part) in prompt.chunks(self.prefill_chunk).enumerate() {
+                let last = ci + 1 == n_chunks;
+                let step = self.model.forward_prompt_chunk(
+                    part,
+                    last,
+                    false,
+                    false,
+                    &self.stream,
+                )?;
+                if last {
+                    logits = step.logits;
+                }
+            }
+        } else {
+            for (index, &token) in prompt.iter().enumerate() {
+                let last = index + 1 == prompt.len();
+                let step = self.model.forward_token(
+                    token,
+                    last,
+                    false,
+                    false,
+                    &self.stream,
+                )?;
+                if last {
+                    logits = step.logits;
+                }
+            }
+        }
+        let _ = self.model.moe.prompt_boundary(&self.stream)?;
+        self.model.moe.set_answer_phase(true);
+        logits.ok_or_else(|| "reference prompt returned no logits".into())
+    }
+
+    /// Run a prompt through the cached prompt path and return the last-token
+    /// logits.  Diagnostic use only.
+    #[doc(hidden)]
+    pub fn debug_cached_prefill(
+        &mut self,
+        prompt: &[u32],
+        system_end: Option<usize>,
+    ) -> Result<Vec<f32>, String> {
+        Ok(self
+            .debug_cached_prefill_reuse(prompt, system_end)?
+            .0)
+    }
+
+    /// Like [`Self::debug_cached_prefill`], also returning how many prompt
+    /// tokens came from a cached state.
+    #[doc(hidden)]
+    pub fn debug_cached_prefill_reuse(
+        &mut self,
+        prompt: &[u32],
+        system_end: Option<usize>,
+    ) -> Result<(Vec<f32>, usize), String> {
+        let cancel = AtomicBool::new(false);
+        let outcome = {
+            let cache = self
+                .cache
+                .as_mut()
+                .ok_or("prompt cache is not active on this backend")?;
+            prefill_cached(
+                &mut self.model,
+                cache,
+                prompt,
+                system_end,
+                true,
+                false,
+                self.prefill_chunk,
+                self.no_prefill_batch,
+                &cancel,
+                &self.stream,
+            )?
+        };
+        if outcome.cancelled {
+            return Err("cached prefill was cancelled".into());
+        }
+        let _ = self.model.moe.prompt_boundary(&self.stream)?;
+        self.model.moe.set_answer_phase(true);
+        let logits = outcome
+            .logits
+            .ok_or_else(|| "cached prefill returned no logits".to_string())?;
+        Ok((logits, outcome.reused_tokens))
+    }
+
+    /// One diagnostic decode step through the uncached reference path.
+    #[doc(hidden)]
+    pub fn debug_reference_step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        let step = self
+            .model
+            .forward_token(token, true, false, false, &self.stream)?;
+        step.logits.ok_or_else(|| "reference step returned no logits".into())
+    }
+
+    /// One diagnostic decode step through the cached path.
+    #[doc(hidden)]
+    pub fn debug_cached_step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        let step = self
+            .model
+            .forward_token(token, true, false, false, &self.stream)?;
+        let logits = step
+            .logits
+            .ok_or_else(|| "cached step returned no logits".to_string())?;
+        if let Some(cache) = self.cache.as_mut() {
+            if let Err(error) = cache.note_forwarded_token(token, &self.model) {
+                cache.invalidate_active();
+                return Err(error);
+            }
+        }
+        Ok(logits)
+    }
+
+    fn generate_cached(
+        &mut self,
+        req: &BackendRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(usize, &[u8]) -> Result<BackendStepControl, String>,
+    ) -> Result<BackendStats, String> {
+        let result = self.generate_cached_inner(req, cancel, on_token);
+        match result {
+            Ok(stats) => {
+                if stats.stopped_on_cancel || cancel.load(Ordering::Relaxed) {
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.invalidate_active();
+                    }
+                    Ok(BackendStats {
+                        stopped_on_cancel: true,
+                        ..stats
+                    })
+                } else {
+                    Ok(stats)
+                }
+            }
+            Err(error) => {
+                if let Some(cache) = self.cache.as_mut() {
+                    cache.invalidate_active();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn generate_cached_inner(
+        &mut self,
+        req: &BackendRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(usize, &[u8]) -> Result<BackendStepControl, String>,
+    ) -> Result<BackendStats, String> {
+        self.stream.sync()?;
+        let greedy = req.sampling.is_greedy();
+        let mut sampler = TokenSampler::new(req.sampling)?;
+        let prompt_u32: Vec<u32> = req
+            .prompt_tokens
+            .iter()
+            .map(|&token| u32::try_from(token).map_err(|_| "prompt token id overflows u32"))
+            .collect::<Result<_, _>>()?;
+
+        let t_pre = Instant::now();
+        let outcome = {
+            let cache = self
+                .cache
+                .as_mut()
+                .ok_or("prompt cache is not active on this backend")?;
+            prefill_cached(
+                &mut self.model,
+                cache,
+                &prompt_u32,
+                req.system_prompt_tokens,
+                !greedy,
+                greedy,
+                self.prefill_chunk,
+                self.no_prefill_batch,
+                cancel,
+                &self.stream,
+            )?
+        };
+        let prompt_secs = t_pre.elapsed().as_secs_f64();
+        if outcome.cancelled {
+            return Ok(BackendStats {
+                prompt_tokens: req.prompt_tokens.len(),
+                prompt_secs,
+                stopped_on_cancel: true,
+                cached_tokens: outcome.reused_tokens,
+                ..Default::default()
+            });
+        }
+        let _ = self.model.moe.prompt_boundary(&self.stream)?;
+        self.model.moe.set_answer_phase(true);
+        let mut current = if greedy {
+            outcome.next_token.ok_or("prompt produced no next token")? as usize
+        } else {
+            let logits = outcome.logits.as_deref().ok_or("prefill returned no logits")?;
+            sampler.sample_logits(logits)? as usize
+        };
+
+        let t_dec = Instant::now();
+        let mut completion_tokens = 0usize;
+        let mut stopped_on_eos = false;
+        let mut stopped_on_cancel = false;
+        let mut stopped_on_callback = false;
+        let mut track_cache = true;
+        while completion_tokens < req.max_tokens {
+            if cancel.load(Ordering::Relaxed) {
+                stopped_on_cancel = true;
+                break;
+            }
+            if !req.ignore_eos && self.tokenizer.is_stop_token(current) {
+                stopped_on_eos = true;
+                break;
+            }
+            completion_tokens += 1;
+            let bytes = self.tokenizer.decode_token_bytes(current);
+            match on_token(current, &bytes) {
+                Ok(BackendStepControl::Continue) => {}
+                Ok(BackendStepControl::Stop) => {
+                    stopped_on_callback = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+            if completion_tokens >= req.max_tokens || cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    stopped_on_cancel = true;
+                }
+                break;
+            }
+            let token = u32::try_from(current).map_err(|_| "token id overflows u32")?;
+            let step = self.model.forward_token(
+                token,
+                !greedy,
+                greedy,
+                false,
+                &self.stream,
+            )?;
+            if track_cache {
+                if let Some(cache) = self.cache.as_mut() {
+                    if let Err(error) = cache.note_forwarded_token(token, &self.model) {
+                        eprintln!("[prompt-cache] {error}; dropping active cache");
+                        cache.invalidate_active();
+                        track_cache = false;
+                    }
+                }
+            }
+            current = if greedy {
+                step.next_token.ok_or("decode produced no next token")? as usize
+            } else {
+                let logits = step.logits.as_deref().ok_or("decode returned no logits")?;
+                sampler.sample_logits(logits)? as usize
+            };
+        }
+        if cancel.load(Ordering::Relaxed) {
+            stopped_on_cancel = true;
+        }
+        Ok(BackendStats {
+            prompt_tokens: req.prompt_tokens.len(),
+            completion_tokens,
+            prompt_secs,
+            decode_secs: t_dec.elapsed().as_secs_f64(),
+            stopped_on_eos,
+            stopped_on_cancel,
+            stopped_on_callback,
+            cached_tokens: outcome.reused_tokens,
+            ..Default::default()
         })
     }
 }
@@ -263,6 +590,9 @@ impl ChatBackend for NanoChatBackend {
         }
 
         self.stream.sync()?;
+        if self.cache.is_some() {
+            return self.generate_cached(req, cancel, on_token);
+        }
         self.model.reset_state(&self.stream)?;
         if let Some(mtp) = self.model.mtp.as_mut() {
             mtp.reset_cache(&self.stream)?;
@@ -296,6 +626,10 @@ impl ChatBackend for NanoChatBackend {
 
         if batch_prompt {
             let n_chunks = req.prompt_tokens.len().div_ceil(self.prefill_chunk);
+            let dflash_from = self
+                .dflash
+                .as_ref()
+                .map_or(0, |d| d.first_needed_pos(prompt_u32.len()));
             for (ci, part) in prompt_u32.chunks(self.prefill_chunk).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(BackendStats {
@@ -314,7 +648,7 @@ impl ChatBackend for NanoChatBackend {
                     prompt_u32.len(),
                 );
                 let pos0 = self.model.state.pos;
-                let (step, tail, taps) = if use_dflash {
+                let (step, tail, taps) = if use_dflash && pos0 + part.len() > dflash_from {
                     let (step, tail, taps) = self.model.forward_prompt_chunk_with_taps(
                         part,
                         want_logits,
@@ -540,6 +874,7 @@ impl ChatBackend for NanoChatBackend {
             stopped_on_eos,
             stopped_on_cancel,
             stopped_on_callback,
+            ..Default::default()
         })
     }
 }
@@ -557,7 +892,7 @@ fn build_warehouse_config(
         .pinned_ram
         .unwrap_or_else(|| startup.map(|s| s.pin_ram).unwrap_or(false));
 
-    let ram_limit_bytes = match cfg.ram_experts_gib {
+    let mut ram_limit_bytes = match cfg.ram_experts_gib {
         Some(gib) if !gib.is_finite() || gib < 0.0 => {
             return Err(format!("invalid --ram-experts-gib: {gib}"));
         }
@@ -570,6 +905,9 @@ fn build_warehouse_config(
             )
         }
     };
+    if prompt_cache_effective(cfg) {
+        ram_limit_bytes = ram_limit_bytes.saturating_sub(cfg.prompt_cache.ram_limit_bytes);
+    }
 
     let counts = cfg.counts_file.as_ref().map(|path| CountsConfig {
         path: path.clone(),
@@ -596,6 +934,13 @@ fn build_warehouse_config(
         counts,
         kv_share: None,
     })
+}
+
+/// Whether the prompt cache can run with the requested drafting setup.
+fn prompt_cache_effective(cfg: &NanoBackendConfig) -> bool {
+    cfg.prompt_cache.enabled
+        && !(cfg.mtp_model.is_some() && cfg.mtp_enabled)
+        && !(cfg.spec.dflash && cfg.dflash_model.is_some())
 }
 
 fn configure_cpu_experts(

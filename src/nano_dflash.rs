@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile, MetadataValue};
 use crate::glimmer_gpu::GpuQuantMatrix;
-use crate::gpu::{self, DeviceBuf, GpuGraphExec, GpuStream};
+use crate::gpu::{self, DeviceBuf, DflashPos, GpuGraphExec, GpuStream};
 use crate::nano::quant;
 use crate::nano_full::NanoFullModel;
 use crate::nano_gpu::nano_embedding_row;
@@ -42,6 +42,9 @@ pub struct DFlashConfig {
     pub conv_group: usize,
     pub rope_pattern: Vec<bool>,
     pub window_pattern: Vec<bool>,
+    /// Causal drafts (tlwu): a block row only sees what is at or before it.
+    /// The TensorFold draft is non-causal.
+    pub causal: bool,
     pub mask_id: usize,
     pub target_layers: Vec<usize>,
 }
@@ -110,6 +113,10 @@ impl DFlashConfig {
             conv_group,
             rope_pattern,
             window_pattern,
+            causal: matches!(
+                gguf.metadata.get("dflash.attention.causal"),
+                Some(v) if v.as_bool() == Some(true)
+            ),
             mask_id: gguf
                 .get_usize("dflash.mask_token_id")
                 .unwrap_or(if n_embd == 3072 { 999 } else { 201_818 }),
@@ -132,6 +139,27 @@ impl DFlashConfig {
         } else {
             0
         }
+    }
+
+    /// K/V slots of one layer's cache and the mask that maps a position to its
+    /// slot.  A causal windowed layer keeps a ring, so its size does not grow
+    /// with the context; the ring has room for the window, the block and one
+    /// ingest chunk.  Every other layer keeps one slot per position.
+    fn cache_slots(&self, layer: usize, max_seq_len: usize) -> (usize, i32) {
+        let window = self.layer_window(layer);
+        if self.causal && window > 0 {
+            let slots = (window + 4 * self.block_size).next_power_of_two();
+            (slots, slots as i32 - 1)
+        } else {
+            (max_seq_len + self.block_size, i32::MAX)
+        }
+    }
+
+    /// Positions a prompt has to feed so that every window of the answer is
+    /// complete; `None` when the draft reads the whole context.
+    pub fn context_needed(&self) -> Option<usize> {
+        let all_windowed = (0..self.n_layer).all(|il| self.layer_window(il) > 0);
+        (self.causal && all_windowed).then(|| self.swa_window + self.block_size)
     }
 }
 
@@ -199,6 +227,15 @@ impl NanoDFlash {
             taps,
             tap_upload,
         })
+    }
+
+    /// First prompt position whose taps the draft needs, for a prompt of
+    /// `prompt_len` tokens.  Chunks that end at or before it can skip the taps.
+    pub fn first_needed_pos(&self, prompt_len: usize) -> usize {
+        self.model
+            .cfg
+            .context_needed()
+            .map_or(0, |need| prompt_len.saturating_sub(need))
     }
 
     /// Ingest one prompt chunk's host F16 taps (`[n_taps][n_tokens * n_embd]`)
@@ -434,14 +471,15 @@ impl DFlashModel {
                         s,
                     )?;
                 }
-                gpu::kv_cache_write_batch_f32(
+                gpu::dflash_ring_write_f32(
                     &state.k,
                     &state.v,
                     &mut state.k_caches[il],
                     &mut state.v_caches[il],
-                    pos0 + done,
+                    DflashPos::Host(pos0 + done),
                     m,
                     kv_dim,
+                    state.ring_masks[il],
                     s,
                 )?;
             }
@@ -582,15 +620,23 @@ impl DFlashModel {
                         gpu::rope_neox_dev_f32(&mut state.q, None, m, n_head, hd, hd, &state.propose_pos, self.cfg.rope_freq_base, s)?;
                         gpu::rope_neox_dev_f32(&mut state.k, None, m, n_kv, hd, hd, &state.propose_pos, self.cfg.rope_freq_base, s)?;
                     }
-                    gpu::kv_cache_write_batch_dev_f32(
+                    gpu::dflash_ring_write_f32(
                         &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il],
-                        &state.propose_pos, m, kv_dim, s,
+                        DflashPos::Device(&state.propose_pos), m, kv_dim, state.ring_masks[il], s,
                     )?;
 
-                    gpu::attention_dflash_dev_f32(
-                        &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
-                        &state.propose_pos, m, n_head, n_kv, hd, self.cfg.layer_window(il), s,
-                    )?;
+                    if self.cfg.causal {
+                        gpu::attention_dflash_causal_f32(
+                            &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
+                            DflashPos::Device(&state.propose_pos), m, n_head, n_kv, hd,
+                            self.cfg.layer_window(il), state.ring_masks[il], s,
+                        )?;
+                    } else {
+                        gpu::attention_dflash_dev_f32(
+                            &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
+                            &state.propose_pos, m, n_head, n_kv, hd, self.cfg.layer_window(il), s,
+                        )?;
+                    }
 
                     gpu::f32_to_f16(&state.attn_out, &mut state.x_f16_buf, m * q_dim, s)?;
                     gpu::matmul_quant_wmma16_f16(
@@ -710,16 +756,24 @@ impl DFlashModel {
                 gpu::rope_neox_f32(&mut state.q, None, m, n_head, hd, hd, df_pos, self.cfg.rope_freq_base, s)?;
                 gpu::rope_neox_f32(&mut state.k, None, m, n_kv, hd, hd, df_pos, self.cfg.rope_freq_base, s)?;
             }
-            gpu::kv_cache_write_batch_f32(
+            gpu::dflash_ring_write_f32(
                 &state.k, &state.v, &mut state.k_caches[il], &mut state.v_caches[il],
-                df_pos, m, kv_dim, s,
+                DflashPos::Host(df_pos), m, kv_dim, state.ring_masks[il], s,
             )?;
 
-            // Non-causal GQA 4:1 attention over [0 .. df_pos + 16) (window 2048)
-            gpu::attention_dflash_f32(
-                &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
-                df_pos + m, m, n_head, n_kv, hd, self.cfg.layer_window(il), s,
-            )?;
+            // GQA attention over the context and the block (causal or not)
+            if self.cfg.causal {
+                gpu::attention_dflash_causal_f32(
+                    &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
+                    DflashPos::Host(df_pos), m, n_head, n_kv, hd,
+                    self.cfg.layer_window(il), state.ring_masks[il], s,
+                )?;
+            } else {
+                gpu::attention_dflash_f32(
+                    &state.q, &state.k_caches[il], &state.v_caches[il], &mut state.attn_out,
+                    df_pos + m, m, n_head, n_kv, hd, self.cfg.layer_window(il), s,
+                )?;
+            }
 
             // Output projection + post-attn conv (side = 1) + residual add + FFN RMSNorm
             gpu::f32_to_f16(&state.attn_out, &mut state.x_f16_buf, m * q_dim, s)?;
@@ -924,6 +978,8 @@ pub struct DFlashState {
     pub propose_graph_key: (usize, usize),
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
+    /// Position-to-slot mask of each layer's cache.
+    pub ring_masks: Vec<i32>,
 }
 
 impl DFlashState {
@@ -938,9 +994,12 @@ impl DFlashState {
 
         let mut k_caches = Vec::with_capacity(cfg.n_layer);
         let mut v_caches = Vec::with_capacity(cfg.n_layer);
-        for _ in 0..cfg.n_layer {
-            k_caches.push(DeviceBuf::alloc((max_seq_len + m) * kv_dim)?);
-            v_caches.push(DeviceBuf::alloc((max_seq_len + m) * kv_dim)?);
+        let mut ring_masks = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let (slots, mask) = cfg.cache_slots(il, max_seq_len);
+            k_caches.push(DeviceBuf::alloc(slots * kv_dim)?);
+            v_caches.push(DeviceBuf::alloc(slots * kv_dim)?);
+            ring_masks.push(mask);
         }
 
         let max_q8_elems = (max_ingest_batch * h).max(m * h).max(m * q_dim);
@@ -977,6 +1036,7 @@ impl DFlashState {
             propose_graph_key: (0, 0),
             k_caches,
             v_caches,
+            ring_masks,
         })
     }
 }

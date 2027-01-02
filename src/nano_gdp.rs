@@ -126,6 +126,13 @@ impl GdpLayerState {
         self.conv.to_vec(Some(stream))
     }
 
+    /// Zero the recurrent state and the convolution tail in place.
+    pub fn zero(&mut self, stream: &GpuStream) -> Result<(), String> {
+        let state = vec![0.0f32; self.state.len()];
+        let conv = vec![0.0f32; self.conv.len()];
+        self.load_state(&state, &conv, stream)
+    }
+
 }
 
 struct GdpProjections {

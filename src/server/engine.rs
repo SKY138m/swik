@@ -15,13 +15,73 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sampling::SamplingParams;
+use crate::server::glimmer_parser::GlimmerOutputParser;
+use crate::server::glimmer_template::render_glimmer_chat;
 use crate::server::parser::{
     ControlTokenIds, MalformedToolCall, NanoOutputParser, ParsedDelta, ParsedToolCall,
 };
 use crate::server::template::{
     render_nano_chat, ChatMessage, ChatPrompt, ReasoningEffort, RenderOptions, ResponseFormat,
-    ToolChoice, ToolDefinition,
+    Role, ToolChoice, ToolDefinition,
 };
+
+/// Which chat template and output format the loaded model uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Nano,
+    Glimmer,
+}
+
+impl Dialect {
+    fn render(self, messages: &[ChatMessage], opts: &RenderOptions) -> Result<ChatPrompt, String> {
+        match self {
+            Self::Nano => render_nano_chat(messages, opts),
+            Self::Glimmer => render_glimmer_chat(messages, opts),
+        }
+    }
+}
+
+enum OutputParser {
+    Nano(NanoOutputParser),
+    Glimmer(GlimmerOutputParser),
+}
+
+macro_rules! each_parser {
+    ($self:expr, $p:ident => $e:expr) => {
+        match $self {
+            OutputParser::Nano($p) => $e,
+            OutputParser::Glimmer($p) => $e,
+        }
+    };
+}
+
+impl OutputParser {
+    fn push_token(&mut self, id: usize, bytes: &[u8]) -> Vec<ParsedDelta> {
+        match self {
+            Self::Nano(p) => p.push_token(id, bytes),
+            Self::Glimmer(p) => p.push_bytes(bytes),
+        }
+    }
+    fn finish(&mut self, hit_limit: bool) -> Vec<ParsedDelta> {
+        match self {
+            Self::Nano(p) => p.finish(hit_limit),
+            Self::Glimmer(p) => p.finish(),
+        }
+    }
+    fn stopped(&self) -> bool {
+        each_parser!(self, p => p.stop_matched().is_some())
+    }
+    fn announced_tool_calls(&self) -> &[ParsedToolCall] {
+        match self {
+            Self::Nano(p) => p.announced_tool_calls(),
+            Self::Glimmer(p) => p.tool_calls(),
+        }
+    }
+    fn malformed_tool_calls(&self) -> &[MalformedToolCall] {
+        each_parser!(self, p => p.malformed_tool_calls())
+    }
+}
 
 /// Static metadata describing the loaded model served by a [`ChatBackend`].
 #[derive(Clone, Debug)]
@@ -31,6 +91,7 @@ pub struct ModelInfo {
     pub created: u64,
     pub default_sampling: SamplingParams,
     pub default_reasoning_effort: ReasoningEffort,
+    pub dialect: Dialect,
 }
 
 impl ModelInfo {
@@ -56,6 +117,10 @@ pub struct BackendRequest {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub ignore_eos: bool,
+    /// Number of leading prompt tokens that end the stable system section
+    /// (the system message and the tools/settings that follow it).  A prompt
+    /// cache may keep a checkpoint there so another conversation can reuse it.
+    pub system_prompt_tokens: Option<usize>,
 }
 
 /// Execution metrics returned by [`ChatBackend::generate`].
@@ -68,6 +133,10 @@ pub struct BackendStats {
     pub stopped_on_eos: bool,
     pub stopped_on_cancel: bool,
     pub stopped_on_callback: bool,
+    /// Prompt tokens taken from the KV cache instead of being read again.
+    pub cached_tokens: usize,
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 /// Abstraction over a real GPU model (`NanoFullModel`) or a CPU-only fake model.
@@ -300,7 +369,7 @@ impl EngineHandle {
             response_format: req.response_format.clone(),
             include_bos: false,
         };
-        let _ = render_nano_chat(&req.messages, &render_opts).map_err(EngineError::invalid)?;
+        let _ = self.shared.info.dialect.render(&req.messages, &render_opts).map_err(EngineError::invalid)?;
 
         let seq = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("chatcmpl-swik-{seq}");
@@ -498,6 +567,34 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
+/// Token count of the stable system prefix of the rendered prompt, if the
+/// conversation starts with one or more system messages.
+///
+/// Rendering only those first messages also emits the tools and model
+/// settings that the template places before the first user message, so the
+/// result is an exact prefix of the full prompt.  The token prefix is checked
+/// before it is offered to the backend.
+fn leading_system_anchor(
+    backend: &mut dyn ChatBackend,
+    messages: &[ChatMessage],
+    opts: &RenderOptions,
+    prompt_tokens: &[usize],
+) -> Option<usize> {
+    let system_messages = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
+    if system_messages == 0 {
+        return None;
+    }
+    let rendered = render_nano_chat(&messages[..system_messages], opts).ok()?;
+    let tokens = backend.tokenize(&rendered, true).ok()?;
+    if tokens.is_empty() || tokens.len() > prompt_tokens.len() {
+        return None;
+    }
+    (prompt_tokens[..tokens.len()] == tokens[..]).then_some(tokens.len())
+}
+
 fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob) {
     if job.cancel.load(Ordering::Relaxed) {
         let _ = job.tx.send(GenerationEvent::Done(GenerationSummary {
@@ -522,7 +619,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         response_format: job.req.response_format.clone(),
         include_bos: false,
     };
-    let rendered = match render_nano_chat(&job.req.messages, &render_opts) {
+    let rendered = match info.dialect.render(&job.req.messages, &render_opts) {
         Ok(s) => s,
         Err(e) => {
             let _ = job.tx.send(GenerationEvent::Error(EngineError::invalid(e)));
@@ -554,11 +651,14 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
     let room = info.context_length - prompt_tokens.len();
     let max_tokens = job.req.max_tokens.unwrap_or(room).min(room);
 
+    let system_prompt_tokens =
+        leading_system_anchor(backend, &job.req.messages, &render_opts, &prompt_tokens);
     let backend_req = BackendRequest {
         prompt_tokens,
         max_tokens,
         sampling: job.req.sampling,
         ignore_eos: false,
+        system_prompt_tokens,
     };
 
     let call_prefix = job
@@ -567,11 +667,18 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         .next()
         .unwrap_or("0")
         .to_string();
-    let mut parser = NanoOutputParser::new(
-        backend.control_token_ids(),
-        call_prefix,
-        job.req.stop.clone(),
-    );
+    let mut parser = match info.dialect {
+        Dialect::Nano => OutputParser::Nano(NanoOutputParser::new(
+            backend.control_token_ids(),
+            call_prefix,
+            job.req.stop.clone(),
+        )),
+        Dialect::Glimmer => OutputParser::Glimmer(GlimmerOutputParser::new(
+            call_prefix,
+            job.req.stop.clone(),
+            job.req.tools.clone(),
+        )),
+    };
     let mut full_content = String::new();
     let mut full_reasoning = String::new();
     let mut receiver_closed = false;
@@ -595,7 +702,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
                 return Ok(BackendStepControl::Stop);
             }
         }
-        if parser.stop_matched().is_some() {
+        if parser.stopped() {
             return Ok(BackendStepControl::Stop);
         }
         Ok(BackendStepControl::Continue)
@@ -611,7 +718,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
 
     let cancelled = stats.stopped_on_cancel || receiver_closed || job.cancel.load(Ordering::Relaxed);
     let hit_limit = !stats.stopped_on_eos
-        && parser.stop_matched().is_none()
+        && !parser.stopped()
         && max_tokens > 0
         && stats.completion_tokens >= max_tokens;
     if !cancelled {
@@ -659,7 +766,7 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         prompt_n: stats.prompt_tokens,
         prompt_ms: stats.prompt_secs * 1e3,
         prompt_per_second: if stats.prompt_secs > 0.0 {
-            stats.prompt_tokens as f64 / stats.prompt_secs
+            (stats.prompt_tokens - stats.cached_tokens) as f64 / stats.prompt_secs
         } else {
             0.0
         },
@@ -672,6 +779,26 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         },
     };
 
+    let draft = if stats.drafted > 0 {
+        format!(" | draft {}/{} accepted", stats.accepted, stats.drafted)
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "[swik serve] {} | prompt {} tok ({} cached, {} new) {:.2}s {:.1} tok/s | gen {} tok {:.2}s {:.2} tok/s{} | {}",
+        job.request_id,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.prompt_tokens - stats.cached_tokens,
+        stats.prompt_secs,
+        timings.prompt_per_second,
+        stats.completion_tokens,
+        stats.decode_secs,
+        timings.predicted_per_second,
+        draft,
+        if cancelled || receiver_closed { "cancelled" } else { finish_reason.as_openai_str() }
+    );
+
     let _ = job.tx.send(GenerationEvent::Done(GenerationSummary {
         content: full_content,
         reasoning_content: full_reasoning,
@@ -681,4 +808,44 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         usage,
         timings,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::fake::FakeChatBackend;
+    use crate::server::template::{ChatMessage, RenderOptions, ToolChoice};
+
+    #[test]
+    fn system_anchor_is_a_prefix_of_the_rendered_prompt() {
+        let mut backend = FakeChatBackend::demo("anchor-test", 8192);
+        let opts = RenderOptions {
+            reasoning_effort: ReasoningEffort::High,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            response_format: None,
+            include_bos: false,
+        };
+        let messages = vec![
+            ChatMessage::system("You are a careful coding assistant."),
+            ChatMessage::user("Explain the cache."),
+        ];
+        let full = render_nano_chat(&messages, &opts).unwrap();
+        let tokens = backend.tokenize(&full, true).unwrap();
+        let anchor = leading_system_anchor(&mut backend, &messages, &opts, &tokens)
+            .expect("leading system message yields an anchor");
+        let prefix = render_nano_chat(&messages[..1], &opts).unwrap();
+        let prefix_tokens = backend.tokenize(&prefix, true).unwrap();
+        assert_eq!(anchor, prefix_tokens.len());
+        assert_eq!(&tokens[..anchor], &prefix_tokens[..]);
+        assert!(anchor < tokens.len());
+
+        let user_only = vec![ChatMessage::user("No system message.")];
+        let rendered = render_nano_chat(&user_only, &opts).unwrap();
+        let tokens = backend.tokenize(&rendered, true).unwrap();
+        assert_eq!(
+            leading_system_anchor(&mut backend, &user_only, &opts, &tokens),
+            None
+        );
+    }
 }

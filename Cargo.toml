@@ -70,6 +70,11 @@ path = "src/bin/nano_prompt_check.rs"
 required-features = ["hip"]
 
 [[bin]]
+name = "nano_cache_check"
+path = "src/bin/nano_cache_check.rs"
+required-features = ["hip"]
+
+[[bin]]
 name = "nano_kernel_check"
 path = "src/bin/nano_kernel_check.rs"
 required-features = ["hip"]
@@ -82,6 +87,11 @@ required-features = ["hip"]
 [[bin]]
 name = "nano_moe_check"
 path = "src/bin/nano_moe_check.rs"
+required-features = ["hip"]
+
+[[bin]]
+name = "nano_expert_bench"
+path = "src/bin/nano_expert_bench.rs"
 required-features = ["hip"]
 
 [[bin]]
@@ -128,7 +138,7 @@ half = "2.4"
 memmap2 = "0.9"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 opt-level = 3

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use swik::sampling::SamplingParams;
 use swik::server::engine::{
-    BackendRequest, BackendStats, BackendStepControl, ChatBackend, ModelInfo, ServerEngine,
+    BackendRequest, BackendStats, BackendStepControl, ChatBackend, Dialect, ModelInfo,
+    ServerEngine,
 };
 use swik::server::fake::{
     build_nano_test_tokenizer, FakeBehavior, FakeChatBackend, FakeTrace,
@@ -442,6 +443,7 @@ fn sampling_params_and_greedy_terminal_parity() {
                 max_tokens: 10,
                 sampling: SamplingParams::greedy(),
                 ignore_eos: false,
+                system_prompt_tokens: None,
             },
             &cancel,
             &mut |_tid, b| {
@@ -652,6 +654,7 @@ impl ChatBackend for TokenBackend {
             created: 0,
             default_sampling: SamplingParams::greedy(),
             default_reasoning_effort: ReasoningEffort::Low,
+            dialect: Dialect::Nano,
         }
     }
 

@@ -24,11 +24,114 @@ use crate::nano::fp8;
 use crate::nano_gpu::NanoNormed;
 use crate::nano_profile;
 use half::f16;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const SPARSE_KV_CHUNK: usize = 4096;
 pub const SPARSE_KEY_DIM: usize = 256;
 pub const SPARSE_VALUE_DIM: usize = 256;
 pub const SPARSE_INDEXER_DIM: usize = 128;
+/// Chunks per VRAM slab.  ROCm serves a request under 2 MiB from 2 MiB blocks
+/// and an FP8 K or V chunk is just over 1 MiB, so chunks allocated one by one
+/// take about 1.6 times their size.
+const KV_SLAB_CHUNKS: usize = 4;
+/// Below this many cells decode keeps the single-block top-k kernel: the
+/// multi-block setup (three histogram passes and three selects) is slower
+/// there.  The same threshold selects the entry point in `forward_all`.
+const MULTI_TOPK_MIN_CELLS: usize = 16_384;
+
+/// `SWIK_VERIFY_MULTI_TOPK=1`: verify batches use the multi-block top-k, one
+/// launch sequence per row.
+fn verify_multi_topk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWIK_VERIFY_MULTI_TOPK").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// `SWIK_IDX_REUSE=N,M`: one-token decode scans all indexer keys only every
+/// N tokens.  That scan also keeps its M best cells; the tokens between score
+/// only those cells and the ones written since, and pick the top-k among
+/// them.  The attention output can differ from the full scan.  Off by
+/// default.  `SWIK_IDX_REUSE_DIAG=1` also runs the full scan on those tokens
+/// and records how many of its cells the reduced selection kept.
+#[derive(Clone, Copy)]
+struct IdxReuseConfig {
+    every: usize,
+    keep: usize,
+    diag: bool,
+}
+
+fn idx_reuse_config() -> Option<IdxReuseConfig> {
+    static CFG: std::sync::OnceLock<Option<IdxReuseConfig>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let raw = std::env::var("SWIK_IDX_REUSE").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let parsed = raw
+            .split_once(',')
+            .and_then(|(n, m)| Some((n.trim().parse::<usize>().ok()?, m.trim().parse::<usize>().ok()?)));
+        let Some((every, keep)) = parsed.filter(|&(n, m)| n >= 2 && m.is_power_of_two()) else {
+            panic!("SWIK_IDX_REUSE={raw}: expected N,M with N >= 2 and M a power of two");
+        };
+        let diag = std::env::var("SWIK_IDX_REUSE_DIAG").is_ok_and(|v| !v.is_empty() && v != "0");
+        eprintln!("[idx-reuse] full scan every {every} tokens, keep {keep} cells, diag {diag}");
+        Some(IdxReuseConfig { every, keep, diag })
+    })
+}
+
+/// Candidate-reuse state of one layer cache.
+struct IdxReuse {
+    /// The `keep` best cells of the last full scan, ascending.
+    list: DeviceBuf<u32>,
+    /// Cache length at that scan; `None` until a scan fills `list`.
+    full_pos: Option<usize>,
+    scores: DeviceBuf<f32>,
+    /// Diagnostic only: the full scan's selection and the common count.
+    exact: Option<DeviceBuf<u32>>,
+    common: Option<DeviceBuf<u32>>,
+    /// Value of `common` after the previous check; the device count only grows.
+    common_seen: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RecallStats {
+    full: u64,
+    reused: u64,
+    checked: u64,
+    sum: f64,
+    min: f64,
+}
+
+fn recall_stats() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, RecallStats>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<usize, RecallStats>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Print the `SWIK_IDX_REUSE` counts and, with the diagnostic, the recall of
+/// the full-scan selection per layer.  Prints nothing when reuse is off.
+pub fn idx_reuse_report() {
+    if idx_reuse_config().is_none() {
+        return;
+    }
+    let stats = recall_stats();
+    let (mut sum, mut n, mut min) = (0.0f64, 0u64, f64::INFINITY);
+    for (layer, s) in stats.iter() {
+        let mean = if s.checked > 0 { s.sum / s.checked as f64 } else { f64::NAN };
+        let lmin = if s.checked > 0 { s.min } else { f64::NAN };
+        eprintln!(
+            "[idx-reuse] layer {layer}: full scans {} reused {} checked {} recall mean {mean:.4} min {lmin:.4}",
+            s.full, s.reused, s.checked
+        );
+        if s.checked > 0 {
+            sum += s.sum;
+            n += s.checked;
+            min = min.min(s.min);
+        }
+    }
+    if n > 0 {
+        eprintln!("[idx-reuse] all layers: checked {n} recall mean {:.4} min {min:.4}", sum / n as f64);
+    }
+}
 
 struct SparseVerifyIdx {
     /// Two halves used in turn.
@@ -36,6 +139,28 @@ struct SparseVerifyIdx {
     second_half: bool,
     allowed_dev: DeviceBuf<i32>,
     nsel_dev: DeviceBuf<i32>,
+}
+
+/// VRAM behind the chunks of one cache, or of all layers of a
+/// [`SparseKvCache`].  It grows a slab at a time as the context grows.
+struct KvSlabs {
+    /// Bytes of one chunk across the layers that share this storage.
+    set_bytes: usize,
+    max_chunks: usize,
+    slabs: Vec<DeviceBuf<u8>>,
+}
+
+impl KvSlabs {
+    /// Device address of chunk `chunk`'s set, allocating slabs up to it.
+    fn set_addr(&mut self, chunk: usize) -> Result<u64, String> {
+        while self.slabs.len() <= chunk / KV_SLAB_CHUNKS {
+            let first = self.slabs.len() * KV_SLAB_CHUNKS;
+            let sets = KV_SLAB_CHUNKS.min(self.max_chunks - first);
+            self.slabs.push(DeviceBuf::<u8>::alloc(sets * self.set_bytes)?);
+        }
+        let slab = self.slabs[chunk / KV_SLAB_CHUNKS].device_ptr() as u64;
+        Ok(slab + (chunk % KV_SLAB_CHUNKS * self.set_bytes) as u64)
+    }
 }
 
 /// One sparse-attention layer's chunked cache.
@@ -48,23 +173,26 @@ pub struct SparseKvLayerCache {
     max_chunks: usize,
     format: KvFormat,
     tokens: usize,
-    /// True when the chunk storage is owned by the shared KV/expert arena
-    /// instead of this cache.
-    external: bool,
-    k_chunks: Vec<DeviceBuf<u8>>,
-    v_chunks: Vec<DeviceBuf<u8>>,
-    idx_chunks: Vec<DeviceBuf<u8>>,
+    /// Chunk storage, and the byte offset of this layer in each chunk set.
+    /// `None` when the shared KV/expert arena owns the storage.
+    slabs: Option<(Rc<RefCell<KvSlabs>>, usize)>,
     k_addrs: Vec<u64>,
     v_addrs: Vec<u64>,
     idx_addrs: Vec<u64>,
     k_table: DeviceBuf<u64>,
     v_table: DeviceBuf<u64>,
     idx_table: DeviceBuf<u64>,
+    /// Reusable indexer-score workspace for decode/verify.  It grows with the
+    /// context, so it is kept here with slack instead of being reallocated at
+    /// a new size every token.  The debug path keeps its own owned copy.
+    indexer_scores: Option<DeviceBuf<f32>>,
     /// Keeps the pinned address-table staging alive until its copy completes.
     table_upload: Option<PinnedUpload>,
     /// Lazily-allocated pinned + device buffers for multi-token verify (`t = 2..=16`)
     /// so `forward_all` never allocates or syncs per layer.
     verify_idx: Option<SparseVerifyIdx>,
+    /// `SWIK_IDX_REUSE` state; `None` while reuse is off.
+    idx_reuse: Option<IdxReuse>,
 }
 
 impl SparseKvLayerCache {
@@ -76,15 +204,21 @@ impl SparseKvLayerCache {
         format: KvFormat,
         stream: &GpuStream,
     ) -> Result<Self, String> {
-        Self::new_with_mode(
+        let mut cache = Self::new_with_mode(
             key_length,
             value_length,
             indexer_length,
             max_tokens,
             format,
-            false,
             stream,
-        )
+        )?;
+        let slabs = KvSlabs {
+            set_bytes: cache.set_bytes(),
+            max_chunks: cache.max_chunks,
+            slabs: Vec::new(),
+        };
+        cache.slabs = Some((Rc::new(RefCell::new(slabs)), 0));
+        Ok(cache)
     }
 
     /// Construct a cache whose chunks are installed from the shared
@@ -103,7 +237,6 @@ impl SparseKvLayerCache {
             indexer_length,
             max_tokens,
             format,
-            true,
             stream,
         )
     }
@@ -114,7 +247,6 @@ impl SparseKvLayerCache {
         indexer_length: usize,
         max_tokens: usize,
         format: KvFormat,
-        external: bool,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         if key_length != SPARSE_KEY_DIM
@@ -140,18 +272,17 @@ impl SparseKvLayerCache {
             max_chunks,
             format,
             tokens: 0,
-            external,
-            k_chunks: Vec::new(),
-            v_chunks: Vec::new(),
-            idx_chunks: Vec::new(),
+            slabs: None,
             k_addrs: Vec::new(),
             v_addrs: Vec::new(),
             idx_addrs: Vec::new(),
             k_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             v_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
             idx_table: gpu::upload_slice_pinned(&zero_table, Some(stream))?,
+            indexer_scores: None,
             table_upload: None,
             verify_idx: None,
+            idx_reuse: None,
         })
     }
 
@@ -168,11 +299,7 @@ impl SparseKvLayerCache {
     }
 
     pub fn chunk_count(&self) -> usize {
-        if self.external {
-            self.k_addrs.len()
-        } else {
-            self.k_chunks.len()
-        }
+        self.k_addrs.len()
     }
 
     pub fn format(&self) -> KvFormat {
@@ -182,6 +309,40 @@ impl SparseKvLayerCache {
     /// Bytes of one chunk of rows of `width` values.
     fn chunk_bytes(&self, width: usize) -> usize {
         self.chunk_size * self.format.row_bytes(width)
+    }
+
+    /// Bytes of one chunk's keys, values and indexer keys.
+    fn set_bytes(&self) -> usize {
+        [self.key_length, self.value_length, self.indexer_length]
+            .map(|width| self.chunk_bytes(width))
+            .iter()
+            .sum()
+    }
+
+    /// Record the addresses of one chunk set starting at `base`.
+    fn push_chunk(&mut self, base: u64) {
+        let v = base + self.chunk_bytes(self.key_length) as u64;
+        self.k_addrs.push(base);
+        self.v_addrs.push(v);
+        self.idx_addrs.push(v + self.chunk_bytes(self.value_length) as u64);
+    }
+
+    /// Take a score workspace with at least `need` elements.  The capacity is
+    /// rounded to a power of two so a growing context does not introduce a
+    /// new exact allocation size every token.
+    fn take_indexer_scores(&mut self, need: usize) -> Result<DeviceBuf<f32>, String> {
+        if let Some(buf) = self.indexer_scores.take() {
+            if buf.len() >= need {
+                return Ok(buf);
+            }
+            drop(buf);
+        }
+        let capacity = need.next_power_of_two().max(256);
+        DeviceBuf::<f32>::alloc(capacity)
+    }
+
+    fn restore_indexer_scores(&mut self, buf: DeviceBuf<f32>) {
+        self.indexer_scores = Some(buf);
     }
 
     pub fn k_table(&self) -> &DeviceBuf<u64> {
@@ -213,19 +374,15 @@ impl SparseKvLayerCache {
         if need_chunks <= self.chunk_count() {
             return Ok(());
         }
-        if self.external {
+        let Some((slabs, offset)) = self.slabs.clone() else {
             return Err(format!(
                 "sparse cache needs {need_chunks} shared chunks but only {} are installed",
                 self.chunk_count()
             ));
-        }
-        for _ in self.k_chunks.len()..need_chunks {
-            self.k_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.key_length))?);
-            self.v_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.value_length))?);
-            self.idx_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.indexer_length))?);
+        };
+        for chunk in self.chunk_count()..need_chunks {
+            let set = slabs.borrow_mut().set_addr(chunk)?;
+            self.push_chunk(set + offset as u64);
         }
 
         self.refresh_tables(stream)
@@ -235,18 +392,10 @@ impl SparseKvLayerCache {
         let mut k_host = vec![0u64; self.max_chunks];
         let mut v_host = vec![0u64; self.max_chunks];
         let mut idx_host = vec![0u64; self.max_chunks];
-        if self.external {
-            for i in 0..self.k_addrs.len() {
-                k_host[i] = self.k_addrs[i];
-                v_host[i] = self.v_addrs[i];
-                idx_host[i] = self.idx_addrs[i];
-            }
-        } else {
-            for i in 0..self.k_chunks.len() {
-                k_host[i] = self.k_chunks[i].device_ptr() as u64;
-                v_host[i] = self.v_chunks[i].device_ptr() as u64;
-                idx_host[i] = self.idx_chunks[i].device_ptr() as u64;
-            }
+        for i in 0..self.k_addrs.len() {
+            k_host[i] = self.k_addrs[i];
+            v_host[i] = self.v_addrs[i];
+            idx_host[i] = self.idx_addrs[i];
         }
         // Wait for the previous refresh before overwriting the pinned staging.
         self.table_upload = None;
@@ -279,6 +428,43 @@ impl SparseKvLayerCache {
         Ok(())
     }
 
+    /// Claim `tokens` rows of an empty cache, to be filled through [`Self::row_spans`].
+    pub(crate) fn resume_at(&mut self, tokens: usize, stream: &GpuStream) -> Result<(), String> {
+        self.ensure_chunks(tokens, stream)?;
+        self.tokens = tokens;
+        Ok(())
+    }
+
+    /// `(device address, bytes)` of every run of stored bytes in the first
+    /// `tokens` rows, in an order that does not depend on how chunks were
+    /// allocated.
+    pub(crate) fn row_spans(&self, tokens: usize) -> Result<Vec<(u64, usize)>, String> {
+        if tokens > self.max_tokens {
+            return Err(format!(
+                "sparse cache span request {tokens} exceeds capacity {}",
+                self.max_tokens
+            ));
+        }
+        let mut spans = Vec::new();
+        for (addrs, width) in [
+            (&self.k_addrs, self.key_length),
+            (&self.v_addrs, self.value_length),
+            (&self.idx_addrs, self.indexer_length),
+        ] {
+            for chunk in 0..tokens.div_ceil(self.chunk_size) {
+                let base = addrs
+                    .get(chunk)
+                    .copied()
+                    .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
+                let rows = (tokens - chunk * self.chunk_size).min(self.chunk_size);
+                for (part, stride) in row_parts(self.format, self.chunk_size, width) {
+                    spans.push((base + part as u64, rows * stride));
+                }
+            }
+        }
+        Ok(spans)
+    }
+
     /// Install the next shared chunk's three addresses.  Chunks are installed
     /// in token order; the caller owns the storage until it is returned to
     /// the expert arena.
@@ -290,7 +476,7 @@ impl SparseKvLayerCache {
         idx_addr: u64,
         stream: &GpuStream,
     ) -> Result<(), String> {
-        if !self.external {
+        if self.slabs.is_some() {
             return Err("install_chunk requires a shared KV cache".into());
         }
         if chunk != self.k_addrs.len() {
@@ -413,6 +599,13 @@ impl SparseKvLayerCache {
                 self.tokens
             ));
         }
+        // Rows from `tokens` on will be rewritten; the kept cells must stay
+        // below the length.
+        if let Some(r) = self.idx_reuse.as_mut() {
+            if r.full_pos.is_some_and(|p| p > tokens) {
+                r.full_pos = None;
+            }
+        }
         self.tokens = tokens;
         Ok(())
     }
@@ -434,7 +627,10 @@ impl SparseKvLayerCache {
         total_keep: usize,
         stream: &GpuStream,
     ) -> Result<(), String> {
-        if self.external {
+        if let Some(r) = self.idx_reuse.as_mut() {
+            r.full_pos = None;
+        }
+        if self.slabs.is_none() {
             return Err("keep_sink_and_last is not supported for shared KV chunks".into());
         }
         if total_keep > self.tokens {
@@ -459,9 +655,9 @@ impl SparseKvLayerCache {
         let first = self.tokens - tail;
         let (cs, format) = (self.chunk_size, self.format);
         for (chunks, width) in [
-            (&mut self.k_chunks, self.key_length),
-            (&mut self.v_chunks, self.value_length),
-            (&mut self.idx_chunks, self.indexer_length),
+            (&self.k_addrs, self.key_length),
+            (&self.v_addrs, self.value_length),
+            (&self.idx_addrs, self.indexer_length),
         ] {
             for (base, stride) in row_parts(format, cs, width) {
                 move_rows(chunks, base, stride, cs, first, sink, tail, stream)?;
@@ -475,7 +671,6 @@ impl SparseKvLayerCache {
     /// bytes.  This is intended for checks, not the hot path.
     fn read_row(
         &self,
-        chunks: &[DeviceBuf<u8>],
         addrs: &[u64],
         width: usize,
         token: usize,
@@ -489,12 +684,10 @@ impl SparseKvLayerCache {
         }
         let chunk = token / self.chunk_size;
         let off = token - chunk * self.chunk_size;
-        let base = if self.external {
-            addrs.get(chunk).copied()
-        } else {
-            chunks.get(chunk).map(|c| c.device_ptr() as u64)
-        }
-        .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
+        let base = addrs
+            .get(chunk)
+            .copied()
+            .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
         let mut out = vec![0u8; self.format.row_bytes(width)];
         let mut done = 0;
         for (part, stride) in row_parts(self.format, self.chunk_size, width) {
@@ -528,15 +721,15 @@ impl SparseKvLayerCache {
     }
 
     pub fn read_k_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.k_chunks, &self.k_addrs, self.key_length, token, stream)
+        self.read_row(&self.k_addrs, self.key_length, token, stream)
     }
 
     pub fn read_v_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.v_chunks, &self.v_addrs, self.value_length, token, stream)
+        self.read_row(&self.v_addrs, self.value_length, token, stream)
     }
 
     pub fn read_idx_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.idx_chunks, &self.idx_addrs, self.indexer_length, token, stream)
+        self.read_row(&self.idx_addrs, self.indexer_length, token, stream)
     }
 
     pub fn read_k(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
@@ -565,7 +758,7 @@ fn row_parts(format: KvFormat, chunk_size: usize, width: usize) -> Vec<(usize, u
 /// chunk list, through a temporary buffer.
 #[allow(clippy::too_many_arguments)]
 fn move_rows(
-    chunks: &mut [DeviceBuf<u8>],
+    chunks: &[u64],
     base: usize,
     stride: usize,
     chunk_size: usize,
@@ -589,21 +782,17 @@ fn move_rows(
         })
     };
     for (chunk, byte, row, rows) in runs(from) {
-        gpu::memcpy_d2d(
-            &mut tmp,
-            row * stride,
-            &chunks[chunk],
-            byte,
+        gpu::memcpy_d2d_async(
+            tmp.device_ptr_mut().wrapping_byte_add(row * stride),
+            (chunks[chunk] + byte as u64) as *const std::ffi::c_void,
             rows * stride,
             Some(stream),
         )?;
     }
     for (chunk, byte, row, rows) in runs(to) {
-        gpu::memcpy_d2d(
-            &mut chunks[chunk],
-            byte,
-            &tmp,
-            row * stride,
+        gpu::memcpy_d2d_async(
+            (chunks[chunk] + byte as u64) as *mut std::ffi::c_void,
+            tmp.device_ptr().wrapping_byte_add(row * stride),
             rows * stride,
             Some(stream),
         )?;
@@ -662,29 +851,33 @@ impl SparseKvCache {
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
+        // One storage for all layers, so that a slab is large.
+        let mut slabs = None;
+        let mut offset = 0;
         for il in 0..cfg.n_layer {
             if cfg.is_gdp(il) {
                 layers.push(None);
             } else {
-                let cache = if external {
-                    SparseKvLayerCache::new_external(
-                        cfg.key_length,
-                        cfg.value_length,
-                        cfg.indexer_head_size,
-                        max_tokens,
-                        format,
-                        stream,
-                    )?
-                } else {
-                    SparseKvLayerCache::new(
-                        cfg.key_length,
-                        cfg.value_length,
-                        cfg.indexer_head_size,
-                        max_tokens,
-                        format,
-                        stream,
-                    )?
-                };
+                let mut cache = SparseKvLayerCache::new_external(
+                    cfg.key_length,
+                    cfg.value_length,
+                    cfg.indexer_head_size,
+                    max_tokens,
+                    format,
+                    stream,
+                )?;
+                if !external {
+                    let shared = slabs.get_or_insert_with(|| {
+                        let sparse = (0..cfg.n_layer).filter(|&il| !cfg.is_gdp(il)).count();
+                        Rc::new(RefCell::new(KvSlabs {
+                            set_bytes: sparse * cache.set_bytes(),
+                            max_chunks: cache.max_chunks,
+                            slabs: Vec::new(),
+                        }))
+                    });
+                    cache.slabs = Some((shared.clone(), offset));
+                    offset += cache.set_bytes();
+                }
                 layers.push(Some(cache));
             }
         }
@@ -751,6 +944,25 @@ impl SparseKvCache {
             layer.truncate(tokens)?;
         }
         Ok(())
+    }
+
+    /// Claim `tokens` rows in every sparse layer, to be filled through
+    /// [`Self::row_spans`].
+    pub fn resume_at(&mut self, tokens: usize, stream: &GpuStream) -> Result<(), String> {
+        for layer in self.layers.iter_mut().flatten() {
+            layer.resume_at(tokens, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Concatenated `(device address, bytes)` runs of every sparse layer for
+    /// the first `tokens` rows, in layer order.
+    pub fn row_spans(&self, tokens: usize) -> Result<Vec<(u64, usize)>, String> {
+        let mut spans = Vec::new();
+        for layer in self.layers.iter().flatten() {
+            spans.extend(layer.row_spans(tokens)?);
+        }
+        Ok(spans)
     }
 }
 
@@ -833,6 +1045,52 @@ pub struct SparseForwardDebug {
     pub update: DeviceBuf<f32>,
 }
 
+/// Debug-only raw-score capture for the old-vs-new top-k comparison.  When
+/// `SWIK_DUMP_TOPK_SCORES` names a file, the first ordinary decode with at
+/// least `MULTI_TOPK_MIN_CELLS` cells writes that layer's f32 scores there in
+/// little-endian order.  The variable is read once; leaving it unset costs a
+/// cached check per sparse decode layer.  Off by default.
+fn maybe_dump_topk_scores(
+    scores: &DeviceBuf<f32>,
+    n_total: usize,
+    layer: usize,
+    stream: &GpuStream,
+) -> Result<(), String> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static DUMPED: AtomicBool = AtomicBool::new(false);
+    if n_total < MULTI_TOPK_MIN_CELLS {
+        return Ok(());
+    }
+    let path = PATH.get_or_init(|| {
+        std::env::var_os("SWIK_DUMP_TOPK_SCORES").map(std::path::PathBuf::from)
+    });
+    let Some(path) = path.as_deref() else {
+        return Ok(());
+    };
+    if DUMPED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let host = scores.to_vec(Some(stream))?;
+    let values = host
+        .get(..n_total)
+        .ok_or_else(|| format!("top-k score dump: have {} values, need {n_total}", host.len()))?;
+    let mut bytes = Vec::with_capacity(n_total * std::mem::size_of::<f32>());
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|e| format!("top-k score dump {}: {e}", path.display()))?;
+    eprintln!(
+        "[topk-dump] layer={layer} n={n_total} bytes={} -> {}",
+        bytes.len(),
+        path.display()
+    );
+    Ok(())
+}
+
 impl NanoSparseModel {
     pub fn from_cpu(cpu: &NanoCpuModel, stream: &GpuStream) -> Result<Self, String> {
         let cfg = cpu.cfg.clone();
@@ -852,6 +1110,11 @@ impl NanoSparseModel {
                 cfg.indexer_top_k
             ));
         }
+        // The multi-block decode top-k uses one device scratch buffer on the
+        // compute stream.  Allocate and clear it here, at model load and
+        // before any graph capture, so the decode path itself never allocates
+        // or memsets.
+        gpu::nano_sparse_topk_multi_prepare(Some(stream))?;
         let gguf = &cpu.gguf;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -1125,6 +1388,41 @@ impl NanoSparseModel {
 
         let indexer_active = n_total > top_k;
         let compute_indexer = indexer_active || force_indexer;
+        // SWIK_IDX_REUSE on one-token decode.  `reuse_from` is the cache length
+        // of the full scan whose kept cells this token rescores; `None` runs a
+        // full scan, which also refills the kept cells.
+        if let Some(c) = idx_reuse_config().filter(|c| t == 1 && indexer_active && c.keep <= top_k) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[idx-reuse] inactive: keep {} is not above top-k {top_k}", c.keep);
+            }
+        }
+        let reuse_cfg = idx_reuse_config().filter(|c| {
+            t == 1
+                && indexer_active
+                && !force_indexer
+                && c.keep > top_k
+                && n_total >= MULTI_TOPK_MIN_CELLS.max(2 * c.keep)
+        });
+        let mut reuse_state = match reuse_cfg {
+            Some(c) => Some(match cache.idx_reuse.take() {
+                Some(r) => r,
+                None => IdxReuse {
+                    list: DeviceBuf::<u32>::alloc(c.keep)?,
+                    full_pos: None,
+                    scores: DeviceBuf::<f32>::alloc(c.keep + c.every)?,
+                    exact: None,
+                    common: None,
+                    common_seen: 0,
+                },
+            }),
+            None => None,
+        };
+        let reuse_from = match (reuse_cfg, reuse_state.as_ref()) {
+            (Some(c), Some(r)) => r.full_pos.filter(|&p| p < n_total && n_total - p < c.every),
+            _ => None,
+        };
+        let run_full_scan = reuse_from.is_none() || reuse_cfg.is_some_and(|c| c.diag);
         // Up to top_k tokens every row attends to all its cells, and the
         // attention kernel needs no list for that.
         let listed = compute_indexer;
@@ -1132,7 +1430,15 @@ impl NanoSparseModel {
         let mut idx_q_norm = None;
         let mut idx_q = None;
         let mut idx_w = None;
-        let mut scores = None;
+        let mut scores = if compute_indexer {
+            if force_indexer {
+                Some(DeviceBuf::<f32>::alloc(t * n_total)?)
+            } else {
+                Some(cache.take_indexer_scores(t * n_total)?)
+            }
+        } else {
+            None
+        };
         if compute_indexer {
             nano_profile::span_begin("sparse_indexer", stream);
             if force_indexer {
@@ -1160,23 +1466,53 @@ impl NanoSparseModel {
             )?;
             let mut iw = DeviceBuf::<f32>::alloc(t * idx_heads)?;
             gpu::matmul_f32(x, &l.idx_proj, &mut iw, t, idx_heads, e, Some(stream))?;
-            let mut s = DeviceBuf::<f32>::alloc(t * n_total)?;
-            gpu::nano_sparse_indexer_scores_f32(
-                &iq,
-                &iw,
-                cache.idx_table(),
-                &mut s,
-                t,
-                n_total,
-                n_total,
-                cache.chunk_size(),
-                cache.format(),
-                self.indexer_scale,
-                Some(stream),
-            )?;
+            if run_full_scan {
+                gpu::nano_sparse_indexer_scores_f32(
+                    &iq,
+                    &iw,
+                    cache.idx_table(),
+                    scores
+                        .as_mut()
+                        .ok_or("sparse indexer score workspace is missing")?,
+                    t,
+                    n_total,
+                    n_total,
+                    cache.chunk_size(),
+                    cache.format(),
+                    self.indexer_scale,
+                    Some(stream),
+                )?;
+            }
+            if let (Some(from), Some(r)) = (reuse_from, reuse_state.as_mut()) {
+                let m = r.list.len();
+                gpu::nano_sparse_indexer_scores_list_f32(
+                    &iq,
+                    &iw,
+                    cache.idx_table(),
+                    &r.list,
+                    m,
+                    from,
+                    m + (n_total - from),
+                    n_total,
+                    &mut r.scores,
+                    cache.chunk_size(),
+                    cache.format(),
+                    self.indexer_scale,
+                    Some(stream),
+                )?;
+            }
+            if t == 1 && !force_indexer && run_full_scan {
+                maybe_dump_topk_scores(
+                    scores
+                        .as_ref()
+                        .ok_or("sparse top-k scores are missing")?,
+                    n_total,
+                    layer,
+                    stream,
+                )?;
+            }
             idx_q = Some(iq);
             idx_w = Some(iw);
-            scores = Some(s);
             nano_profile::span_end(stream);
         }
 
@@ -1239,17 +1575,112 @@ impl NanoSparseModel {
 
         nano_profile::span_begin("sparse_select", stream);
         if indexer_active {
-            // Rows of a verify batch with at most top_k cells get all of them.
-            gpu::nano_sparse_topk_f32(
-                scores.as_ref().ok_or("sparse top-k scores are missing")?,
-                n_allowed_ref,
-                fixed_n,
-                &mut selected,
-                t,
-                n_total,
-                top_k,
-                Some(stream),
-            )?;
+            // Decode is the only path that uses the multi-block scratch, and
+            // only above the crossover where its extra launches pay off.
+            // Prompt, verify and one-token MTP calls keep the single-block
+            // kernel.
+            let scores = scores.as_ref().ok_or("sparse top-k scores are missing")?;
+            let verify_rows = verify_multi_topk()
+                && t > 1
+                && (0..t).all(|i| first_pos + i + 1 >= MULTI_TOPK_MIN_CELLS.max(top_k + 1));
+            if let (Some(from), Some(r)) = (reuse_from, reuse_state.as_mut()) {
+                // Top-k over the candidates, then candidate positions to
+                // cells.  Kept cells are ascending and below `from`, the new
+                // cells follow, so the cells stay ascending.
+                let m = r.list.len();
+                let n_cand = m + (n_total - from);
+                gpu::nano_sparse_topk_f32(
+                    &r.scores,
+                    None,
+                    n_cand,
+                    &mut selected,
+                    1,
+                    n_cand,
+                    top_k,
+                    Some(stream),
+                )?;
+                gpu::nano_sparse_candidates_to_cells_u32(
+                    &mut selected,
+                    &r.list,
+                    m,
+                    from,
+                    top_k,
+                    Some(stream),
+                )?;
+                if reuse_cfg.is_some_and(|c| c.diag) {
+                    if r.exact.is_none() {
+                        r.exact = Some(DeviceBuf::<u32>::alloc(top_k)?);
+                    }
+                    if r.common.is_none() {
+                        r.common = Some(DeviceBuf::<u32>::from_slice(&[0u32], None)?);
+                        r.common_seen = 0;
+                    }
+                    let exact = r.exact.as_mut().unwrap();
+                    gpu::nano_sparse_topk_multi_f32(
+                        scores,
+                        None,
+                        n_total,
+                        exact,
+                        1,
+                        n_total,
+                        top_k,
+                        Some(stream),
+                    )?;
+                    let common = r.common.as_mut().unwrap();
+                    gpu::nano_sparse_count_common_u32(
+                        &selected,
+                        r.exact.as_ref().unwrap(),
+                        top_k,
+                        common,
+                        Some(stream),
+                    )?;
+                    let total = common.to_vec(Some(stream))?[0];
+                    let recall = total.wrapping_sub(r.common_seen) as f64 / top_k as f64;
+                    r.common_seen = total;
+                    let mut stats = recall_stats();
+                    let s = stats.entry(layer).or_insert(RecallStats { min: f64::INFINITY, ..Default::default() });
+                    s.checked += 1;
+                    s.sum += recall;
+                    s.min = s.min.min(recall);
+                }
+            } else if verify_rows {
+                // Opt-in: one multi-block launch per verify row, each with its
+                // own causal length.  Same cells as the single-block kernel.
+                for i in 0..t {
+                    gpu::nano_sparse_topk_multi_row_f32(
+                        scores,
+                        i,
+                        first_pos + i + 1,
+                        &mut selected,
+                        n_total,
+                        top_k,
+                        Some(stream),
+                    )?;
+                }
+            } else if t == 1 && n_allowed_ref.is_none() && fixed_n >= MULTI_TOPK_MIN_CELLS {
+                gpu::nano_sparse_topk_multi_f32(
+                    scores,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            } else {
+                // Rows of a verify batch with at most top_k cells get all of them.
+                gpu::nano_sparse_topk_f32(
+                    scores,
+                    n_allowed_ref,
+                    fixed_n,
+                    &mut selected,
+                    t,
+                    n_total,
+                    top_k,
+                    Some(stream),
+                )?;
+            }
         } else if listed {
             gpu::nano_sparse_fill_dense_indices_u32(
                 n_allowed_ref,
@@ -1260,6 +1691,30 @@ impl NanoSparseModel {
                 top_k,
                 Some(stream),
             )?;
+        }
+        if let (Some(c), Some(mut r)) = (reuse_cfg, reuse_state.take()) {
+            if reuse_from.is_none() {
+                // Full scan: keep its best cells for the next tokens.
+                gpu::nano_sparse_topk_multi_f32(
+                    scores.as_ref().ok_or("sparse top-k scores are missing")?,
+                    None,
+                    n_total,
+                    &mut r.list,
+                    1,
+                    n_total,
+                    c.keep,
+                    Some(stream),
+                )?;
+                r.full_pos = Some(n_total);
+            }
+            let mut stats = recall_stats();
+            let s = stats.entry(layer).or_insert(RecallStats { min: f64::INFINITY, ..Default::default() });
+            if reuse_from.is_some() {
+                s.reused += 1;
+            } else {
+                s.full += 1;
+            }
+            cache.idx_reuse = Some(r);
         }
         nano_profile::span_end(stream);
 
@@ -1295,6 +1750,14 @@ impl NanoSparseModel {
         let n_selected = match &selected_counts_host {
             Some(values) => values.clone(),
             None => vec![fixed_n_selected as i32],
+        };
+        let scores = if force_indexer {
+            scores
+        } else {
+            if let Some(buf) = scores.take() {
+                cache.restore_indexer_scores(buf);
+            }
+            None
         };
         Ok(SparseForwardDebug {
             q,

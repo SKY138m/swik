@@ -536,6 +536,72 @@ fn run_indexer(format: KvFormat) -> Result<(), String> {
         }
     }
     println!("indexer {format:?} n={n_total} queries={queries} max_rel_l2={worst:.3e}");
+
+    // Candidate scoring (SWIK_IDX_REUSE): listed cells below `first_new`,
+    // then every cell from `first_new`, must get the full scan's bits.
+    let first_new = n_total - 37;
+    let mut list: Vec<u32> = Vec::new();
+    let mut seed = 0x9e37_79b9u32;
+    for cell in 0..first_new as u32 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        if seed >> 30 == 0 {
+            list.push(cell);
+        }
+    }
+    let m = list.len();
+    let n_cand = m + (n_total - first_new);
+    let cell_of = |j: usize| if j < m { list[j] as usize } else { first_new + (j - m) };
+    let list_dev = DeviceBuf::from_slice(&list, Some(&stream))?;
+    let mut cand_dev = DeviceBuf::<f32>::alloc(n_cand)?;
+    gpu::nano_sparse_indexer_scores_list_f32(
+        &q_dev,
+        &w_dev,
+        cache.idx_table(),
+        &list_dev,
+        m,
+        first_new,
+        n_cand,
+        n_total,
+        &mut cand_dev,
+        cache.chunk_size(),
+        cache.format(),
+        weight_scale,
+        Some(&stream),
+    )?;
+    let cand = cand_dev.to_vec(Some(&stream))?;
+    for (j, got) in cand.iter().enumerate() {
+        let want = scores[cell_of(j)];
+        if got.to_bits() != want.to_bits() {
+            return Err(format!(
+                "candidate score {j} (cell {}) {got} != full scan {want}",
+                cell_of(j)
+            ));
+        }
+    }
+    // Positions to cells, and the common count of two ascending lists.
+    let k = 256usize;
+    let positions: Vec<u32> = (0..k).map(|i| ((i * n_cand) / k) as u32).collect();
+    let mut sel_dev = DeviceBuf::from_slice(&positions, Some(&stream))?;
+    gpu::nano_sparse_candidates_to_cells_u32(&mut sel_dev, &list_dev, m, first_new, k, Some(&stream))?;
+    let cells = sel_dev.to_vec(Some(&stream))?;
+    for (i, &c) in cells.iter().enumerate() {
+        if c as usize != cell_of(positions[i] as usize) {
+            return Err(format!("candidate {} mapped to cell {c}", positions[i]));
+        }
+    }
+    let other: Vec<u32> = (0..k as u32).map(|i| cells[0] + 2 * i).collect();
+    let want_common = cells.iter().filter(|c| other.binary_search(c).is_ok()).count() as u32;
+    let other_dev = DeviceBuf::from_slice(&other, Some(&stream))?;
+    let mut count_dev = DeviceBuf::from_slice(&[5u32], Some(&stream))?;
+    gpu::nano_sparse_count_common_u32(&sel_dev, &other_dev, k, &mut count_dev, Some(&stream))?;
+    let got_common = count_dev.to_vec(Some(&stream))?[0];
+    if got_common != 5 + want_common {
+        return Err(format!("common count {got_common}, expected {}", 5 + want_common));
+    }
+    println!(
+        "indexer candidates {format:?} m={m} new={} bits equal; map ok; common {want_common} ok",
+        n_total - first_new
+    );
     Ok(())
 }
 

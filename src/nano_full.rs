@@ -29,6 +29,7 @@ use crate::nano_moe::{BatchMoeTimings, MoeTimings, NanoMoeModel, OverlapTimings}
 use crate::sampling::{SampledDist, TokenSampler};
 use crate::shortlist::Shortlist;
 use crate::nano_chain::Chain;
+use crate::mtp_profile;
 use crate::nano_mtp::NanoMtpModel;
 use crate::nano_profile;
 use crate::nano_sparse::{NanoSparseModel, SparseKvCache};
@@ -285,6 +286,27 @@ pub struct NanoFullModel {
 
 /// Normalized reads that start layer `il`: the MoE shortcut, then the attention
 /// input.  After the last layer it is the output head.
+/// `SWIK_MTP_VERIFY_GPU_PROFILE=1`: run the `--gpu-profile` group spans over
+/// verify batches (after 8 warm-up batches).  Adds one sync per batch.
+fn verify_gpu_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWIK_MTP_VERIFY_GPU_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+fn verify_gpu_profile_begin() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if !verify_gpu_profile_on() {
+        return;
+    }
+    if SEEN.fetch_add(1, Ordering::Relaxed) == 8 {
+        nano_profile::enable();
+    }
+    nano_profile::begin_token();
+}
+
 pub(crate) fn layer_reads(cfg: &NanoConfig, il: usize) -> Vec<NanoReadKind> {
     if il >= cfg.n_layer {
         return vec![NanoReadKind::Head];
@@ -503,6 +525,30 @@ impl NanoFullModel {
         Ok(())
     }
 
+    /// Clear the sequence state while keeping the allocated GDP and KV buffers.
+    /// The prompt cache uses this instead of [`Self::reset_state`] so starting a
+    /// new conversation does not hold two state copies in VRAM at once.
+    pub fn reset_cache_state(&mut self, stream: &GpuStream) -> Result<(), String> {
+        if self.kv_shared {
+            return self.reset_state(stream);
+        }
+        self.moe.wait_promotions()?;
+        if self.moe.warehouse.config().slot_rebalance {
+            self.moe
+                .warehouse
+                .sync_copies(stream, "pre-restore GPU sync failed")?;
+            self.moe.restore_slot_rebalance()?;
+        }
+        stream.sync()?;
+        self.state.kv.truncate(0)?;
+        self.state.pos = 0;
+        for layer in self.state.gdp.iter_mut().flatten() {
+            layer.zero(stream)?;
+        }
+        stream.sync()?;
+        Ok(())
+    }
+
     /// Capture the per-layer MoE expert graphs on demand.  They are off by
     /// default because the unprofiled A/B on this PC was slightly slower than
     /// direct launches; the results are recorded in the Task 17 README.
@@ -515,7 +561,7 @@ impl NanoFullModel {
     /// `end_tokens` is backed by the shared KV/expert arena.  A new chunk
     /// evicts the lowest-score expert chunk (or uses a free chunk) before the
     /// next token's kernels run.
-    fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
+    pub(crate) fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
         if !self.kv_shared {
             return Ok(());
         }
@@ -670,8 +716,13 @@ impl NanoFullModel {
                 self.state.pos
             ));
         }
+        nano_profile::host_begin_token();
+        let host_start_pass = nano_profile::host_mark();
         self.moe.start_pass()?;
+        nano_profile::host_done("start_pass_settle", host_start_pass);
+        let host_kv_shared = nano_profile::host_mark();
         self.ensure_kv_shared(self.state.pos + 1, stream)?;
+        nano_profile::host_done("ensure_kv_shared", host_kv_shared);
 
         let NanoFullModel {
             cpu,
@@ -695,7 +746,14 @@ impl NanoFullModel {
         }
         let token_start = Instant::now();
         nano_profile::begin_token();
+        moe.route_predict_begin_token(token);
+        if moe.route_dump_active() {
+            let embedding = nano_embedding_row(&cpu.gguf, n_embd, token)?;
+            moe.route_dump_embedding(token, &embedding)?;
+        }
+        let host_begin_gpu_pass = nano_profile::host_mark();
         let gpu_pass = !timing && moe.begin_gpu_pass(1, false, stream)?;
+        nano_profile::host_done("begin_gpu_pass", host_begin_gpu_pass);
         if !gpu_pass {
             moe.begin_token();
         }
@@ -708,7 +766,9 @@ impl NanoFullModel {
         // Embedding: read one row from the mmap'd table and copy it into all
         // three hyper-connection streams.
         let t0 = Instant::now();
+        let host_embed_upload = nano_profile::host_mark();
         let mut streams = token_io.upload.upload(cpu, &[token], n_stream, n_embd, stream)?;
+        nano_profile::host_done("embed_upload", host_embed_upload);
         if timing {
             stream.sync()?;
             timings.other_s += t0.elapsed().as_secs_f64();
@@ -716,11 +776,14 @@ impl NanoFullModel {
 
         // Every launch that writes the streams also reads them for the next
         // step, so a layer costs two stream launches instead of seven.
+        let host_initial_step = nano_profile::host_mark();
         nano_profile::span_begin("stream_step", stream);
         let mut normed =
             gpu.step(&mut streams, None, &layer_reads_tap(&cfg, 0, tap_layers_slice), 1, stream)?;
         nano_profile::span_end(stream);
+        nano_profile::host_done("initial_stream_step", host_initial_step);
 
+        let host_layer_loop = nano_profile::host_mark();
         for il in 0..s {
             if cfg.is_moe(il) && !timing && moe.runs_on_gpu_only(il) {
                 let mut chain =
@@ -736,7 +799,9 @@ impl NanoFullModel {
                         taps_buf: taps_buf.as_deref_mut(),
                         tap_layers,
                     };
+                let host_moe_layer = nano_profile::host_mark();
                 (normed, _) = chain.moe_layer(il, normed, &mut streams, 1)?;
+                nano_profile::host_done("moe_layer_total", host_moe_layer);
                 continue;
             }
             let next = layer_reads_tap(&cfg, il + 1, tap_layers_slice);
@@ -827,12 +892,14 @@ impl NanoFullModel {
                     .ok_or_else(|| format!("layer {il}: missing MoE shortcut"))?;
                 let mut moe_timings = MoeTimings::default();
                 let sink = if timing { Some(&mut moe_timings) } else { None };
+                let host_moe_direct = nano_profile::host_mark();
                 let ffn_update = if overlap {
                     let router = moe.wait_overlap_router()?;
                     moe.moe_layer_overlap(gpu, il, &ffn_x.q8, router, stream, sink)?
                 } else {
                     moe.moe_layer_q8(gpu, il, &ffn_x.q8, shortcut, stream, sink)?
                 };
+                nano_profile::host_done("moe_layer_direct", host_moe_direct);
                 if timing {
                     timings.add_moe(moe_timings);
                 }
@@ -856,6 +923,7 @@ impl NanoFullModel {
                 timings.experts_s += step_start.elapsed().as_secs_f64();
             }
         }
+        nano_profile::host_done("layer_loop", host_layer_loop);
 
         let mut next_token = None;
         let mut logits = None;
@@ -863,6 +931,7 @@ impl NanoFullModel {
         let tap_final = tap_layers.is_some_and(|layers| layers.contains(&cfg.n_layer));
         if want_next || want_logits || want_hidden || tap_final {
             let t0 = Instant::now();
+            let host_output_head = nano_profile::host_mark();
             let head = normed.pop().ok_or("missing head input")?;
             if let (Some(buf), Some(layers)) = (taps_buf.as_deref_mut(), tap_layers) {
                 capture_tap_src(
@@ -879,7 +948,9 @@ impl NanoFullModel {
             if want_next || want_logits {
                 nano_profile::span_begin("head_logits", stream);
                 nano_profile::span_begin("output_logits", stream);
+                let host_out_logits = nano_profile::host_mark();
                 logits_dev = Some(gpu.output_logits_q8(&head.q8, 1, stream)?);
+                nano_profile::host_done("out_logits", host_out_logits);
                 nano_profile::span_end(stream);
             }
             if want_hidden {
@@ -892,17 +963,22 @@ impl NanoFullModel {
             if let Some(logits_dev) = &logits_dev {
                 if want_next {
                     nano_profile::span_begin("argmax", stream);
+                    let host_out_argmax = nano_profile::host_mark();
                     gpu::argmax_f32(logits_dev, next_idx_dev, Some(stream))?;
+                    nano_profile::host_done("out_argmax", host_out_argmax);
                     nano_profile::span_end(stream);
+                    let host_out_d2h = nano_profile::host_mark();
                     gpu::memcpy_d2h_async(
                         token_io.next_idx.as_mut_ptr() as *mut std::ffi::c_void,
                         next_idx_dev.device_ptr(),
                         4,
                         Some(stream),
                     )?;
+                    nano_profile::host_done("out_d2h", host_out_d2h);
                 }
                 nano_profile::span_end(stream);
             }
+            nano_profile::host_done("output_head", host_output_head);
             // One wait for all results.
             match &logits_dev {
                 Some(logits_dev) if want_logits => logits = Some(logits_dev.to_vec(Some(stream))?),
@@ -939,9 +1015,13 @@ impl NanoFullModel {
 
         // The warehouse checks available memory and, on Linux, PSI here, and
         // may give back host memory that a copy still uses.
+        let host_settle_copies = nano_profile::host_mark();
         moe.settle_copies()?;
+        nano_profile::host_done("settle_copies", host_settle_copies);
         let pressure_start = Instant::now();
+        let host_pressure = nano_profile::host_mark();
         let _ = moe.warehouse.apply_memory_pressure()?;
+        nano_profile::host_done("apply_memory_pressure", host_pressure);
         if timing {
             timings.other_s += pressure_start.elapsed().as_secs_f64();
         }
@@ -956,10 +1036,14 @@ impl NanoFullModel {
             timings.total_s = token_start.elapsed().as_secs_f64();
         }
         if gpu_pass {
+            let host_finish = nano_profile::host_mark();
             moe.finish_gpu_pass(stream)?;
+            nano_profile::host_done("finish_gpu_pass", host_finish);
         } else {
             moe.end_token();
         }
+        moe.route_predict_end_token();
+        nano_profile::host_end_token();
         nano_profile::end_token(stream);
         moe.warehouse.note_answer_step();
         Ok(FullStep {
@@ -1563,6 +1647,8 @@ impl NanoFullModel {
             ));
         }
         self.moe.start_pass()?;
+        self.moe.mtp_profile_verify_begin(stream);
+        verify_gpu_profile_begin();
         self.ensure_kv_shared(start_pos + n_tokens, stream)?;
         if self.verify_rt.is_none() {
             self.verify_rt = Some(FullVerifyRuntime {
@@ -1816,10 +1902,16 @@ impl NanoFullModel {
                     Some(stream),
                 )?;
             }
+            moe.mtp_profile_verify_end(stream);
+            let profile_tail = mtp_profile::host_tail_begin();
             let (launch_s, wait) = (batch_start.elapsed().as_secs_f64(), Instant::now());
             stream.sync()?;
             moe.note_gpu_pass(launch_s, wait.elapsed().as_secs_f64());
+            if verify_gpu_profile_on() {
+                nano_profile::end_token(stream);
+            }
             vrt.hidden.wait(stream)?;
+            mtp_profile::host_tail_end(profile_tail);
             let hidden = vrt.hidden.values::<f32>(0, hidden_elems).to_vec();
             let argmax_ids: Vec<u32> = unsafe {
                 std::slice::from_raw_parts(
@@ -1933,6 +2025,9 @@ impl NanoFullModel {
             return Err(format!(
                 "verify observation mismatch: applied {applied} tokens, expected {accepted}"
             ));
+        }
+        for _ in 0..accepted {
+            self.moe.warehouse.note_answer_step();
         }
         Ok(())
     }

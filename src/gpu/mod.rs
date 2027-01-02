@@ -102,6 +102,29 @@ fn device_cache() -> MutexGuard<'static, DeviceCache> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Free every cached device buffer and return the bytes given back.  Call it
+/// when the buffer sizes change for good, such as after a long prompt, so
+/// the VRAM of the old sizes can hold other data.  Each `hipFree` waits for
+/// the GPU.
+pub fn device_cache_release() -> usize {
+    let buffers: Vec<(usize, usize)> = {
+        let mut cache = device_cache();
+        let all = cache
+            .free
+            .drain()
+            .flat_map(|(bytes, (_, ptrs))| ptrs.into_iter().map(move |p| (p, bytes)))
+            .collect();
+        cache.cached_bytes = 0;
+        all
+    };
+    let mut freed = 0;
+    for (ptr, bytes) in buffers {
+        free_device(ptr as *mut c_void);
+        freed += bytes;
+    }
+    freed
+}
+
 static FREES: AtomicU64 = AtomicU64::new(0);
 static FREE_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -637,6 +660,91 @@ impl GpuScalar for i32 {}
 impl GpuScalar for u8 {}
 impl GpuScalar for i8 {}
 
+/// `SWIK_VRAM_TRACE=1`: diagnostic that tracks live [`DeviceBuf`] memory and
+/// its peak, printed by [`vram_trace`].  Off, it costs one cached flag test.
+fn vram_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SWIK_VRAM_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[derive(Default)]
+struct VramLive {
+    buffers: HashMap<usize, usize>,
+    live: usize,
+    peak: usize,
+}
+
+fn vram_live() -> MutexGuard<'static, VramLive> {
+    static LIVE: OnceLock<Mutex<VramLive>> = OnceLock::new();
+    LIVE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Synchronize the device and trim its default memory pool to nothing.
+/// Returns the bytes the pool held before.  Diagnostic.
+pub fn trim_default_pool() -> Result<usize, String> {
+    let mut reserved = 0usize;
+    check_hip(unsafe { ffi::my_hip_trim_default_pool(0, &mut reserved) }, "trim_default_pool")?;
+    Ok(reserved)
+}
+
+/// VRAM of this process from the DRM fdinfo of its GPU file descriptors
+/// (Linux), counting each DRM client once.
+fn process_vram_bytes() -> Option<usize> {
+    let dir = std::fs::read_dir("/proc/self/fdinfo").ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for entry in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().to_string())
+        };
+        let Some(client) = field("drm-client-id:") else { continue };
+        if !seen.insert(client) {
+            continue;
+        }
+        if let Some(v) = field("drm-memory-vram:") {
+            let kib: usize = v.trim_end_matches("KiB").trim().parse().unwrap_or(0);
+            total += kib * 1024;
+        }
+    }
+    (!seen.is_empty()).then_some(total)
+}
+
+/// With `SWIK_VRAM_TRACE=1`, print free VRAM, the live and peak
+/// [`DeviceBuf`] bytes since the previous call, and the largest live sizes.
+pub fn vram_trace(label: &str) {
+    if !vram_trace_on() {
+        return;
+    }
+    let free = free_mem_bytes(0).unwrap_or(0);
+    let mut v = vram_live();
+    let mut sizes: HashMap<usize, usize> = HashMap::new();
+    for &bytes in v.buffers.values() {
+        *sizes.entry(bytes).or_default() += 1;
+    }
+    let mut sizes: Vec<(usize, usize)> = sizes.into_iter().collect();
+    sizes.sort_unstable_by_key(|&(bytes, n)| std::cmp::Reverse(bytes * n));
+    let mib = |b: usize| b as f64 / (1 << 20) as f64;
+    let top: Vec<String> = sizes
+        .iter()
+        .take(10)
+        .map(|&(bytes, n)| format!("{:.1}MiBx{n}", mib(bytes)))
+        .collect();
+    eprintln!(
+        "[vram] {label}: free {:.0} MiB, process {:.0} MiB, DeviceBuf live {:.0} MiB in {} buffers, peak since last {:.0} MiB, device cache {:.0} MiB; largest {}",
+        mib(free),
+        mib(process_vram_bytes().unwrap_or(0)),
+        mib(v.live),
+        v.buffers.len(),
+        mib(v.peak),
+        mib(device_cache().cached_bytes),
+        top.join(" ")
+    );
+    v.peak = v.live;
+}
+
 /// Owned, typed GPU VRAM buffer.  Small buffers are recycled through the
 /// bounded device cache on drop; large buffers call `hipFree`.
 ///
@@ -662,6 +770,12 @@ impl<T: GpuScalar> DeviceBuf<T> {
                 ptr = cached;
             } else {
                 check_hip(unsafe { ffi::my_hip_malloc(&mut ptr, bytes) }, "hip_malloc")?;
+            }
+            if vram_trace_on() {
+                let mut v = vram_live();
+                v.buffers.insert(ptr as usize, bytes);
+                v.live += bytes;
+                v.peak = v.peak.max(v.live);
             }
         }
         Ok(Self {
@@ -799,6 +913,12 @@ impl<T: GpuScalar> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let bytes = self.len * std::mem::size_of::<T>();
+            if vram_trace_on() {
+                let mut v = vram_live();
+                if let Some(b) = v.buffers.remove(&(self.ptr as usize)) {
+                    v.live -= b;
+                }
+            }
             // A large buffer is freed at once, which waits for the GPU.
             if bytes > DEVICE_CACHE_MAX_BUFFER_BYTES || !beside::hold(self.ptr, bytes) {
                 device_cache_give(self.ptr, bytes);
@@ -3415,6 +3535,111 @@ pub fn nano_sparse_topk_f32(
     )
 }
 
+/// Allocate the multi-block top-k scratch once, before the first decode that
+/// can use it and outside any graph capture.  The buffer is bound to one
+/// stream; another stream falls back to the single-block kernel.
+pub fn nano_sparse_topk_multi_prepare(stream: Option<&GpuStream>) -> Result<(), String> {
+    check_hip(
+        unsafe { ffi::my_hip_nano_sparse_topk_multi_prepare(stream_ptr(stream)) },
+        "nano_sparse_topk_multi_prepare",
+    )
+}
+
+/// Multi-block exact top-k for one query.  The HIP wrapper takes the
+/// single-block path when `queries != 1`, `n_allowed` is supplied,
+/// `fixed_n <= k`, the scratch is not prepared, or the stream differs from the
+/// one that prepared it.
+pub fn nano_sparse_topk_multi_f32(
+    scores: &DeviceBuf<f32>,
+    n_allowed: Option<&DeviceBuf<i32>>,
+    fixed_n: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    queries: usize,
+    score_stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if queries == 0
+        || score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || scores.len() < queries * score_stride
+        || out_indices.len() < queries * k
+    {
+        return Err(format!(
+            "nano_sparse_topk_multi_f32 buffer size mismatch (queries={queries}, stride={score_stride}, k={k})"
+        ));
+    }
+    if let Some(allowed) = n_allowed {
+        if allowed.len() < queries {
+            return Err("nano_sparse_topk_multi_f32 n_allowed is too short".into());
+        }
+    } else if fixed_n < k || fixed_n > score_stride {
+        return Err(format!(
+            "nano_sparse_topk_multi_f32 fixed_n {fixed_n} must be in [{k}, {score_stride}]"
+        ));
+    }
+    let allowed_ptr = match n_allowed {
+        Some(buf) => buf.as_ptr(),
+        None => ptr::null(),
+    };
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_multi_f32(
+                scores.as_ptr(),
+                allowed_ptr,
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out_indices.as_mut_ptr(),
+                i32::try_from(queries).map_err(|_| "queries overflow")?,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_multi_f32",
+    )
+}
+
+/// [`nano_sparse_topk_multi_f32`] for row `row` of a `[rows][score_stride]`
+/// score matrix, with its `fixed_n` cells, writing row `row` of `out_indices`.
+pub fn nano_sparse_topk_multi_row_f32(
+    scores: &DeviceBuf<f32>,
+    row: usize,
+    fixed_n: usize,
+    out_indices: &mut DeviceBuf<u32>,
+    score_stride: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if score_stride < k
+        || k == 0
+        || (k & (k - 1)) != 0
+        || scores.len() < (row + 1) * score_stride
+        || out_indices.len() < (row + 1) * k
+        || fixed_n < k
+        || fixed_n > score_stride
+    {
+        return Err(format!(
+            "nano_sparse_topk_multi_row_f32 size mismatch (row={row}, stride={score_stride}, k={k}, n={fixed_n})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_topk_multi_f32(
+                scores.as_ptr().add(row * score_stride),
+                ptr::null(),
+                i32::try_from(fixed_n).map_err(|_| "fixed_n overflow")?,
+                out_indices.as_mut_ptr().add(row * k),
+                1,
+                i32::try_from(score_stride).map_err(|_| "score_stride overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_topk_multi_row_f32",
+    )
+}
+
 /// Exact top-k with the sampled lower-bound prefilter for long contexts.
 /// `candidate_keys` is a temporary buffer of `queries * candidate_capacity`
 /// 64-bit entries.  The FFI returns the final indices sorted by cell index.
@@ -3544,6 +3769,117 @@ pub fn nano_sparse_indexer_scores_f32(
             )
         },
         "nano_sparse_indexer_scores_f32",
+    )
+}
+
+/// Indexer scores of one query over candidate cells: `list[..m]`, then
+/// `first_new`, `first_new + 1`, ... up to `n_cand` candidates.  A candidate
+/// gets the same score as [`nano_sparse_indexer_scores_f32`] gives its cell.
+/// The listed cells must be below `n_total`.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_indexer_scores_list_f32(
+    q: &DeviceBuf<f32>,
+    weights: &DeviceBuf<f32>,
+    idx_table: &DeviceBuf<u64>,
+    list: &DeviceBuf<u32>,
+    m: usize,
+    first_new: usize,
+    n_cand: usize,
+    n_total: usize,
+    scores: &mut DeviceBuf<f32>,
+    chunk_size: usize,
+    format: KvFormat,
+    weight_scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const HEADS: usize = 4;
+    const DIM: usize = 128;
+    if n_cand == 0
+        || m > n_cand
+        || m > list.len()
+        || first_new + (n_cand - m) > n_total
+        || chunk_size == 0
+        || q.len() < HEADS * DIM
+        || weights.len() < HEADS
+        || scores.len() < n_cand
+        || idx_table.len() <= (n_total - 1) / chunk_size
+    {
+        return Err(format!(
+            "nano_sparse_indexer_scores_list_f32 size mismatch (m={m}, first_new={first_new}, n_cand={n_cand}, n={n_total})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_indexer_scores_list_f32(
+                q.as_ptr(),
+                weights.as_ptr(),
+                idx_table.as_ptr(),
+                list.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(first_new).map_err(|_| "first_new overflow")?,
+                i32::try_from(n_cand).map_err(|_| "n_cand overflow")?,
+                scores.as_mut_ptr(),
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
+                weight_scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_indexer_scores_list_f32",
+    )
+}
+
+/// Replace the first `k` candidate positions in `selected` by their cells
+/// (the candidate order of [`nano_sparse_indexer_scores_list_f32`]).
+pub fn nano_sparse_candidates_to_cells_u32(
+    selected: &mut DeviceBuf<u32>,
+    list: &DeviceBuf<u32>,
+    m: usize,
+    first_new: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if k == 0 || selected.len() < k || m > list.len() {
+        return Err("nano_sparse_candidates_to_cells_u32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_candidates_to_cells_u32(
+                selected.as_mut_ptr(),
+                list.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(first_new).map_err(|_| "first_new overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_candidates_to_cells_u32",
+    )
+}
+
+/// Add to `count[0]` the number of cells in `a[..k]` that are also in
+/// `b[..k]`.  Both lists must be ascending.
+pub fn nano_sparse_count_common_u32(
+    a: &DeviceBuf<u32>,
+    b: &DeviceBuf<u32>,
+    k: usize,
+    count: &mut DeviceBuf<u32>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if k == 0 || a.len() < k || b.len() < k || count.len() == 0 {
+        return Err("nano_sparse_count_common_u32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_count_common_u32(
+                a.as_ptr(),
+                b.as_ptr(),
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                count.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_count_common_u32",
     )
 }
 
@@ -5766,6 +6102,58 @@ pub fn shortconv_batch_f32(
     )
 }
 
+thread_local! {
+    static KV_LAYOUT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How one layer's KV cache is stored.  Same meaning as `KvLayout` in `hip/kv_store.h`.
+#[derive(Clone, Copy, Debug)]
+pub struct KvLayout {
+    /// FP16 scales of 32 elements each; null for F32.
+    pub k_scale: *mut u16,
+    pub v_scale: *mut u16,
+    /// 0 = F32, 1 = Q8, 2 = Q4.
+    pub fmt: i32,
+    /// Ring positions, 0 = one slot per position.
+    pub cap: i32,
+}
+
+impl KvLayout {
+    /// F32 in a ring of `cap` positions, or with 0 in one slot per position.
+    pub fn f32(cap: usize) -> Self {
+        Self { k_scale: ptr::null_mut(), v_scale: ptr::null_mut(), fmt: 0, cap: cap as i32 }
+    }
+
+    fn is_default(&self) -> bool {
+        self.fmt == 0 && self.cap == 0
+    }
+
+    /// Makes the KV kernels launched while the guard lives use this layout.
+    /// `kv_cache_write_batch_*`, `attention_batch_*`, `attention_tree_dev_f32`,
+    /// `glimmer_attention_decode_q8_1_f32`, `glimmer_tree_attention` and
+    /// `glimmer_context_kv` follow it; no other KV kernel may run meanwhile.
+    pub fn bind(self) -> KvLayoutGuard {
+        unsafe { ffi::my_hip_set_kv_layout(self.k_scale, self.v_scale, self.fmt, self.cap) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(!self.is_default()));
+        KvLayoutGuard(())
+    }
+}
+
+pub struct KvLayoutGuard(());
+
+impl Drop for KvLayoutGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::my_hip_set_kv_layout(ptr::null_mut(), ptr::null_mut(), 0, 0) };
+        KV_LAYOUT_ACTIVE.with(|a| a.set(false));
+    }
+}
+
+/// Whether a buffer of `len` F32 holds positions `0..end`; always true while a
+/// ring or quantized layout is bound, whose buffers the session sizes itself.
+fn kv_holds(len: usize, end: usize, kv_dim: usize) -> bool {
+    KV_LAYOUT_ACTIVE.with(|a| a.get()) || end * kv_dim <= len
+}
+
 /// Write `m` tokens of K and V starting at `pos_start` into the GPU KV cache.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_cache_write_batch_f32(
@@ -5780,8 +6168,8 @@ pub fn kv_cache_write_batch_f32(
 ) -> Result<(), String> {
     if k_in.len() < m * kv_dim
         || v_in.len() < m * kv_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("kv_cache_write_batch_f32 bounds error".into());
     }
@@ -5821,8 +6209,8 @@ pub fn attention_batch_f32(
     let kv_dim = n_kv_heads * head_dim;
     if q.len() < m * q_dim
         || out.len() < m * q_dim
-        || (pos_start + m) * kv_dim > k_cache.len()
-        || (pos_start + m) * kv_dim > v_cache.len()
+        || !kv_holds(k_cache.len(), pos_start + m, kv_dim)
+        || !kv_holds(v_cache.len(), pos_start + m, kv_dim)
     {
         return Err("attention_batch_f32 bounds error".into());
     }
@@ -6445,6 +6833,50 @@ impl KvCacheTable {
     }
 }
 
+/// The same for caches of which some are rings or quantized.
+pub struct KvRowsTable(DeviceBuf<u64>, usize);
+
+impl KvRowsTable {
+    /// The K and V caches and the layout of every layer, which must outlive the table.
+    pub fn new(layers: &[(&DeviceBuf<f32>, &DeviceBuf<f32>, KvLayout)], kv_dim: usize) -> Result<Self, String> {
+        const WORDS: usize = std::mem::size_of::<ffi::SwikKvRows>() / 8;
+        let mut at = Vec::with_capacity(2 * layers.len() * WORDS);
+        for (k, v, l) in layers {
+            let words = kv_dim / [1, 4, 8][l.fmt as usize];
+            for (data, scale) in [(k, l.k_scale), (v, l.v_scale)] {
+                let row = ffi::SwikKvRows { data: data.as_ptr() as *mut f32, scale, words: words as i32, cap: l.cap };
+                // Two pointers and two i32 have no padding.
+                at.extend(unsafe { std::mem::transmute::<ffi::SwikKvRows, [u64; WORDS]>(row) });
+            }
+        }
+        Ok(Self(DeviceBuf::from_slice(&at, None)?, 2 * layers.len()))
+    }
+
+    /// `compact_kv_rows_f32` for these caches.  The caller checks that they hold the rows.
+    pub fn compact(&self, pos_start: usize, src_idx: &[i32], kv_dim: usize, stream: Option<&GpuStream>) -> Result<(), String> {
+        if src_idx.len() <= 1 {
+            return Ok(());
+        }
+        if !src_idx.iter().enumerate().all(|(k, &s)| s >= k as i32) {
+            return Err("compact_kv_layout invalid rows".into());
+        }
+        check_hip(
+            unsafe {
+                ffi::my_hip_compact_kv_layout(
+                    self.0.as_ptr() as *const ffi::SwikKvRows,
+                    self.1 as i32,
+                    i32::try_from(pos_start).map_err(|_| "pos overflow")?,
+                    src_idx.as_ptr(),
+                    i32::try_from(src_idx.len()).map_err(|_| "n_keep overflow")?,
+                    i32::try_from(kv_dim).map_err(|_| "kv_dim overflow")?,
+                    stream_ptr(stream),
+                )
+            },
+            "compact_kv_layout",
+        )
+    }
+}
+
 /// Move the rows `pos_start + src_idx[k]` of every cache to `pos_start + k`.  `src_idx`
 /// ascends.  The caches of `table` must be alive.
 pub fn compact_kv_rows_f32(
@@ -6623,6 +7055,115 @@ pub fn attention_dflash_dev_f32(
             )
         },
         "attention_dflash_dev_f32",
+    )
+}
+
+/// Where a DFlash-2 block or K/V chunk starts: a host value, or a device word
+/// that a captured graph reads at every launch.
+#[derive(Clone, Copy)]
+pub enum DflashPos<'a> {
+    Host(usize),
+    Device(&'a DeviceBuf<i32>),
+}
+
+impl DflashPos<'_> {
+    fn args(self) -> Result<(i32, *const i32), String> {
+        Ok(match self {
+            Self::Host(pos) => (
+                i32::try_from(pos).map_err(|_| "position overflow")?,
+                std::ptr::null(),
+            ),
+            Self::Device(buf) => (0, buf.as_ptr()),
+        })
+    }
+}
+
+/// Write `m` rows of K/V so that position `p` lands in slot `p & ring_mask`.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_ring_write_f32(
+    k_in: &DeviceBuf<f32>,
+    v_in: &DeviceBuf<f32>,
+    k_cache: &mut DeviceBuf<f32>,
+    v_cache: &mut DeviceBuf<f32>,
+    pos: DflashPos<'_>,
+    m: usize,
+    kv_dim: usize,
+    ring_mask: i32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    // A ring must hold every slot; a linear cache must hold the written range.
+    let slots = match (ring_mask, pos) {
+        (i32::MAX, DflashPos::Host(p)) => p + m,
+        (i32::MAX, DflashPos::Device(_)) => m,
+        _ => ring_mask as usize + 1,
+    };
+    if k_in.len() < m * kv_dim
+        || v_in.len() < m * kv_dim
+        || slots * kv_dim > k_cache.len()
+        || slots * kv_dim > v_cache.len()
+    {
+        return Err("dflash_ring_write_f32 bounds error".into());
+    }
+    let (pos_start, d_pos) = pos.args()?;
+    check_hip(
+        unsafe {
+            ffi::my_hip_dflash_ring_write_f32(
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+                pos_start,
+                d_pos,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(kv_dim).map_err(|_| "kv_dim overflow")?,
+                ring_mask,
+                stream_ptr(stream),
+            )
+        },
+        "dflash_ring_write_f32",
+    )
+}
+
+/// Causal DFlash-2 attention: row `t` of the block sits at `pos + t` and sees
+/// the keys `(pos + t - window, pos + t]` (`window == 0`: everything so far).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_dflash_causal_f32(
+    q: &DeviceBuf<f32>,
+    k_cache: &DeviceBuf<f32>,
+    v_cache: &DeviceBuf<f32>,
+    out: &mut DeviceBuf<f32>,
+    pos: DflashPos<'_>,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    window: usize,
+    ring_mask: i32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if q.len() < m * n_heads * head_dim || out.len() < m * n_heads * head_dim {
+        return Err("attention_dflash_causal_f32 bounds error".into());
+    }
+    let (block_pos, d_pos) = pos.args()?;
+    check_hip(
+        unsafe {
+            ffi::my_hip_attention_dflash_causal_f32(
+                q.as_ptr(),
+                k_cache.as_ptr(),
+                v_cache.as_ptr(),
+                out.as_mut_ptr(),
+                block_pos,
+                d_pos,
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(n_heads).map_err(|_| "n_heads overflow")?,
+                i32::try_from(n_kv_heads).map_err(|_| "n_kv_heads overflow")?,
+                i32::try_from(head_dim).map_err(|_| "head_dim overflow")?,
+                i32::try_from(window).map_err(|_| "window overflow")?,
+                ring_mask,
+                stream_ptr(stream),
+            )
+        },
+        "attention_dflash_causal_f32",
     )
 }
 

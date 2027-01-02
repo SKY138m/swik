@@ -51,6 +51,7 @@ struct RouterArgs {
     int32_t      n_expert;
     int32_t      used;
     int32_t      bias_on_logits;
+    const float* offset;     // [n_expert] added to the logits; read with kOffset only
 };
 
 // acc += w * (x of lane K in each 16-lane row), rounded once.  Written as the
@@ -215,7 +216,7 @@ __host__ __device__ constexpr int ring_size(bool bf16, int mt) {
     return bf16 ? (mt == 1 ? 6 : mt <= 4 ? 3 : 2) : (mt <= 2 ? 3 : 2);
 }
 
-template <bool kBf16, int MT>
+template <bool kBf16, int MT, bool kOffset = false>
 __global__ void __launch_bounds__(kLanes * kWaves) nano_router_kernel(const RouterArgs a) {
     static_assert(MT <= kWaves);
     constexpr int kRing = ring_size(kBf16, MT);
@@ -266,8 +267,9 @@ __global__ void __launch_bounds__(kLanes * kWaves) nano_router_kernel(const Rout
     lds_barrier();
     if (scores) {
         const float (*q)[kLanes] = s_part[MT == 1 ? 0 : wave];
-        const float logit = ((q[0][lane] + q[1][lane]) + (q[2][lane] + q[3][lane])) +
-                            ((q[4][lane] + q[5][lane]) + (q[6][lane] + q[7][lane]));
+        float logit = ((q[0][lane] + q[1][lane]) + (q[2][lane] + q[3][lane])) +
+                      ((q[4][lane] + q[5][lane]) + (q[6][lane] + q[7][lane]));
+        if constexpr (kOffset) logit += a.offset[row];
         if (expert < a.n_expert) {
             const float p = 1.0f / (1.0f + expf(-logit));
             const size_t at = static_cast<size_t>(wave) * a.n_expert + expert;
@@ -385,6 +387,36 @@ int32_t my_hip_nano_router_f32(
         if (e != hipSuccess) return static_cast<int32_t>(e);
     }
     return static_cast<int32_t>(hipSuccess);
+}
+
+// The experts another layer is expected to pick, from one row of this layer's
+// router input: scores sigmoid(gate x + offset) + bias, ids into `topk_ids`,
+// then `pass` into `picked`.  `offset` may be null.
+int32_t my_hip_nano_router_predict(
+    const float* x, const void* gate, int32_t gate_bf16, const float* bias, const float* offset,
+    float* scratch_sel, float* scratch_prob, uint32_t* scratch_done, float* topk_probs,
+    uint32_t* topk_ids, uint32_t* picked, uint32_t pass, int32_t n_expert, int32_t used,
+    void* stream
+) {
+    if (x == nullptr || gate == nullptr || bias == nullptr || scratch_sel == nullptr ||
+        scratch_prob == nullptr || scratch_done == nullptr || topk_probs == nullptr ||
+        topk_ids == nullptr || picked == nullptr || n_expert <= 0 || n_expert > kMaxExperts ||
+        used <= 0 || used > n_expert) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid((n_expert + kLanes - 1) / kLanes), block(kLanes * kWaves);
+    const RouterArgs a = {x, gate, bias, scratch_sel, scratch_prob, scratch_done, topk_probs,
+                          topk_ids, nullptr, nullptr, nullptr, 0u, pass, picked, 1, n_expert,
+                          used, 0, offset};
+    if (offset != nullptr) {
+        if (gate_bf16) hipLaunchKernelGGL((nano_router_kernel<true, 1, true>), grid, block, 0, s, a);
+        else hipLaunchKernelGGL((nano_router_kernel<false, 1, true>), grid, block, 0, s, a);
+    } else {
+        if (gate_bf16) hipLaunchKernelGGL((nano_router_kernel<true, 1>), grid, block, 0, s, a);
+        else hipLaunchKernelGGL((nano_router_kernel<false, 1>), grid, block, 0, s, a);
+    }
+    return static_cast<int32_t>(hipGetLastError());
 }
 
 } // extern "C"
