@@ -3,6 +3,7 @@
 //! Usage:
 //!   nano_cache_check --model PATH --mode kld [options]
 //!   nano_cache_check --model PATH --mode scenarios [options]
+//!   nano_cache_check --model PATH --mode restart [options]
 //!   nano_cache_check --model PATH --mode drafter [options] (--mtp-model PATH | --dflash-model PATH)
 //!   nano_cache_check --model PATH --mode 262k [options]
 
@@ -36,6 +37,8 @@ struct Args {
     interval: usize,
     checkpoints: usize,
     ram_gib: f64,
+    disk_gib: f64,
+    state_dir: Option<PathBuf>,
     mtp_model: Option<PathBuf>,
     dflash_model: Option<PathBuf>,
     prefill_chunk: usize,
@@ -57,6 +60,8 @@ impl Default for Args {
             interval: DEFAULT_CHECKPOINT_INTERVAL,
             checkpoints: DEFAULT_MAX_CHECKPOINTS,
             ram_gib: 2.0,
+            disk_gib: 8.0,
+            state_dir: None,
             mtp_model: None,
             dflash_model: None,
             prefill_chunk: 2048,
@@ -116,6 +121,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out.ram_gib = value
             .parse()
             .map_err(|_| format!("invalid --ram-gib: {value}"))?;
+    }
+    if let Some(value) = opt(args, "--disk-gib") {
+        out.disk_gib = value
+            .parse()
+            .map_err(|_| format!("invalid --disk-gib: {value}"))?;
+    }
+    if let Some(value) = opt(args, "--state-dir") {
+        out.state_dir = Some(PathBuf::from(value));
     }
     if let Some(value) = opt(args, "--mtp-model") {
         out.mtp_model = Some(PathBuf::from(value));
@@ -253,12 +266,14 @@ fn backend_config(
     }
 }
 
-fn cache_config(args: &Args) -> Result<PromptCacheConfig, String> {
+fn cache_config(args: &Args, ram_limit_bytes: u64, disk_dir: Option<PathBuf>) -> Result<PromptCacheConfig, String> {
     Ok(PromptCacheConfig {
         enabled: !args.no_prompt_cache,
         checkpoint_interval: args.interval,
         max_checkpoints: args.checkpoints,
-        ram_limit_bytes: gib_bytes(args.ram_gib)?,
+        ram_limit_bytes,
+        disk_dir,
+        disk_limit_bytes: gib_bytes(args.disk_gib)?,
     })
 }
 
@@ -543,6 +558,156 @@ fn run_scenarios(
     Ok(())
 }
 
+fn check_permissions(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir)
+            .map_err(|error| format!("{}: {error}", dir.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o700 {
+            return Err(format!("{} has mode {mode:o}, expected 700", dir.display()));
+        }
+        let mut files = 0;
+        for entry in fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry.path().is_file() {
+                continue;
+            }
+            files += 1;
+            let mode = entry
+                .metadata()
+                .map_err(|error| error.to_string())?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o600 {
+                return Err(format!(
+                    "{} has mode {mode:o}, expected 600",
+                    entry.path().display()
+                ));
+            }
+        }
+        if files == 0 {
+            return Err(format!("{} has no saved state file", dir.display()));
+        }
+        println!("[restart] {files} state file(s), directory mode 700, files mode 600");
+    }
+    Ok(())
+}
+
+fn run_restart(
+    args: &Args,
+    _tokenizer: &Tokenizer,
+    base: &[u32],
+    extra: &[u32],
+    steps: &[u32],
+    anchor: usize,
+) -> Result<(), String> {
+    let dir = args.state_dir.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "swik-prompt-cache-check-{}",
+            std::process::id()
+        ))
+    });
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    let cache = PromptCacheConfig {
+        enabled: true,
+        checkpoint_interval: args.interval,
+        max_checkpoints: args.checkpoints,
+        ram_limit_bytes: 1024 * 1024,
+        disk_dir: Some(dir.clone()),
+        disk_limit_bytes: gib_bytes(args.disk_gib)?,
+    };
+    let anchor = Some(anchor.min(base.len().saturating_sub(2)).max(1));
+    let mut second = base[..4096.min(base.len())].to_vec();
+    for (index, token) in second.iter_mut().enumerate().skip(8) {
+        let candidate = extra[index % extra.len()];
+        *token = if candidate != base[index] {
+            candidate
+        } else {
+            base[index].wrapping_add(1) % 100_000
+        };
+    }
+    let mut a2 = base.to_vec();
+    a2.extend_from_slice(&extra[..16]);
+
+    {
+        let mut backend1 = NanoChatBackend::load(&backend_config(args, args.ctx, cache.clone()))?;
+        if !backend1.prompt_cache_active() {
+            return Err("restart test: prompt cache is not active".into());
+        }
+        let cancel = AtomicBool::new(false);
+        let _ = generate(&mut backend1, base, anchor, 1, &cancel)?;
+        let _ = generate(&mut backend1, &second, anchor, 1, &cancel)?;
+        check_permissions(&dir)?;
+    }
+
+    // A different KV format must refuse the saved state.
+    {
+        let other_args = Args {
+            kv: KvFormat::F16,
+            ..clone_args(args)
+        };
+        let mut other =
+            NanoChatBackend::load(&backend_config(&other_args, args.ctx, cache.clone()))?;
+        let (_, reuse) = other.debug_cached_prefill_reuse(&a2, anchor)?;
+        if reuse != 0 {
+            return Err(format!(
+                "f16 backend reused {reuse} tokens from an fp8 state file"
+            ));
+        }
+        println!("[restart] f16 backend ignored the fp8 state (reuse=0)");
+    }
+    {
+        let mut backend = NanoChatBackend::load(&backend_config(args, args.ctx, cache.clone()))?;
+        let (cached, reuse) = collect_cached(&mut backend, &a2, anchor, steps, None)?;
+        if reuse < base.len() {
+            return Err(format!(
+                "restart: restored from SSD with reuse {reuse}, expected at least {}",
+                base.len()
+            ));
+        }
+        let reference = collect_reference(&mut backend, &a2, steps)?;
+        let (forward, backward) = mean_kld(&cached, &reference);
+        println!("[restart] restored from SSD: reuse={reuse} KL={forward:.6}/{backward:.6}");
+        if forward > 0.01 || backward > 0.01 {
+            return Err(format!(
+                "restart KLD {forward:.6}/{backward:.6} exceeds 0.01"
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn clone_args(args: &Args) -> Args {
+    Args {
+        model: args.model.clone(),
+        prompt_file: args.prompt_file.clone(),
+        mode: args.mode.clone(),
+        tokens: args.tokens,
+        ctx: args.ctx,
+        kv: args.kv,
+        interval: args.interval,
+        checkpoints: args.checkpoints,
+        ram_gib: args.ram_gib,
+        disk_gib: args.disk_gib,
+        state_dir: args.state_dir.clone(),
+        mtp_model: args.mtp_model.clone(),
+        dflash_model: args.dflash_model.clone(),
+        prefill_chunk: args.prefill_chunk,
+        no_prefill_batch: args.no_prefill_batch,
+        no_prompt_cache: args.no_prompt_cache,
+        steps: args.steps,
+        expert_slots: args.expert_slots,
+    }
+}
+
 fn run_drafter(
     backend: &mut NanoChatBackend,
     base: &[u32],
@@ -576,7 +741,7 @@ fn run_262k(
     extra: &[u32],
     anchor: usize,
 ) -> Result<(), String> {
-    let cache = cache_config(args)?;
+    let cache = cache_config(args, gib_bytes(args.ram_gib)?, args.state_dir.clone())?;
     let mut backend = NanoChatBackend::load(&backend_config(args, 262_144, cache))?;
     let cancel = AtomicBool::new(false);
     let anchor = Some(anchor.min(base.len().saturating_sub(2)).max(1));
@@ -620,7 +785,7 @@ fn run() -> Result<(), String> {
 
     match args.mode.as_str() {
         "kld" => {
-            let cache = cache_config(&args)?;
+            let cache = cache_config(&args, gib_bytes(args.ram_gib)?, None)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
             if !backend.prompt_cache_active() {
@@ -629,16 +794,19 @@ fn run() -> Result<(), String> {
             run_kld(&mut backend, &base, &extra, steps, anchor, args.interval)?;
         }
         "scenarios" => {
-            let cache = cache_config(&args)?;
+            let cache = cache_config(&args, gib_bytes(args.ram_gib)?, None)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
             run_scenarios(&mut backend, &base, &extra, steps, anchor)?;
+        }
+        "restart" => {
+            run_restart(&args, &tokenizer, &base, &extra, steps, anchor)?;
         }
         "drafter" => {
             if args.mtp_model.is_none() && args.dflash_model.is_none() {
                 return Err("--mode drafter needs --mtp-model or --dflash-model".into());
             }
-            let cache = cache_config(&args)?;
+            let cache = cache_config(&args, gib_bytes(args.ram_gib)?, None)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
             run_drafter(&mut backend, &base, anchor)?;

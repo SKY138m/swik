@@ -64,6 +64,9 @@ pub struct ServeArgs {
     pub prompt_cache_checkpoints: usize,
     pub prompt_cache_interval: usize,
     pub prompt_cache_ram_gib: f64,
+    /// Directory for states spilled out of RAM; off when `None`.
+    pub prompt_state_dir: Option<PathBuf>,
+    pub prompt_state_disk_gib: f64,
 }
 
 impl Default for ServeArgs {
@@ -114,6 +117,8 @@ impl Default for ServeArgs {
             prompt_cache_checkpoints: 4,
             prompt_cache_interval: 16384,
             prompt_cache_ram_gib: 2.0,
+            prompt_state_dir: None,
+            prompt_state_disk_gib: 8.0,
         }
     }
 }
@@ -182,7 +187,9 @@ pub fn usage() -> String {
                                    MTP/DFlash drafting disables it because drafter state is not cached.\n\
        --prompt-cache-checkpoints <N>  GDP checkpoints kept per conversation (default: 4)\n\
        --prompt-cache-interval <N>     Tokens between GDP checkpoints (default: 16384)\n\
-       --prompt-cache-ram-gib <GiB>    RAM budget for saved conversations (default: 2)"
+       --prompt-cache-ram-gib <GiB>    RAM budget for saved conversations (default: 2)\n\
+       --prompt-state-dir <dir>        Save RAM-evicted conversations here; off by default\n\
+       --prompt-state-disk-gib <GiB>   Size limit of the state directory (default: 8)"
         .into()
 }
 
@@ -395,6 +402,15 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --prompt-cache-ram-gib: {raw}"))?;
             }
+            "--prompt-state-dir" => {
+                cfg.prompt_state_dir = Some(PathBuf::from(next(&mut i, arg)?));
+            }
+            "--prompt-state-disk-gib" => {
+                let raw = next(&mut i, arg)?;
+                cfg.prompt_state_disk_gib = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --prompt-state-disk-gib: {raw}"))?;
+            }
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
@@ -411,6 +427,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
         return Err(format!(
             "invalid --prompt-cache-ram-gib: {}",
             cfg.prompt_cache_ram_gib
+        ));
+    }
+    if !cfg.prompt_state_disk_gib.is_finite() || cfg.prompt_state_disk_gib < 0.0 {
+        return Err(format!(
+            "invalid --prompt-state-disk-gib: {}",
+            cfg.prompt_state_disk_gib
         ));
     }
     if !cfg.fake && cfg.model.is_none() {
@@ -490,6 +512,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 checkpoint_interval: cfg.prompt_cache_interval,
                 max_checkpoints: cfg.prompt_cache_checkpoints,
                 ram_limit_bytes: gib_bytes(cfg.prompt_cache_ram_gib)?,
+                disk_dir: cfg.prompt_state_dir.clone(),
+                disk_limit_bytes: gib_bytes(cfg.prompt_state_disk_gib)?,
             };
             let nano_cfg = NanoBackendConfig {
                 model_path: cfg.model.clone().expect("validated above"),
