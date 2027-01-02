@@ -24,11 +24,17 @@ use crate::nano::fp8;
 use crate::nano_gpu::NanoNormed;
 use crate::nano_profile;
 use half::f16;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const SPARSE_KV_CHUNK: usize = 4096;
 pub const SPARSE_KEY_DIM: usize = 256;
 pub const SPARSE_VALUE_DIM: usize = 256;
 pub const SPARSE_INDEXER_DIM: usize = 128;
+/// Chunks per VRAM slab.  ROCm serves a request under 2 MiB from 2 MiB blocks
+/// and an FP8 K or V chunk is just over 1 MiB, so chunks allocated one by one
+/// take about 1.6 times their size.
+const KV_SLAB_CHUNKS: usize = 4;
 /// Below this many cells decode keeps the single-block top-k kernel: the
 /// multi-block setup (three histogram passes and three selects) is slower
 /// there.  The same threshold selects the entry point in `forward_all`.
@@ -135,6 +141,28 @@ struct SparseVerifyIdx {
     nsel_dev: DeviceBuf<i32>,
 }
 
+/// VRAM behind the chunks of one cache, or of all layers of a
+/// [`SparseKvCache`].  It grows a slab at a time as the context grows.
+struct KvSlabs {
+    /// Bytes of one chunk across the layers that share this storage.
+    set_bytes: usize,
+    max_chunks: usize,
+    slabs: Vec<DeviceBuf<u8>>,
+}
+
+impl KvSlabs {
+    /// Device address of chunk `chunk`'s set, allocating slabs up to it.
+    fn set_addr(&mut self, chunk: usize) -> Result<u64, String> {
+        while self.slabs.len() <= chunk / KV_SLAB_CHUNKS {
+            let first = self.slabs.len() * KV_SLAB_CHUNKS;
+            let sets = KV_SLAB_CHUNKS.min(self.max_chunks - first);
+            self.slabs.push(DeviceBuf::<u8>::alloc(sets * self.set_bytes)?);
+        }
+        let slab = self.slabs[chunk / KV_SLAB_CHUNKS].device_ptr() as u64;
+        Ok(slab + (chunk % KV_SLAB_CHUNKS * self.set_bytes) as u64)
+    }
+}
+
 /// One sparse-attention layer's chunked cache.
 pub struct SparseKvLayerCache {
     key_length: usize,
@@ -145,12 +173,9 @@ pub struct SparseKvLayerCache {
     max_chunks: usize,
     format: KvFormat,
     tokens: usize,
-    /// True when the chunk storage is owned by the shared KV/expert arena
-    /// instead of this cache.
-    external: bool,
-    k_chunks: Vec<DeviceBuf<u8>>,
-    v_chunks: Vec<DeviceBuf<u8>>,
-    idx_chunks: Vec<DeviceBuf<u8>>,
+    /// Chunk storage, and the byte offset of this layer in each chunk set.
+    /// `None` when the shared KV/expert arena owns the storage.
+    slabs: Option<(Rc<RefCell<KvSlabs>>, usize)>,
     k_addrs: Vec<u64>,
     v_addrs: Vec<u64>,
     idx_addrs: Vec<u64>,
@@ -179,15 +204,21 @@ impl SparseKvLayerCache {
         format: KvFormat,
         stream: &GpuStream,
     ) -> Result<Self, String> {
-        Self::new_with_mode(
+        let mut cache = Self::new_with_mode(
             key_length,
             value_length,
             indexer_length,
             max_tokens,
             format,
-            false,
             stream,
-        )
+        )?;
+        let slabs = KvSlabs {
+            set_bytes: cache.set_bytes(),
+            max_chunks: cache.max_chunks,
+            slabs: Vec::new(),
+        };
+        cache.slabs = Some((Rc::new(RefCell::new(slabs)), 0));
+        Ok(cache)
     }
 
     /// Construct a cache whose chunks are installed from the shared
@@ -206,7 +237,6 @@ impl SparseKvLayerCache {
             indexer_length,
             max_tokens,
             format,
-            true,
             stream,
         )
     }
@@ -217,7 +247,6 @@ impl SparseKvLayerCache {
         indexer_length: usize,
         max_tokens: usize,
         format: KvFormat,
-        external: bool,
         stream: &GpuStream,
     ) -> Result<Self, String> {
         if key_length != SPARSE_KEY_DIM
@@ -243,10 +272,7 @@ impl SparseKvLayerCache {
             max_chunks,
             format,
             tokens: 0,
-            external,
-            k_chunks: Vec::new(),
-            v_chunks: Vec::new(),
-            idx_chunks: Vec::new(),
+            slabs: None,
             k_addrs: Vec::new(),
             v_addrs: Vec::new(),
             idx_addrs: Vec::new(),
@@ -273,11 +299,7 @@ impl SparseKvLayerCache {
     }
 
     pub fn chunk_count(&self) -> usize {
-        if self.external {
-            self.k_addrs.len()
-        } else {
-            self.k_chunks.len()
-        }
+        self.k_addrs.len()
     }
 
     pub fn format(&self) -> KvFormat {
@@ -287,6 +309,22 @@ impl SparseKvLayerCache {
     /// Bytes of one chunk of rows of `width` values.
     fn chunk_bytes(&self, width: usize) -> usize {
         self.chunk_size * self.format.row_bytes(width)
+    }
+
+    /// Bytes of one chunk's keys, values and indexer keys.
+    fn set_bytes(&self) -> usize {
+        [self.key_length, self.value_length, self.indexer_length]
+            .map(|width| self.chunk_bytes(width))
+            .iter()
+            .sum()
+    }
+
+    /// Record the addresses of one chunk set starting at `base`.
+    fn push_chunk(&mut self, base: u64) {
+        let v = base + self.chunk_bytes(self.key_length) as u64;
+        self.k_addrs.push(base);
+        self.v_addrs.push(v);
+        self.idx_addrs.push(v + self.chunk_bytes(self.value_length) as u64);
     }
 
     /// Take a score workspace with at least `need` elements.  The capacity is
@@ -336,19 +374,15 @@ impl SparseKvLayerCache {
         if need_chunks <= self.chunk_count() {
             return Ok(());
         }
-        if self.external {
+        let Some((slabs, offset)) = self.slabs.clone() else {
             return Err(format!(
                 "sparse cache needs {need_chunks} shared chunks but only {} are installed",
                 self.chunk_count()
             ));
-        }
-        for _ in self.k_chunks.len()..need_chunks {
-            self.k_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.key_length))?);
-            self.v_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.value_length))?);
-            self.idx_chunks
-                .push(DeviceBuf::<u8>::alloc(self.chunk_bytes(self.indexer_length))?);
+        };
+        for chunk in self.chunk_count()..need_chunks {
+            let set = slabs.borrow_mut().set_addr(chunk)?;
+            self.push_chunk(set + offset as u64);
         }
 
         self.refresh_tables(stream)
@@ -358,18 +392,10 @@ impl SparseKvLayerCache {
         let mut k_host = vec![0u64; self.max_chunks];
         let mut v_host = vec![0u64; self.max_chunks];
         let mut idx_host = vec![0u64; self.max_chunks];
-        if self.external {
-            for i in 0..self.k_addrs.len() {
-                k_host[i] = self.k_addrs[i];
-                v_host[i] = self.v_addrs[i];
-                idx_host[i] = self.idx_addrs[i];
-            }
-        } else {
-            for i in 0..self.k_chunks.len() {
-                k_host[i] = self.k_chunks[i].device_ptr() as u64;
-                v_host[i] = self.v_chunks[i].device_ptr() as u64;
-                idx_host[i] = self.idx_chunks[i].device_ptr() as u64;
-            }
+        for i in 0..self.k_addrs.len() {
+            k_host[i] = self.k_addrs[i];
+            v_host[i] = self.v_addrs[i];
+            idx_host[i] = self.idx_addrs[i];
         }
         // Wait for the previous refresh before overwriting the pinned staging.
         self.table_upload = None;
@@ -413,7 +439,7 @@ impl SparseKvLayerCache {
         idx_addr: u64,
         stream: &GpuStream,
     ) -> Result<(), String> {
-        if !self.external {
+        if self.slabs.is_some() {
             return Err("install_chunk requires a shared KV cache".into());
         }
         if chunk != self.k_addrs.len() {
@@ -567,7 +593,7 @@ impl SparseKvLayerCache {
         if let Some(r) = self.idx_reuse.as_mut() {
             r.full_pos = None;
         }
-        if self.external {
+        if self.slabs.is_none() {
             return Err("keep_sink_and_last is not supported for shared KV chunks".into());
         }
         if total_keep > self.tokens {
@@ -592,9 +618,9 @@ impl SparseKvLayerCache {
         let first = self.tokens - tail;
         let (cs, format) = (self.chunk_size, self.format);
         for (chunks, width) in [
-            (&mut self.k_chunks, self.key_length),
-            (&mut self.v_chunks, self.value_length),
-            (&mut self.idx_chunks, self.indexer_length),
+            (&self.k_addrs, self.key_length),
+            (&self.v_addrs, self.value_length),
+            (&self.idx_addrs, self.indexer_length),
         ] {
             for (base, stride) in row_parts(format, cs, width) {
                 move_rows(chunks, base, stride, cs, first, sink, tail, stream)?;
@@ -608,7 +634,6 @@ impl SparseKvLayerCache {
     /// bytes.  This is intended for checks, not the hot path.
     fn read_row(
         &self,
-        chunks: &[DeviceBuf<u8>],
         addrs: &[u64],
         width: usize,
         token: usize,
@@ -622,12 +647,10 @@ impl SparseKvLayerCache {
         }
         let chunk = token / self.chunk_size;
         let off = token - chunk * self.chunk_size;
-        let base = if self.external {
-            addrs.get(chunk).copied()
-        } else {
-            chunks.get(chunk).map(|c| c.device_ptr() as u64)
-        }
-        .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
+        let base = addrs
+            .get(chunk)
+            .copied()
+            .ok_or_else(|| format!("sparse cache chunk {chunk} is missing"))?;
         let mut out = vec![0u8; self.format.row_bytes(width)];
         let mut done = 0;
         for (part, stride) in row_parts(self.format, self.chunk_size, width) {
@@ -661,15 +684,15 @@ impl SparseKvLayerCache {
     }
 
     pub fn read_k_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.k_chunks, &self.k_addrs, self.key_length, token, stream)
+        self.read_row(&self.k_addrs, self.key_length, token, stream)
     }
 
     pub fn read_v_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.v_chunks, &self.v_addrs, self.value_length, token, stream)
+        self.read_row(&self.v_addrs, self.value_length, token, stream)
     }
 
     pub fn read_idx_raw(&self, token: usize, stream: &GpuStream) -> Result<Vec<u8>, String> {
-        self.read_row(&self.idx_chunks, &self.idx_addrs, self.indexer_length, token, stream)
+        self.read_row(&self.idx_addrs, self.indexer_length, token, stream)
     }
 
     pub fn read_k(&self, token: usize, stream: &GpuStream) -> Result<Vec<f32>, String> {
@@ -698,7 +721,7 @@ fn row_parts(format: KvFormat, chunk_size: usize, width: usize) -> Vec<(usize, u
 /// chunk list, through a temporary buffer.
 #[allow(clippy::too_many_arguments)]
 fn move_rows(
-    chunks: &mut [DeviceBuf<u8>],
+    chunks: &[u64],
     base: usize,
     stride: usize,
     chunk_size: usize,
@@ -722,21 +745,17 @@ fn move_rows(
         })
     };
     for (chunk, byte, row, rows) in runs(from) {
-        gpu::memcpy_d2d(
-            &mut tmp,
-            row * stride,
-            &chunks[chunk],
-            byte,
+        gpu::memcpy_d2d_async(
+            tmp.device_ptr_mut().wrapping_byte_add(row * stride),
+            (chunks[chunk] + byte as u64) as *const std::ffi::c_void,
             rows * stride,
             Some(stream),
         )?;
     }
     for (chunk, byte, row, rows) in runs(to) {
-        gpu::memcpy_d2d(
-            &mut chunks[chunk],
-            byte,
-            &tmp,
-            row * stride,
+        gpu::memcpy_d2d_async(
+            (chunks[chunk] + byte as u64) as *mut std::ffi::c_void,
+            tmp.device_ptr().wrapping_byte_add(row * stride),
             rows * stride,
             Some(stream),
         )?;
@@ -795,29 +814,33 @@ impl SparseKvCache {
         stream: &GpuStream,
     ) -> Result<Self, String> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
+        // One storage for all layers, so that a slab is large.
+        let mut slabs = None;
+        let mut offset = 0;
         for il in 0..cfg.n_layer {
             if cfg.is_gdp(il) {
                 layers.push(None);
             } else {
-                let cache = if external {
-                    SparseKvLayerCache::new_external(
-                        cfg.key_length,
-                        cfg.value_length,
-                        cfg.indexer_head_size,
-                        max_tokens,
-                        format,
-                        stream,
-                    )?
-                } else {
-                    SparseKvLayerCache::new(
-                        cfg.key_length,
-                        cfg.value_length,
-                        cfg.indexer_head_size,
-                        max_tokens,
-                        format,
-                        stream,
-                    )?
-                };
+                let mut cache = SparseKvLayerCache::new_external(
+                    cfg.key_length,
+                    cfg.value_length,
+                    cfg.indexer_head_size,
+                    max_tokens,
+                    format,
+                    stream,
+                )?;
+                if !external {
+                    let shared = slabs.get_or_insert_with(|| {
+                        let sparse = (0..cfg.n_layer).filter(|&il| !cfg.is_gdp(il)).count();
+                        Rc::new(RefCell::new(KvSlabs {
+                            set_bytes: sparse * cache.set_bytes(),
+                            max_chunks: cache.max_chunks,
+                            slabs: Vec::new(),
+                        }))
+                    });
+                    cache.slabs = Some((shared.clone(), offset));
+                    offset += cache.set_bytes();
+                }
                 layers.push(Some(cache));
             }
         }
