@@ -60,6 +60,9 @@ pub struct ServeArgs {
     pub dflash_model: Option<PathBuf>,
     /// DFlash draft width 1..=15, 0 for no drafting, or `None` to choose per round.
     pub dflash_draft: Option<usize>,
+    pub prompt_cache: bool,
+    pub prompt_cache_checkpoints: usize,
+    pub prompt_cache_interval: usize,
 }
 
 impl Default for ServeArgs {
@@ -106,6 +109,9 @@ impl Default for ServeArgs {
             mtp_suffix: true,
             dflash_model: None,
             dflash_draft: None,
+            prompt_cache: true,
+            prompt_cache_checkpoints: 4,
+            prompt_cache_interval: 16384,
         }
     }
 }
@@ -166,7 +172,14 @@ pub fn usage() -> String {
        --dflash-auto               Choose the single-line draft width per round (default)\n\
        --dflash-draft <0..15|auto> Fixed DFlash width; 0 disables drafting\n\
        When both draft models are given, the measured faster one (MTP) is used by default;\n\
-       pass only --dflash-model to run DFlash."
+       pass only --dflash-model to run DFlash.\n\
+     \n\
+     Prompt cache options:\n\
+       --prompt-cache / --no-prompt-cache\n\
+                                   Keep prompt state between requests (default: on).\n\
+                                   MTP/DFlash drafting disables it because drafter state is not cached.\n\
+       --prompt-cache-checkpoints <N>  GDP checkpoints kept per conversation (default: 4)\n\
+       --prompt-cache-interval <N>     Tokens between GDP checkpoints (default: 16384)"
         .into()
 }
 
@@ -359,12 +372,32 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     ),
                 };
             }
+            "--prompt-cache" => cfg.prompt_cache = true,
+            "--no-prompt-cache" => cfg.prompt_cache = false,
+            "--prompt-cache-checkpoints" => {
+                let raw = next(&mut i, arg)?;
+                cfg.prompt_cache_checkpoints = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prompt-cache-checkpoints: {raw}"))?;
+            }
+            "--prompt-cache-interval" => {
+                let raw = next(&mut i, arg)?;
+                cfg.prompt_cache_interval = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prompt-cache-interval: {raw}"))?;
+            }
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
     }
 
     cfg.sampling.validate()?;
+    if cfg.prompt_cache_checkpoints == 0 {
+        return Err("--prompt-cache-checkpoints must be >= 1".into());
+    }
+    if cfg.prompt_cache_interval == 0 {
+        return Err("--prompt-cache-interval must be >= 1".into());
+    }
     if !cfg.fake && cfg.model.is_none() {
         return Err("provide `--model <path.gguf>` or `--fake`".into());
     }
@@ -403,6 +436,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 SpecConfig, AUTO_SPEC_WIDTH, MAX_SPEC_WIDTH, PREFER_DFLASH_WHEN_BOTH,
             };
             use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
+            use crate::server::nano_prompt_cache::PromptCacheConfig;
             use crate::warehouse::ReplacePolicy;
 
             let replace = ReplacePolicy::parse(&cfg.replace)
@@ -435,6 +469,11 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                     suffix: cfg.mtp_suffix,
                     ..Default::default()
                 }
+            };
+            let prompt_cache = PromptCacheConfig {
+                enabled: cfg.prompt_cache,
+                checkpoint_interval: cfg.prompt_cache_interval,
+                max_checkpoints: cfg.prompt_cache_checkpoints,
             };
             let nano_cfg = NanoBackendConfig {
                 model_path: cfg.model.clone().expect("validated above"),
@@ -482,6 +521,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 mtp_cpu_share: cfg.mtp_cpu_share,
                 default_sampling: cfg.sampling,
                 default_reasoning_effort: cfg.reasoning_effort,
+                prompt_cache,
             };
             ServerEngine::spawn_with(move || {
                 let backend = NanoChatBackend::load(&nano_cfg)?;

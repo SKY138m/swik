@@ -20,7 +20,7 @@ use crate::server::parser::{
 };
 use crate::server::template::{
     render_nano_chat, ChatMessage, ChatPrompt, ReasoningEffort, RenderOptions, ResponseFormat,
-    ToolChoice, ToolDefinition,
+    Role, ToolChoice, ToolDefinition,
 };
 
 /// Static metadata describing the loaded model served by a [`ChatBackend`].
@@ -56,6 +56,10 @@ pub struct BackendRequest {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub ignore_eos: bool,
+    /// Number of leading prompt tokens that end the stable system section
+    /// (the system message and the tools/settings that follow it).  A prompt
+    /// cache may keep a checkpoint there so another conversation can reuse it.
+    pub system_prompt_tokens: Option<usize>,
 }
 
 /// Execution metrics returned by [`ChatBackend::generate`].
@@ -498,6 +502,34 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
+/// Token count of the stable system prefix of the rendered prompt, if the
+/// conversation starts with one or more system messages.
+///
+/// Rendering only those first messages also emits the tools and model
+/// settings that the template places before the first user message, so the
+/// result is an exact prefix of the full prompt.  The token prefix is checked
+/// before it is offered to the backend.
+fn leading_system_anchor(
+    backend: &mut dyn ChatBackend,
+    messages: &[ChatMessage],
+    opts: &RenderOptions,
+    prompt_tokens: &[usize],
+) -> Option<usize> {
+    let system_messages = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
+    if system_messages == 0 {
+        return None;
+    }
+    let rendered = render_nano_chat(&messages[..system_messages], opts).ok()?;
+    let tokens = backend.tokenize(&rendered, true).ok()?;
+    if tokens.is_empty() || tokens.len() > prompt_tokens.len() {
+        return None;
+    }
+    (prompt_tokens[..tokens.len()] == tokens[..]).then_some(tokens.len())
+}
+
 fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob) {
     if job.cancel.load(Ordering::Relaxed) {
         let _ = job.tx.send(GenerationEvent::Done(GenerationSummary {
@@ -554,11 +586,14 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
     let room = info.context_length - prompt_tokens.len();
     let max_tokens = job.req.max_tokens.unwrap_or(room).min(room);
 
+    let system_prompt_tokens =
+        leading_system_anchor(backend, &job.req.messages, &render_opts, &prompt_tokens);
     let backend_req = BackendRequest {
         prompt_tokens,
         max_tokens,
         sampling: job.req.sampling,
         ignore_eos: false,
+        system_prompt_tokens,
     };
 
     let call_prefix = job
@@ -681,4 +716,44 @@ fn run_one_job(backend: &mut dyn ChatBackend, info: &ModelInfo, job: &QueuedJob)
         usage,
         timings,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::fake::FakeChatBackend;
+    use crate::server::template::{ChatMessage, RenderOptions, ToolChoice};
+
+    #[test]
+    fn system_anchor_is_a_prefix_of_the_rendered_prompt() {
+        let mut backend = FakeChatBackend::demo("anchor-test", 8192);
+        let opts = RenderOptions {
+            reasoning_effort: ReasoningEffort::High,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            response_format: None,
+            include_bos: false,
+        };
+        let messages = vec![
+            ChatMessage::system("You are a careful coding assistant."),
+            ChatMessage::user("Explain the cache."),
+        ];
+        let full = render_nano_chat(&messages, &opts).unwrap();
+        let tokens = backend.tokenize(&full, true).unwrap();
+        let anchor = leading_system_anchor(&mut backend, &messages, &opts, &tokens)
+            .expect("leading system message yields an anchor");
+        let prefix = render_nano_chat(&messages[..1], &opts).unwrap();
+        let prefix_tokens = backend.tokenize(&prefix, true).unwrap();
+        assert_eq!(anchor, prefix_tokens.len());
+        assert_eq!(&tokens[..anchor], &prefix_tokens[..]);
+        assert!(anchor < tokens.len());
+
+        let user_only = vec![ChatMessage::user("No system message.")];
+        let rendered = render_nano_chat(&user_only, &opts).unwrap();
+        let tokens = backend.tokenize(&rendered, true).unwrap();
+        assert_eq!(
+            leading_system_anchor(&mut backend, &user_only, &opts, &tokens),
+            None
+        );
+    }
 }

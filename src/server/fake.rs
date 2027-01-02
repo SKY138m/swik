@@ -485,6 +485,7 @@ mod tests {
                     max_tokens: 12,
                     sampling: SamplingParams::greedy(),
                     ignore_eos: false,
+                    system_prompt_tokens: None,
                 },
                 &cancel,
                 &mut |_tid, bytes| {

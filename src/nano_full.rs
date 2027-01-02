@@ -503,6 +503,30 @@ impl NanoFullModel {
         Ok(())
     }
 
+    /// Clear the sequence state while keeping the allocated GDP and KV buffers.
+    /// The prompt cache uses this instead of [`Self::reset_state`] so starting a
+    /// new conversation does not hold two state copies in VRAM at once.
+    pub fn reset_cache_state(&mut self, stream: &GpuStream) -> Result<(), String> {
+        if self.kv_shared {
+            return self.reset_state(stream);
+        }
+        self.moe.wait_promotions()?;
+        if self.moe.warehouse.config().slot_rebalance {
+            self.moe
+                .warehouse
+                .sync_copies(stream, "pre-restore GPU sync failed")?;
+            self.moe.restore_slot_rebalance()?;
+        }
+        stream.sync()?;
+        self.state.kv.truncate(0)?;
+        self.state.pos = 0;
+        for layer in self.state.gdp.iter_mut().flatten() {
+            layer.zero(stream)?;
+        }
+        stream.sync()?;
+        Ok(())
+    }
+
     /// Capture the per-layer MoE expert graphs on demand.  They are off by
     /// default because the unprofiled A/B on this PC was slightly slower than
     /// direct launches; the results are recorded in the Task 17 README.
