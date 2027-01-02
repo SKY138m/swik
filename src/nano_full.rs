@@ -537,7 +537,7 @@ impl NanoFullModel {
     /// `end_tokens` is backed by the shared KV/expert arena.  A new chunk
     /// evicts the lowest-score expert chunk (or uses a free chunk) before the
     /// next token's kernels run.
-    fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
+    pub(crate) fn ensure_kv_shared(&mut self, end_tokens: usize, stream: &GpuStream) -> Result<(), String> {
         if !self.kv_shared {
             return Ok(());
         }

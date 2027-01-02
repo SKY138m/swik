@@ -35,6 +35,8 @@ pub mod nano_profile;
 #[cfg(feature = "hip")]
 pub mod nano_sparse;
 #[cfg(feature = "hip")]
+mod nano_state;
+#[cfg(feature = "hip")]
 pub mod nano_spec;
 pub mod file_copy;
 #[cfg(feature = "hip")]

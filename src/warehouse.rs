@@ -2480,6 +2480,62 @@ impl ExpertWarehouse {
         self.deferred_observe = None;
     }
 
+    /// Identifies the model file and its expert layout.
+    pub fn model_fingerprint(&self) -> &str {
+        &self.model_fingerprint
+    }
+
+    /// The counters that placement and replacement decide from, bit for bit.
+    pub fn export_usage(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [self.states.len() as u64, self.token_clock, self.clock] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (i, st) in self.states.iter().enumerate() {
+            for v in [
+                st.use_count,
+                st.decode_count,
+                st.miss_count,
+                st.last_use,
+                st.fast.to_bits(),
+                st.slow.to_bits(),
+                self.prior_fast[i].to_bits(),
+                self.prior_slow[i].to_bits(),
+            ] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Replace the usage counters with ones from [`Self::export_usage`].
+    pub fn import_usage(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let words: Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            .collect();
+        let n = self.states.len();
+        if bytes.len() % 8 != 0 || words.len() != 3 + 8 * n || words[0] != n as u64 {
+            return Err(format!("expert usage does not fit {n} experts"));
+        }
+        self.token_clock = words[1];
+        self.clock = words[2];
+        for (i, w) in words[3..].chunks_exact(8).enumerate() {
+            let st = &mut self.states[i];
+            st.use_count = w[0];
+            st.decode_count = w[1];
+            st.miss_count = w[2];
+            st.last_use = w[3];
+            st.fast = f64::from_bits(w[4]);
+            st.slow = f64::from_bits(w[5]);
+            self.prior_fast[i] = f64::from_bits(w[6]);
+            self.prior_slow[i] = f64::from_bits(w[7]);
+        }
+        self.ram_victim_both.clear();
+        self.ram_victim_only.clear();
+        Ok(())
+    }
+
     pub fn usage_snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {
             token_clock: self.token_clock,
