@@ -1092,6 +1092,158 @@ __global__ void __launch_bounds__(256) nano_sparse_indexer_scores_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Candidate reuse (SWIK_IDX_REUSE): one decode query scores only a list of
+// cells.  Candidate j is `list[j]` for j < m and cell `first_new + j - m`
+// after it, so the cells written since the last full scan need no list
+// entries.  Each cell's score is computed exactly as in
+// nano_sparse_indexer_scores_kernel, so a candidate gets the same bits as in a
+// full scan; only the set of scored cells differs.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t nsp_candidate(
+    const uint32_t* __restrict__ list, int32_t m, int32_t first_new, int32_t j
+) {
+    return j < m ? list[j] : static_cast<uint32_t>(first_new + (j - m));
+}
+
+template <bool kFp8>
+__global__ void __launch_bounds__(256) nano_sparse_indexer_scores_list_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ weights,
+    const uint64_t* __restrict__ idx_table,
+    const uint32_t* __restrict__ list,
+    int32_t m,
+    int32_t first_new,
+    int32_t n_cand,
+    float* __restrict__ scores,
+    int32_t chunk_shift,
+    int32_t rounds,
+    float weight_scale
+) {
+    __shared__ float s_q[kIndexerHeads * kIdxDim];
+    __shared__ float s_w[kIndexerHeads];
+
+    const int32_t tid = threadIdx.x;
+    for (int32_t i = tid * 4; i < kIndexerHeads * kIdxDim; i += kScanBlock * 4) {
+        *reinterpret_cast<nsp_f4*>(s_q + i) = nsp_load<nsp_f4>(nsp_addr(q + i));
+    }
+    if (tid < kIndexerHeads) {
+        s_w[tid] = weights[tid] * weight_scale;
+    }
+    lds_barrier();
+
+    using Rows = KvRows<kFp8, kIdxDim>;
+    const int32_t wave = tid >> 5;
+    const int32_t quad = (tid & 31) >> 2;
+    const int32_t part = tid & 3;
+    const int32_t start = blockIdx.x * rounds * kScanKeys;
+    const uint32_t mask = (1u << chunk_shift) - 1u;
+
+    for (int32_t r = 0; r < rounds; ++r) {
+        const int32_t base = start + r * kScanKeys + wave * 32;
+        if (base >= n_cand) {
+            break;
+        }
+        nsp_h8 key[kScanRows][4];
+#pragma unroll
+        for (int32_t u = 0; u < kScanRows; ++u) {
+            const int32_t j = min(base + quad + 8 * u, n_cand - 1);
+            const uint32_t cell = nsp_candidate(list, m, first_new, j);
+            const uint64_t chunk = idx_table[cell >> chunk_shift];
+            const uint32_t off = cell & mask;
+            const uint64_t addr = chunk + static_cast<uint64_t>(off) * Rows::kBytes + part * (Rows::kBytes / 16);
+            if constexpr (kFp8) {
+                const float scale = nsp_fp8_scale(nsp_load<uint8_t>(Rows::exponents(chunk, off, chunk_shift)));
+#pragma unroll
+                for (int32_t jj = 0; jj < 4; ++jj) {
+                    key[u][jj] = nsp_fp8_decode(nsp_load<nsp_u2>(addr + jj * 32), scale);
+                }
+            } else {
+#pragma unroll
+                for (int32_t jj = 0; jj < 4; ++jj) {
+                    key[u][jj] = nsp_load<nsp_h8>(addr + jj * 64);
+                }
+            }
+        }
+
+        float score[kScanRows] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma nounroll
+        for (int32_t h = 0; h < kIndexerHeads; ++h) {
+            const float* qh = s_q + h * kIdxDim + part * 8;
+            nsp_f4 qv[4][2];
+#pragma unroll
+            for (int32_t jj = 0; jj < 4; ++jj) {
+                qv[jj][0] = *reinterpret_cast<const nsp_f4*>(qh + 32 * jj);
+                qv[jj][1] = *reinterpret_cast<const nsp_f4*>(qh + 32 * jj + 4);
+            }
+            const float w = s_w[h];
+#pragma unroll
+            for (int32_t u = 0; u < kScanRows; ++u) {
+                float p[8];
+#pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    const int32_t v = i >> 2;
+                    const int32_t e = i & 3;
+                    float s = qv[1][v][e] * static_cast<float>(key[u][1][i]);
+                    s = fmaf(qv[0][v][e], static_cast<float>(key[u][0][i]), s);
+                    s = fmaf(qv[2][v][e], static_cast<float>(key[u][2][i]), s);
+                    p[i] = fmaf(qv[3][v][e], static_cast<float>(key[u][3][i]), s);
+                }
+                score[u] = fmaf(fmaxf(nsp_quad_sum(p), 0.0f), w, score[u]);
+            }
+        }
+        // Lane p of a quad writes the quad's p-th candidate.
+        const int32_t j = base + part * 8 + quad;
+        const float mine = part == 0 ? score[0]
+                         : part == 1 ? score[1]
+                         : part == 2 ? score[2] : score[3];
+        if (j < n_cand) {
+            scores[j] = mine;
+        }
+    }
+}
+
+// Turn the candidate positions chosen by a top-k into cells, in place.
+__global__ void __launch_bounds__(256) nano_sparse_candidates_to_cells_kernel(
+    uint32_t* __restrict__ selected,
+    const uint32_t* __restrict__ list,
+    int32_t m,
+    int32_t first_new,
+    int32_t k
+) {
+    const int32_t i = blockIdx.x * 256 + threadIdx.x;
+    if (i < k) {
+        selected[i] = nsp_candidate(list, m, first_new, static_cast<int32_t>(selected[i]));
+    }
+}
+
+// Diagnostic: add to *count the cells of `a` that are also in `b`.  Both hold
+// k ascending cells.
+__global__ void __launch_bounds__(256) nano_sparse_count_common_kernel(
+    const uint32_t* __restrict__ a,
+    const uint32_t* __restrict__ b,
+    int32_t k,
+    uint32_t* __restrict__ count
+) {
+    const int32_t i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const uint32_t x = a[i];
+    int32_t lo = 0, hi = k;
+    while (lo < hi) {
+        const int32_t mid = (lo + hi) >> 1;
+        if (b[mid] < x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < k && b[lo] == x) {
+        atomicAdd(count, 1u);
+    }
+}
+
 __global__ void __launch_bounds__(32) nano_sparse_zero_counts_kernel(
     uint32_t* __restrict__ counts,
     int32_t n
@@ -2398,6 +2550,74 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
         static_cast<hipStream_t>(stream),
         q, weights, idx_table, scores,
         queries, score_stride, n_total, shift, rounds, weight_scale
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_sparse_indexer_scores_list_f32(
+    const float* q,
+    const float* weights,
+    const uint64_t* idx_table,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t n_cand,
+    float* scores,
+    int32_t chunk_size,
+    int32_t kv_fp8,
+    float weight_scale,
+    void* stream
+) {
+    const int32_t shift = chunk_shift_of(chunk_size);
+    if (n_cand <= 0 || m < 0 || m > n_cand || first_new < 0 || shift < 0 ||
+        (m > 0 && list == nullptr)) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const int32_t steps = (n_cand + kScanKeys - 1) / kScanKeys;
+    const int32_t rounds = steps < 112 ? 1 : (steps + 111) / 112;
+    hipLaunchKernelGGL(
+        kv_fp8 != 0 ? nano_sparse_indexer_scores_list_kernel<true>
+                    : nano_sparse_indexer_scores_list_kernel<false>,
+        dim3((steps + rounds - 1) / rounds), dim3(kScanBlock), 0,
+        static_cast<hipStream_t>(stream),
+        q, weights, idx_table, list, m, first_new, n_cand, scores, shift, rounds, weight_scale
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_sparse_candidates_to_cells_u32(
+    uint32_t* selected,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t k,
+    void* stream
+) {
+    if (k <= 0 || m < 0 || first_new < 0 || (m > 0 && list == nullptr)) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_sparse_candidates_to_cells_kernel,
+        dim3((k + 255) / 256), dim3(256), 0, static_cast<hipStream_t>(stream),
+        selected, list, m, first_new, k
+    );
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t my_hip_nano_sparse_count_common_u32(
+    const uint32_t* a,
+    const uint32_t* b,
+    int32_t k,
+    uint32_t* count,
+    void* stream
+) {
+    if (k <= 0) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        nano_sparse_count_common_kernel,
+        dim3((k + 255) / 256), dim3(256), 0, static_cast<hipStream_t>(stream),
+        a, b, k, count
     );
     return static_cast<int32_t>(hipGetLastError());
 }

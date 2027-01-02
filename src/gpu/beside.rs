@@ -177,6 +177,18 @@ impl HostMail {
         }
     }
 
+    /// For readers on another thread: the host address of the flag, the value
+    /// the letter started last sets it to, and the host address of the
+    /// contents.  None when the letter goes through a staging copy, which only
+    /// [`Self::wait`] can complete.
+    pub fn letter(&self) -> Option<(*const u32, u32, *const u8)> {
+        if self.staged.is_some() {
+            return None;
+        }
+        let base = self.buf.as_ptr();
+        Some((base as *const u32, self.sent, unsafe { base.add(MAIL_HEADER) }))
+    }
+
     /// `n` values from byte `at`, after [`Self::wait`].
     pub fn values<T: super::GpuScalar>(&self, at: usize, n: usize) -> &[T] {
         let size = std::mem::size_of::<T>();

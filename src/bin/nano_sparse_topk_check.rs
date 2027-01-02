@@ -217,6 +217,39 @@ fn main() -> R<()> {
         failed,
         if failed == 0 { " -> PASS" } else { " -> FAIL" }
     );
+
+    // SWIK_IDX_REUSE keeps the 8192 best cells of a full scan.  Compare the
+    // multi-block kernel at that k with a host sort: larger scores first, the
+    // lower cell first among equal scores, the chosen cells ascending.
+    for &n in &[20_000usize, 262_000] {
+        for (pi, pattern) in PATTERNS.iter().enumerate() {
+            const BIG_K: usize = 8192;
+            let scores = make_scores(n, pattern, 0x51ed_270b ^ n as u64 ^ ((pi as u64) << 44));
+            let dev_scores = DeviceBuf::from_slice(&scores, Some(&stream))?;
+            let mut out = DeviceBuf::from_slice(&vec![0xDEAD_BEEFu32; BIG_K], Some(&stream))?;
+            gpu::nano_sparse_topk_multi_f32(&dev_scores, None, n, &mut out, 1, n, BIG_K, Some(&stream))?;
+            let got = out.to_vec(Some(&stream))?;
+            // The kernels order by the float's sortable bits, so -0.0 < 0.0.
+            let key = |v: f32| {
+                let b = v.to_bits();
+                if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
+            };
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| key(scores[b]).cmp(&key(scores[a])).then(a.cmp(&b)));
+            let mut want: Vec<u32> = order[..BIG_K].iter().map(|&i| i as u32).collect();
+            want.sort_unstable();
+            let label = format!("k={BIG_K} n={n:>6} {pattern:>10}");
+            match got.iter().zip(&want).position(|(a, b)| a != b) {
+                None => println!("{label}: MATCH host sort"),
+                Some(at) => {
+                    println!("{label}: MISMATCH at {at} (gpu={} host={})", got[at], want[at]);
+                    failed += 1;
+                }
+            }
+            cases += 1;
+        }
+    }
+    println!("summary with k=8192: {cases} cases, {failed} mismatches");
     if failed != 0 {
         return Err(format!("{failed} of {cases} top-k cases differed"));
     }

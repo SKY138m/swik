@@ -43,6 +43,90 @@ fn verify_multi_topk() -> bool {
     })
 }
 
+/// `SWIK_IDX_REUSE=N,M`: one-token decode scans all indexer keys only every
+/// N tokens.  That scan also keeps its M best cells; the tokens between score
+/// only those cells and the ones written since, and pick the top-k among
+/// them.  The attention output can differ from the full scan.  Off by
+/// default.  `SWIK_IDX_REUSE_DIAG=1` also runs the full scan on those tokens
+/// and records how many of its cells the reduced selection kept.
+#[derive(Clone, Copy)]
+struct IdxReuseConfig {
+    every: usize,
+    keep: usize,
+    diag: bool,
+}
+
+fn idx_reuse_config() -> Option<IdxReuseConfig> {
+    static CFG: std::sync::OnceLock<Option<IdxReuseConfig>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let raw = std::env::var("SWIK_IDX_REUSE").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let parsed = raw
+            .split_once(',')
+            .and_then(|(n, m)| Some((n.trim().parse::<usize>().ok()?, m.trim().parse::<usize>().ok()?)));
+        let Some((every, keep)) = parsed.filter(|&(n, m)| n >= 2 && m.is_power_of_two()) else {
+            panic!("SWIK_IDX_REUSE={raw}: expected N,M with N >= 2 and M a power of two");
+        };
+        let diag = std::env::var("SWIK_IDX_REUSE_DIAG").is_ok_and(|v| !v.is_empty() && v != "0");
+        eprintln!("[idx-reuse] full scan every {every} tokens, keep {keep} cells, diag {diag}");
+        Some(IdxReuseConfig { every, keep, diag })
+    })
+}
+
+/// Candidate-reuse state of one layer cache.
+struct IdxReuse {
+    /// The `keep` best cells of the last full scan, ascending.
+    list: DeviceBuf<u32>,
+    /// Cache length at that scan; `None` until a scan fills `list`.
+    full_pos: Option<usize>,
+    scores: DeviceBuf<f32>,
+    /// Diagnostic only: the full scan's selection and the common count.
+    exact: Option<DeviceBuf<u32>>,
+    common: Option<DeviceBuf<u32>>,
+    /// Value of `common` after the previous check; the device count only grows.
+    common_seen: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RecallStats {
+    full: u64,
+    reused: u64,
+    checked: u64,
+    sum: f64,
+    min: f64,
+}
+
+fn recall_stats() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, RecallStats>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<usize, RecallStats>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Print the `SWIK_IDX_REUSE` counts and, with the diagnostic, the recall of
+/// the full-scan selection per layer.  Prints nothing when reuse is off.
+pub fn idx_reuse_report() {
+    if idx_reuse_config().is_none() {
+        return;
+    }
+    let stats = recall_stats();
+    let (mut sum, mut n, mut min) = (0.0f64, 0u64, f64::INFINITY);
+    for (layer, s) in stats.iter() {
+        let mean = if s.checked > 0 { s.sum / s.checked as f64 } else { f64::NAN };
+        let lmin = if s.checked > 0 { s.min } else { f64::NAN };
+        eprintln!(
+            "[idx-reuse] layer {layer}: full scans {} reused {} checked {} recall mean {mean:.4} min {lmin:.4}",
+            s.full, s.reused, s.checked
+        );
+        if s.checked > 0 {
+            sum += s.sum;
+            n += s.checked;
+            min = min.min(s.min);
+        }
+    }
+    if n > 0 {
+        eprintln!("[idx-reuse] all layers: checked {n} recall mean {:.4} min {min:.4}", sum / n as f64);
+    }
+}
+
 struct SparseVerifyIdx {
     /// Two halves used in turn.
     pinned: HostPinnedBuf,
@@ -82,6 +166,8 @@ pub struct SparseKvLayerCache {
     /// Lazily-allocated pinned + device buffers for multi-token verify (`t = 2..=16`)
     /// so `forward_all` never allocates or syncs per layer.
     verify_idx: Option<SparseVerifyIdx>,
+    /// `SWIK_IDX_REUSE` state; `None` while reuse is off.
+    idx_reuse: Option<IdxReuse>,
 }
 
 impl SparseKvLayerCache {
@@ -170,6 +256,7 @@ impl SparseKvLayerCache {
             indexer_scores: None,
             table_upload: None,
             verify_idx: None,
+            idx_reuse: None,
         })
     }
 
@@ -449,6 +536,13 @@ impl SparseKvLayerCache {
                 self.tokens
             ));
         }
+        // Rows from `tokens` on will be rewritten; the kept cells must stay
+        // below the length.
+        if let Some(r) = self.idx_reuse.as_mut() {
+            if r.full_pos.is_some_and(|p| p > tokens) {
+                r.full_pos = None;
+            }
+        }
         self.tokens = tokens;
         Ok(())
     }
@@ -470,6 +564,9 @@ impl SparseKvLayerCache {
         total_keep: usize,
         stream: &GpuStream,
     ) -> Result<(), String> {
+        if let Some(r) = self.idx_reuse.as_mut() {
+            r.full_pos = None;
+        }
         if self.external {
             return Err("keep_sink_and_last is not supported for shared KV chunks".into());
         }
@@ -1212,6 +1309,41 @@ impl NanoSparseModel {
 
         let indexer_active = n_total > top_k;
         let compute_indexer = indexer_active || force_indexer;
+        // SWIK_IDX_REUSE on one-token decode.  `reuse_from` is the cache length
+        // of the full scan whose kept cells this token rescores; `None` runs a
+        // full scan, which also refills the kept cells.
+        if let Some(c) = idx_reuse_config().filter(|c| t == 1 && indexer_active && c.keep <= top_k) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[idx-reuse] inactive: keep {} is not above top-k {top_k}", c.keep);
+            }
+        }
+        let reuse_cfg = idx_reuse_config().filter(|c| {
+            t == 1
+                && indexer_active
+                && !force_indexer
+                && c.keep > top_k
+                && n_total >= MULTI_TOPK_MIN_CELLS.max(2 * c.keep)
+        });
+        let mut reuse_state = match reuse_cfg {
+            Some(c) => Some(match cache.idx_reuse.take() {
+                Some(r) => r,
+                None => IdxReuse {
+                    list: DeviceBuf::<u32>::alloc(c.keep)?,
+                    full_pos: None,
+                    scores: DeviceBuf::<f32>::alloc(c.keep + c.every)?,
+                    exact: None,
+                    common: None,
+                    common_seen: 0,
+                },
+            }),
+            None => None,
+        };
+        let reuse_from = match (reuse_cfg, reuse_state.as_ref()) {
+            (Some(c), Some(r)) => r.full_pos.filter(|&p| p < n_total && n_total - p < c.every),
+            _ => None,
+        };
+        let run_full_scan = reuse_from.is_none() || reuse_cfg.is_some_and(|c| c.diag);
         // Up to top_k tokens every row attends to all its cells, and the
         // attention kernel needs no list for that.
         let listed = compute_indexer;
@@ -1255,22 +1387,42 @@ impl NanoSparseModel {
             )?;
             let mut iw = DeviceBuf::<f32>::alloc(t * idx_heads)?;
             gpu::matmul_f32(x, &l.idx_proj, &mut iw, t, idx_heads, e, Some(stream))?;
-            gpu::nano_sparse_indexer_scores_f32(
-                &iq,
-                &iw,
-                cache.idx_table(),
-                scores
-                    .as_mut()
-                    .ok_or("sparse indexer score workspace is missing")?,
-                t,
-                n_total,
-                n_total,
-                cache.chunk_size(),
-                cache.format(),
-                self.indexer_scale,
-                Some(stream),
-            )?;
-            if t == 1 && !force_indexer {
+            if run_full_scan {
+                gpu::nano_sparse_indexer_scores_f32(
+                    &iq,
+                    &iw,
+                    cache.idx_table(),
+                    scores
+                        .as_mut()
+                        .ok_or("sparse indexer score workspace is missing")?,
+                    t,
+                    n_total,
+                    n_total,
+                    cache.chunk_size(),
+                    cache.format(),
+                    self.indexer_scale,
+                    Some(stream),
+                )?;
+            }
+            if let (Some(from), Some(r)) = (reuse_from, reuse_state.as_mut()) {
+                let m = r.list.len();
+                gpu::nano_sparse_indexer_scores_list_f32(
+                    &iq,
+                    &iw,
+                    cache.idx_table(),
+                    &r.list,
+                    m,
+                    from,
+                    m + (n_total - from),
+                    n_total,
+                    &mut r.scores,
+                    cache.chunk_size(),
+                    cache.format(),
+                    self.indexer_scale,
+                    Some(stream),
+                )?;
+            }
+            if t == 1 && !force_indexer && run_full_scan {
                 maybe_dump_topk_scores(
                     scores
                         .as_ref()
@@ -1352,7 +1504,67 @@ impl NanoSparseModel {
             let verify_rows = verify_multi_topk()
                 && t > 1
                 && (0..t).all(|i| first_pos + i + 1 >= MULTI_TOPK_MIN_CELLS.max(top_k + 1));
-            if verify_rows {
+            if let (Some(from), Some(r)) = (reuse_from, reuse_state.as_mut()) {
+                // Top-k over the candidates, then candidate positions to
+                // cells.  Kept cells are ascending and below `from`, the new
+                // cells follow, so the cells stay ascending.
+                let m = r.list.len();
+                let n_cand = m + (n_total - from);
+                gpu::nano_sparse_topk_f32(
+                    &r.scores,
+                    None,
+                    n_cand,
+                    &mut selected,
+                    1,
+                    n_cand,
+                    top_k,
+                    Some(stream),
+                )?;
+                gpu::nano_sparse_candidates_to_cells_u32(
+                    &mut selected,
+                    &r.list,
+                    m,
+                    from,
+                    top_k,
+                    Some(stream),
+                )?;
+                if reuse_cfg.is_some_and(|c| c.diag) {
+                    if r.exact.is_none() {
+                        r.exact = Some(DeviceBuf::<u32>::alloc(top_k)?);
+                    }
+                    if r.common.is_none() {
+                        r.common = Some(DeviceBuf::<u32>::from_slice(&[0u32], None)?);
+                        r.common_seen = 0;
+                    }
+                    let exact = r.exact.as_mut().unwrap();
+                    gpu::nano_sparse_topk_multi_f32(
+                        scores,
+                        None,
+                        n_total,
+                        exact,
+                        1,
+                        n_total,
+                        top_k,
+                        Some(stream),
+                    )?;
+                    let common = r.common.as_mut().unwrap();
+                    gpu::nano_sparse_count_common_u32(
+                        &selected,
+                        r.exact.as_ref().unwrap(),
+                        top_k,
+                        common,
+                        Some(stream),
+                    )?;
+                    let total = common.to_vec(Some(stream))?[0];
+                    let recall = total.wrapping_sub(r.common_seen) as f64 / top_k as f64;
+                    r.common_seen = total;
+                    let mut stats = recall_stats();
+                    let s = stats.entry(layer).or_insert(RecallStats { min: f64::INFINITY, ..Default::default() });
+                    s.checked += 1;
+                    s.sum += recall;
+                    s.min = s.min.min(recall);
+                }
+            } else if verify_rows {
                 // Opt-in: one multi-block launch per verify row, each with its
                 // own causal length.  Same cells as the single-block kernel.
                 for i in 0..t {
@@ -1400,6 +1612,30 @@ impl NanoSparseModel {
                 top_k,
                 Some(stream),
             )?;
+        }
+        if let (Some(c), Some(mut r)) = (reuse_cfg, reuse_state.take()) {
+            if reuse_from.is_none() {
+                // Full scan: keep its best cells for the next tokens.
+                gpu::nano_sparse_topk_multi_f32(
+                    scores.as_ref().ok_or("sparse top-k scores are missing")?,
+                    None,
+                    n_total,
+                    &mut r.list,
+                    1,
+                    n_total,
+                    c.keep,
+                    Some(stream),
+                )?;
+                r.full_pos = Some(n_total);
+            }
+            let mut stats = recall_stats();
+            let s = stats.entry(layer).or_insert(RecallStats { min: f64::INFINITY, ..Default::default() });
+            if reuse_from.is_some() {
+                s.reused += 1;
+            } else {
+                s.full += 1;
+            }
+            cache.idx_reuse = Some(r);
         }
         nano_profile::span_end(stream);
 

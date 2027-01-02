@@ -124,6 +124,8 @@ pub(crate) struct MoeRun {
     hit_act: Option<DeviceBuf<u8>>,
     miss: VerifyGroupSubset,
     cpu_miss: VerifyGroupSubset,
+    /// `cpu_miss` running on the CPU helper; dropping it waits for the helper.
+    cpu_ticket: Option<CpuTicket>,
     first_pass: Option<RamPass>,
     copies_queued: bool,
     plan: Option<gpu::ExpertPlan>,
@@ -246,6 +248,7 @@ impl NanoMoeModel {
             hit_act: None,
             miss: VerifyGroupSubset::default(),
             cpu_miss: VerifyGroupSubset::default(),
+            cpu_ticket: None,
             first_pass: None,
             copies_queued: false,
             plan: None,
@@ -412,6 +415,7 @@ impl NanoMoeModel {
                 (run.cpu_miss, run.miss) = self.split_cpu_misses(run.layer, &run.all_ids, miss);
                 let first = run.miss.passes(self.verify.as_ref().unwrap().scratch_cap).swap_remove(0);
                 run.first_pass = Some(self.queue_ram_pass(run, &first, true)?);
+                run.cpu_ticket = self.start_cpu_misses(run.layer, &run.cpu_miss, run.tokens)?;
             }
         } else {
             let in_ram = |id| self.warehouse.is_ram_or_vram_resident(layer, id) == Some(true);
@@ -550,8 +554,9 @@ impl NanoMoeModel {
             }
             self.launch_missed(run, &pass.ram, &pass.ptrs, false, stream)?;
             if i == 0 {
-                let cpu_miss = std::mem::take(&mut run.cpu_miss);
-                if !cpu_miss.group_expert_ids.is_empty() {
+                // The helper's job is collected after the SSD reads below.
+                if run.cpu_ticket.is_none() && !run.cpu_miss.group_expert_ids.is_empty() {
+                    let cpu_miss = std::mem::take(&mut run.cpu_miss);
                     self.compute_cpu_misses(run.layer, &cpu_miss, run.tokens, &mut run.down, stream)?;
                 }
             }
@@ -578,6 +583,10 @@ impl NanoMoeModel {
                 v.picks.copied_late.record(Some(&self.router_stream))?;
             }
             self.launch_missed(run, &pass.ssd, &ptrs, true, stream)?;
+        }
+        if let Some(ticket) = run.cpu_ticket.take() {
+            let cpu_miss = std::mem::take(&mut run.cpu_miss);
+            self.finish_cpu_misses(ticket, &cpu_miss, &mut run.down, stream)?;
         }
         Ok(())
     }

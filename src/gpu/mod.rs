@@ -102,6 +102,29 @@ fn device_cache() -> MutexGuard<'static, DeviceCache> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Free every cached device buffer and return the bytes given back.  Call it
+/// when the buffer sizes change for good, such as after a long prompt, so
+/// the VRAM of the old sizes can hold other data.  Each `hipFree` waits for
+/// the GPU.
+pub fn device_cache_release() -> usize {
+    let buffers: Vec<(usize, usize)> = {
+        let mut cache = device_cache();
+        let all = cache
+            .free
+            .drain()
+            .flat_map(|(bytes, (_, ptrs))| ptrs.into_iter().map(move |p| (p, bytes)))
+            .collect();
+        cache.cached_bytes = 0;
+        all
+    };
+    let mut freed = 0;
+    for (ptr, bytes) in buffers {
+        free_device(ptr as *mut c_void);
+        freed += bytes;
+    }
+    freed
+}
+
 static FREES: AtomicU64 = AtomicU64::new(0);
 static FREE_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -637,6 +660,91 @@ impl GpuScalar for i32 {}
 impl GpuScalar for u8 {}
 impl GpuScalar for i8 {}
 
+/// `SWIK_VRAM_TRACE=1`: diagnostic that tracks live [`DeviceBuf`] memory and
+/// its peak, printed by [`vram_trace`].  Off, it costs one cached flag test.
+fn vram_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SWIK_VRAM_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[derive(Default)]
+struct VramLive {
+    buffers: HashMap<usize, usize>,
+    live: usize,
+    peak: usize,
+}
+
+fn vram_live() -> MutexGuard<'static, VramLive> {
+    static LIVE: OnceLock<Mutex<VramLive>> = OnceLock::new();
+    LIVE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Synchronize the device and trim its default memory pool to nothing.
+/// Returns the bytes the pool held before.  Diagnostic.
+pub fn trim_default_pool() -> Result<usize, String> {
+    let mut reserved = 0usize;
+    check_hip(unsafe { ffi::my_hip_trim_default_pool(0, &mut reserved) }, "trim_default_pool")?;
+    Ok(reserved)
+}
+
+/// VRAM of this process from the DRM fdinfo of its GPU file descriptors
+/// (Linux), counting each DRM client once.
+fn process_vram_bytes() -> Option<usize> {
+    let dir = std::fs::read_dir("/proc/self/fdinfo").ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for entry in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().to_string())
+        };
+        let Some(client) = field("drm-client-id:") else { continue };
+        if !seen.insert(client) {
+            continue;
+        }
+        if let Some(v) = field("drm-memory-vram:") {
+            let kib: usize = v.trim_end_matches("KiB").trim().parse().unwrap_or(0);
+            total += kib * 1024;
+        }
+    }
+    (!seen.is_empty()).then_some(total)
+}
+
+/// With `SWIK_VRAM_TRACE=1`, print free VRAM, the live and peak
+/// [`DeviceBuf`] bytes since the previous call, and the largest live sizes.
+pub fn vram_trace(label: &str) {
+    if !vram_trace_on() {
+        return;
+    }
+    let free = free_mem_bytes(0).unwrap_or(0);
+    let mut v = vram_live();
+    let mut sizes: HashMap<usize, usize> = HashMap::new();
+    for &bytes in v.buffers.values() {
+        *sizes.entry(bytes).or_default() += 1;
+    }
+    let mut sizes: Vec<(usize, usize)> = sizes.into_iter().collect();
+    sizes.sort_unstable_by_key(|&(bytes, n)| std::cmp::Reverse(bytes * n));
+    let mib = |b: usize| b as f64 / (1 << 20) as f64;
+    let top: Vec<String> = sizes
+        .iter()
+        .take(10)
+        .map(|&(bytes, n)| format!("{:.1}MiBx{n}", mib(bytes)))
+        .collect();
+    eprintln!(
+        "[vram] {label}: free {:.0} MiB, process {:.0} MiB, DeviceBuf live {:.0} MiB in {} buffers, peak since last {:.0} MiB, device cache {:.0} MiB; largest {}",
+        mib(free),
+        mib(process_vram_bytes().unwrap_or(0)),
+        mib(v.live),
+        v.buffers.len(),
+        mib(v.peak),
+        mib(device_cache().cached_bytes),
+        top.join(" ")
+    );
+    v.peak = v.live;
+}
+
 /// Owned, typed GPU VRAM buffer.  Small buffers are recycled through the
 /// bounded device cache on drop; large buffers call `hipFree`.
 ///
@@ -662,6 +770,12 @@ impl<T: GpuScalar> DeviceBuf<T> {
                 ptr = cached;
             } else {
                 check_hip(unsafe { ffi::my_hip_malloc(&mut ptr, bytes) }, "hip_malloc")?;
+            }
+            if vram_trace_on() {
+                let mut v = vram_live();
+                v.buffers.insert(ptr as usize, bytes);
+                v.live += bytes;
+                v.peak = v.peak.max(v.live);
             }
         }
         Ok(Self {
@@ -799,6 +913,12 @@ impl<T: GpuScalar> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let bytes = self.len * std::mem::size_of::<T>();
+            if vram_trace_on() {
+                let mut v = vram_live();
+                if let Some(b) = v.buffers.remove(&(self.ptr as usize)) {
+                    v.live -= b;
+                }
+            }
             // A large buffer is freed at once, which waits for the GPU.
             if bytes > DEVICE_CACHE_MAX_BUFFER_BYTES || !beside::hold(self.ptr, bytes) {
                 device_cache_give(self.ptr, bytes);
@@ -3649,6 +3769,117 @@ pub fn nano_sparse_indexer_scores_f32(
             )
         },
         "nano_sparse_indexer_scores_f32",
+    )
+}
+
+/// Indexer scores of one query over candidate cells: `list[..m]`, then
+/// `first_new`, `first_new + 1`, ... up to `n_cand` candidates.  A candidate
+/// gets the same score as [`nano_sparse_indexer_scores_f32`] gives its cell.
+/// The listed cells must be below `n_total`.
+#[allow(clippy::too_many_arguments)]
+pub fn nano_sparse_indexer_scores_list_f32(
+    q: &DeviceBuf<f32>,
+    weights: &DeviceBuf<f32>,
+    idx_table: &DeviceBuf<u64>,
+    list: &DeviceBuf<u32>,
+    m: usize,
+    first_new: usize,
+    n_cand: usize,
+    n_total: usize,
+    scores: &mut DeviceBuf<f32>,
+    chunk_size: usize,
+    format: KvFormat,
+    weight_scale: f32,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    const HEADS: usize = 4;
+    const DIM: usize = 128;
+    if n_cand == 0
+        || m > n_cand
+        || m > list.len()
+        || first_new + (n_cand - m) > n_total
+        || chunk_size == 0
+        || q.len() < HEADS * DIM
+        || weights.len() < HEADS
+        || scores.len() < n_cand
+        || idx_table.len() <= (n_total - 1) / chunk_size
+    {
+        return Err(format!(
+            "nano_sparse_indexer_scores_list_f32 size mismatch (m={m}, first_new={first_new}, n_cand={n_cand}, n={n_total})"
+        ));
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_indexer_scores_list_f32(
+                q.as_ptr(),
+                weights.as_ptr(),
+                idx_table.as_ptr(),
+                list.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(first_new).map_err(|_| "first_new overflow")?,
+                i32::try_from(n_cand).map_err(|_| "n_cand overflow")?,
+                scores.as_mut_ptr(),
+                i32::try_from(chunk_size).map_err(|_| "chunk_size overflow")?,
+                (format == KvFormat::Fp8) as i32,
+                weight_scale,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_indexer_scores_list_f32",
+    )
+}
+
+/// Replace the first `k` candidate positions in `selected` by their cells
+/// (the candidate order of [`nano_sparse_indexer_scores_list_f32`]).
+pub fn nano_sparse_candidates_to_cells_u32(
+    selected: &mut DeviceBuf<u32>,
+    list: &DeviceBuf<u32>,
+    m: usize,
+    first_new: usize,
+    k: usize,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if k == 0 || selected.len() < k || m > list.len() {
+        return Err("nano_sparse_candidates_to_cells_u32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_candidates_to_cells_u32(
+                selected.as_mut_ptr(),
+                list.as_ptr(),
+                i32::try_from(m).map_err(|_| "m overflow")?,
+                i32::try_from(first_new).map_err(|_| "first_new overflow")?,
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_candidates_to_cells_u32",
+    )
+}
+
+/// Add to `count[0]` the number of cells in `a[..k]` that are also in
+/// `b[..k]`.  Both lists must be ascending.
+pub fn nano_sparse_count_common_u32(
+    a: &DeviceBuf<u32>,
+    b: &DeviceBuf<u32>,
+    k: usize,
+    count: &mut DeviceBuf<u32>,
+    stream: Option<&GpuStream>,
+) -> Result<(), String> {
+    if k == 0 || a.len() < k || b.len() < k || count.len() == 0 {
+        return Err("nano_sparse_count_common_u32 size mismatch".into());
+    }
+    check_hip(
+        unsafe {
+            ffi::my_hip_nano_sparse_count_common_u32(
+                a.as_ptr(),
+                b.as_ptr(),
+                i32::try_from(k).map_err(|_| "k overflow")?,
+                count.as_mut_ptr(),
+                stream_ptr(stream),
+            )
+        },
+        "nano_sparse_count_common_u32",
     )
 }
 

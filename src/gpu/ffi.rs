@@ -60,6 +60,7 @@ unsafe extern "C" {
 
     pub fn my_hip_malloc(ptr_out: *mut *mut c_void, bytes: usize) -> i32;
     pub fn my_hip_free(ptr: *mut c_void) -> i32;
+    pub fn my_hip_trim_default_pool(keep: usize, reserved_before_out: *mut usize) -> i32;
     pub fn my_hip_memcpy_h2d(
         dst_dev: *mut c_void,
         src_host: *const c_void,
@@ -954,6 +955,35 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn my_hip_nano_sparse_indexer_scores_list_f32(
+        q: *const f32,
+        weights: *const f32,
+        idx_table: *const u64,
+        list: *const u32,
+        m: i32,
+        first_new: i32,
+        n_cand: i32,
+        scores: *mut f32,
+        chunk_size: i32,
+        kv_fp8: i32,
+        weight_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_nano_sparse_candidates_to_cells_u32(
+        selected: *mut u32,
+        list: *const u32,
+        m: i32,
+        first_new: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn my_hip_nano_sparse_count_common_u32(
+        a: *const u32,
+        b: *const u32,
+        k: i32,
+        count: *mut u32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn my_hip_nano_sparse_fill_dense_indices_u32(
         n_allowed: *const i32,
         fixed_n: i32,

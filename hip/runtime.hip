@@ -132,6 +132,35 @@ int32_t my_hip_malloc(void** ptr_out, size_t bytes) {
     return static_cast<int32_t>(hipMalloc(ptr_out, bytes));
 }
 
+// Wait for the device, report the bytes the default memory pool holds, then
+// trim it to `keep` bytes.  A diagnostic: hipMalloc memory is not pool memory
+// unless the runtime routes it through the pool.
+int32_t my_hip_trim_default_pool(size_t keep, size_t* reserved_before_out) {
+    hipError_t err = hipDeviceSynchronize();
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    int device = 0;
+    err = hipGetDevice(&device);
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    hipMemPool_t pool;
+    err = hipDeviceGetDefaultMemPool(&pool, device);
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    uint64_t reserved = 0;
+    err = hipMemPoolGetAttribute(pool, hipMemPoolAttrReservedMemCurrent, &reserved);
+    if (err != hipSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    if (reserved_before_out) {
+        *reserved_before_out = static_cast<size_t>(reserved);
+    }
+    return static_cast<int32_t>(hipMemPoolTrimTo(pool, keep));
+}
+
 int32_t my_hip_free(void* ptr) {
     if (!ptr) {
         return static_cast<int32_t>(hipSuccess);

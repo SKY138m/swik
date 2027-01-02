@@ -2,9 +2,16 @@
 //!
 //! A missed expert that would not stay in VRAM costs a PCIe copy that is used
 //! once.  Computing some of them on the CPU meanwhile shortens the copy queue.
+//!
+//! [`VerifyCpu::start`] hands the work to a helper thread, which waits for the
+//! latent rows and runs the worker pool while the caller goes on queueing GPU
+//! work; [`VerifyCpu::finish`] collects it.  The helper sleeps between jobs.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::gguf::GgmlType;
 use crate::nano::expert::kernels::MAX_TOKENS;
@@ -66,6 +73,148 @@ impl WorkItem for Task<'_> {
     }
 }
 
+/// Compute `misses` on `pool`; row `r` of `out` receives the entries whose
+/// output row is `r`.  Returns the number of rounds of tasks.
+fn compute(
+    kernel: CpuKernel,
+    pool: &ExpertPool,
+    threads: usize,
+    shape: ExpertShape,
+    misses: &[CpuMiss<'_>],
+    latent: &[f32],
+    out: &mut [f32],
+) -> Result<usize, String> {
+    let tasks: Vec<Task<'_>> = misses
+        .iter()
+        .flat_map(|miss| miss.items.chunks(MAX_TOKENS).map(move |items| (miss, items)))
+        .map(|(miss, items)| Task {
+            kernel,
+            shape,
+            miss,
+            items,
+            latent,
+            done: Mutex::new(Err("CPU expert was not computed".into())),
+        })
+        .collect();
+    pool.run(&tasks)?;
+    let d = shape.d;
+    let rounds = tasks.len().div_ceil(threads);
+    for task in tasks {
+        let rows = task.done.into_inner().map_err(|_| "CPU expert worker panicked")??;
+        for (&(_, to), row) in task.items.iter().zip(rows.chunks_exact(d)) {
+            out[to * d..(to + 1) * d].copy_from_slice(row);
+        }
+    }
+    Ok(rounds)
+}
+
+/// Where the helper finds the latent rows: host memory that a GPU kernel
+/// fills, then sets `*flag` to `want` with release order.
+#[derive(Clone, Copy)]
+pub struct LatentMail {
+    pub flag: *const u32,
+    pub want: u32,
+    pub rows: *const f32,
+    pub len: usize,
+}
+
+/// One expert of an asynchronous job, by address.
+struct RawMiss {
+    up: (*const u8, usize),
+    down: (*const u8, usize),
+    items: Vec<(usize, usize)>,
+}
+
+/// (compute seconds, rounds) or the error.
+type JobResult = Result<(f64, usize), String>;
+
+struct Job {
+    shape: ExpertShape,
+    misses: Vec<RawMiss>,
+    latent: LatentMail,
+    out: (*mut f32, usize),
+    cancel: Arc<AtomicBool>,
+    done: SyncSender<JobResult>,
+}
+
+// SAFETY: the addresses stay valid until the job's ticket has received its
+// result (`CpuTicket::wait` or its drop), and only the helper touches `out`
+// in the meantime.
+unsafe impl Send for Job {}
+
+/// Longest wait for the latent rows before the helper gives up.
+const LATENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn run_job(kernel: CpuKernel, pool: &ExpertPool, threads: usize, job: &Job) -> JobResult {
+    // SAFETY: see `Job`; the flag is a u32 in pinned host memory.
+    let flag = unsafe { AtomicU32::from_ptr(job.latent.flag as *mut u32) };
+    let deadline = Instant::now() + LATENT_TIMEOUT;
+    let mut spins = 0u32;
+    while flag.load(Ordering::Acquire) != job.latent.want {
+        if job.cancel.load(Ordering::Acquire) {
+            return Err("CPU experts were cancelled".into());
+        }
+        spins = spins.wrapping_add(1);
+        if spins % 1024 == 0 && Instant::now() > deadline {
+            return Err("the latent rows for the CPU experts never arrived".into());
+        }
+        std::hint::spin_loop();
+    }
+    let started = Instant::now();
+    // SAFETY: see `Job`; the acquire load above orders the reads of the rows.
+    let latent = unsafe { std::slice::from_raw_parts(job.latent.rows, job.latent.len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(job.out.0, job.out.1) };
+    let misses: Vec<CpuMiss<'_>> = job
+        .misses
+        .iter()
+        .map(|m| CpuMiss {
+            up: unsafe { std::slice::from_raw_parts(m.up.0, m.up.1) },
+            down: unsafe { std::slice::from_raw_parts(m.down.0, m.down.1) },
+            items: m.items.clone(),
+        })
+        .collect();
+    let rounds = compute(kernel, pool, threads, job.shape, &misses, latent, out)?;
+    Ok((started.elapsed().as_secs_f64(), rounds))
+}
+
+struct Helper {
+    jobs: Option<Sender<Job>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A job handed to the helper.  Dropping it before [`VerifyCpu::finish`]
+/// cancels the job and waits until the helper no longer reads its memory.
+pub struct CpuTicket {
+    cancel: Arc<AtomicBool>,
+    done: Option<Receiver<JobResult>>,
+    misses: usize,
+}
+
+impl CpuTicket {
+    fn wait(&mut self) -> JobResult {
+        let done = self.done.take().ok_or("CPU experts were already collected")?;
+        done.recv().map_err(|_| "the CPU expert helper stopped".to_string())?
+    }
+}
+
+impl Drop for CpuTicket {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            self.cancel.store(true, Ordering::Release);
+            let _ = done.recv();
+        }
+    }
+}
+
 /// Worker pool and the measured speeds that decide the split.
 pub struct VerifyCpu {
     kernel: CpuKernel,
@@ -75,6 +224,7 @@ pub struct VerifyCpu {
     /// Seconds in which every worker finishes one task; 0 before the first.
     round_s: f64,
     pub computed: u64,
+    helper: Option<Helper>,
 }
 
 impl VerifyCpu {
@@ -86,7 +236,84 @@ impl VerifyCpu {
             copy_bytes_s,
             round_s: 0.0,
             computed: 0,
+            helper: None,
         }
+    }
+
+    fn note_rounds(&mut self, seconds: f64, rounds: usize, misses: usize) {
+        if rounds > 0 {
+            let s = seconds / rounds as f64;
+            self.round_s = if self.round_s == 0.0 { s } else { 0.9 * self.round_s + 0.1 * s };
+        }
+        self.computed += misses as u64;
+    }
+
+    fn helper(&mut self) -> Result<&Sender<Job>, String> {
+        if self.helper.is_none() {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            let (kernel, pool, threads) = (self.kernel, self.pool.clone(), self.threads);
+            let handle = std::thread::Builder::new()
+                .name("cpu-experts".into())
+                .spawn(move || {
+                    // Sleeps in recv() between jobs.
+                    while let Ok(job) = queue.recv() {
+                        let result = run_job(kernel, &pool, threads, &job);
+                        let _ = job.done.send(result);
+                    }
+                })
+                .map_err(|e| format!("CPU expert helper: {e}"))?;
+            self.helper = Some(Helper { jobs: Some(jobs), handle: Some(handle) });
+        }
+        self.helper
+            .as_ref()
+            .and_then(|h| h.jobs.as_ref())
+            .ok_or_else(|| "CPU expert helper is gone".to_string())
+    }
+
+    /// Start `misses` on the helper thread.  It waits for `latent` to arrive,
+    /// then fills `out` as [`Self::run`] does.
+    ///
+    /// # Safety
+    ///
+    /// The expert bytes, `latent.rows`, `latent.flag` and `out` must stay valid
+    /// and `out` untouched by anyone else until the ticket has been passed to
+    /// [`Self::finish`] or dropped.
+    pub unsafe fn start(
+        &mut self,
+        shape: ExpertShape,
+        misses: &[CpuMiss<'_>],
+        latent: LatentMail,
+        out: (*mut f32, usize),
+    ) -> Result<CpuTicket, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done, result) = mpsc::sync_channel(1);
+        let job = Job {
+            shape,
+            misses: misses
+                .iter()
+                .map(|m| RawMiss {
+                    up: (m.up.as_ptr(), m.up.len()),
+                    down: (m.down.as_ptr(), m.down.len()),
+                    items: m.items.clone(),
+                })
+                .collect(),
+            latent,
+            out,
+            cancel: cancel.clone(),
+            done,
+        };
+        self.helper()?
+            .send(job)
+            .map_err(|_| "the CPU expert helper stopped".to_string())?;
+        Ok(CpuTicket { cancel, done: Some(result), misses: misses.len() })
+    }
+
+    /// Wait for a job of [`Self::start`].  Only its compute time counts toward
+    /// the speed that decides the split.
+    pub fn finish(&mut self, mut ticket: CpuTicket) -> Result<(), String> {
+        let (seconds, rounds) = ticket.wait()?;
+        self.note_rounds(seconds, rounds, ticket.misses);
+        Ok(())
     }
 
     /// How many of the misses the CPU takes.  `entries` holds the entry counts
@@ -125,32 +352,8 @@ impl VerifyCpu {
         out: &mut [f32],
     ) -> Result<(), String> {
         let started = Instant::now();
-        let tasks: Vec<Task<'_>> = misses
-            .iter()
-            .flat_map(|miss| miss.items.chunks(MAX_TOKENS).map(move |items| (miss, items)))
-            .map(|(miss, items)| Task {
-                kernel: self.kernel,
-                shape,
-                miss,
-                items,
-                latent,
-                done: Mutex::new(Err("CPU expert was not computed".into())),
-            })
-            .collect();
-        self.pool.run(&tasks)?;
-        let d = shape.d;
-        let rounds = tasks.len().div_ceil(self.threads);
-        for task in tasks {
-            let rows = task.done.into_inner().map_err(|_| "CPU expert worker panicked")??;
-            for (&(_, to), row) in task.items.iter().zip(rows.chunks_exact(d)) {
-                out[to * d..(to + 1) * d].copy_from_slice(row);
-            }
-        }
-        if rounds > 0 {
-            let s = started.elapsed().as_secs_f64() / rounds as f64;
-            self.round_s = if self.round_s == 0.0 { s } else { 0.9 * self.round_s + 0.1 * s };
-        }
-        self.computed += misses.len() as u64;
+        let rounds = compute(self.kernel, &self.pool, self.threads, shape, misses, latent, out)?;
+        self.note_rounds(started.elapsed().as_secs_f64(), rounds, misses.len());
         Ok(())
     }
 }

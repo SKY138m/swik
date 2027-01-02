@@ -38,7 +38,7 @@ use crate::nano::expert::copy::{build_unpacked_down, unpacked_down_bytes};
 use crate::nano::expert::overlap::{OtherCpuLoad, OverlapRing};
 use crate::nano::expert::pcie::{PcieMissRow, PcieShareController};
 use crate::nano::expert::pool::{ExpertPool, WorkItem};
-use crate::nano::expert::verify::{CpuMiss, ExpertShape, VerifyCpu};
+use crate::nano::expert::verify::{CpuMiss, CpuTicket, ExpertShape, LatentMail, VerifyCpu};
 use crate::nano::expert::{expert_forward, CpuKernel};
 use crate::nano::quant;
 use crate::nano_gpu::{NanoGpuModel, NanoNormed, NanoUpdate, quant_matmul_from_q8, quant_matmul_pair_from_q8,
@@ -180,6 +180,33 @@ impl OverlapTimings {
             0.0
         }
     }
+}
+
+/// How `--mtp-cpu-share` runs its CPU experts.  `SWIK_CPU_SHARE=sync` computes
+/// them on the host thread where they are needed (the earlier behavior),
+/// `none` gives the CPU no share (diagnostic: the same host path, GPU only);
+/// the default starts them on a helper thread right after the copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuShareMode {
+    Async,
+    Sync,
+    None,
+}
+
+/// PLAN step 3 switch; off unless `SWIK_CPU_SHARE_SSD=1`.
+fn cpu_share_beside_ssd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWIK_CPU_SHARE_SSD").is_ok_and(|v| v == "1"))
+}
+
+pub(crate) fn cpu_share_mode() -> CpuShareMode {
+    static MODE: std::sync::OnceLock<CpuShareMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SWIK_CPU_SHARE").as_deref() {
+        Err(_) | Ok("async") => CpuShareMode::Async,
+        Ok("sync") => CpuShareMode::Sync,
+        Ok("none") => CpuShareMode::None,
+        Ok(other) => panic!("SWIK_CPU_SHARE={other:?}: use async, sync or none"),
+    })
 }
 
 /// Verify passes counted by the host mirror of the [`gpu::SpecMiss`] rule.
@@ -2805,10 +2832,17 @@ impl NanoMoeModel {
         let Some(cpu) = self.verify_cpu.as_mut() else {
             return none(miss);
         };
+        if cpu_share_mode() == CpuShareMode::None {
+            return none(miss);
+        }
         let w = &self.warehouse;
         let ids = &miss.group_expert_ids;
-        // SSD reads take longer than all copies, so copies are free then.
-        if ids.iter().any(|&id| w.is_ram_resident(layer as u32, id) != Some(true)) {
+        let in_ram = |id: u32| w.is_ram_resident(layer as u32, id) == Some(true);
+        // With a miss on SSD the CPU gets nothing by default.
+        // `SWIK_CPU_SHARE_SSD=1` lets it take the RAM misses and compute them
+        // while the SSD is read (PLAN step 3, not yet verified).
+        let ssd = ids.iter().any(|&id| !in_ram(id));
+        if ssd && !cpu_share_beside_ssd() {
             return none(miss);
         }
         // Only copies that would be used once are worth avoiding.
@@ -2816,7 +2850,7 @@ impl NanoMoeModel {
             .filter(|&g| {
                 let first = miss.item_token[miss.group_offsets[g] as usize] as usize;
                 let promote_ok = first < VERIFY_PROMOTE_TOKENS;
-                w.verify_copy_is_transient(layer as u32, ids[g], promote_ok, all_ids)
+                in_ram(ids[g]) && w.verify_copy_is_transient(layer as u32, ids[g], promote_ok, all_ids)
             })
             .collect();
         order.sort_by_key(|&g| miss.group_counts[g]);
@@ -2825,9 +2859,101 @@ impl NanoMoeModel {
             .first()
             .and_then(|&id| w.ram_expert_bytes(layer as u32, id))
             .map_or(0, |(up, down)| up.len() + down.len());
-        let take = cpu.share(&entries, ids.len(), bytes);
+        let ram_copies = ids.iter().filter(|&&id| in_ram(id)).count();
+        let take = cpu.share(&entries, ram_copies, bytes);
         let chosen: Vec<u32> = order[..take].iter().map(|&g| ids[g]).collect();
         split_verify_subset_by_residency(&miss, |id| chosen.contains(&id))
+    }
+
+    /// Start `miss` on the CPU helper thread, right after the copies of its
+    /// layer were queued.  None when the work must run in
+    /// [`Self::compute_cpu_misses`] instead (synchronous mode, or a latent
+    /// letter that only a staging copy completes).
+    fn start_cpu_misses(
+        &mut self,
+        layer: usize,
+        miss: &VerifyGroupSubset,
+        tokens: usize,
+    ) -> Result<Option<CpuTicket>, String> {
+        if miss.group_expert_ids.is_empty() || cpu_share_mode() != CpuShareMode::Async {
+            return Ok(None);
+        }
+        let NanoMoeModel { layers, warehouse, verify, verify_cpu, cfg, .. } = self;
+        let l = layers[layer].as_ref().ok_or("layer has no experts")?;
+        let v = verify.as_mut().ok_or("verify buffers are missing")?;
+        let cpu = verify_cpu.as_mut().ok_or("CPU experts are not enabled")?;
+        let Some((flag, want, rows)) = v.cpu_latent.letter() else {
+            return Ok(None);
+        };
+        let d = cfg.moe_latent_size;
+        let shape = ExpertShape { up_dtype: l.up_dtype, down_dtype: l.down_dtype, d, f: cfg.n_ff_exp[layer] };
+        let mut jobs = Vec::with_capacity(miss.group_expert_ids.len());
+        for (g, &id) in miss.group_expert_ids.iter().enumerate() {
+            let (up, down) = warehouse
+                .ram_expert_bytes(layer as u32, id)
+                .ok_or_else(|| format!("layer {layer} expert {id} left RAM during a verify batch"))?;
+            let first = miss.group_offsets[g] as usize;
+            let entries = first..first + miss.group_counts[g] as usize;
+            let items = entries
+                .map(|i| (miss.item_token[i] as usize, miss.item_out_slot[i] as usize))
+                .collect();
+            jobs.push(CpuMiss { up, down, items });
+        }
+        let latent = LatentMail { flag, want, rows: rows as *const f32, len: tokens * d };
+        let out = (v.cpu_down_pinned.as_mut_ptr() as *mut f32, v.cpu_down_pinned.len() / 4);
+        // SAFETY: the experts are RAM copies of this batch's picks, which no
+        // allocation evicts before the batch ends; `cpu_latent` is published
+        // again and `cpu_down_pinned` read only after this layer collects the
+        // ticket (run_misses), and dropping the ticket on an error waits for
+        // the helper.
+        let ticket = unsafe { cpu.start(shape, &jobs, latent, out)? };
+        Ok(Some(ticket))
+    }
+
+    /// Collect a job of [`Self::start_cpu_misses`] and queue the upload of its
+    /// output rows.
+    fn finish_cpu_misses(
+        &mut self,
+        ticket: CpuTicket,
+        miss: &VerifyGroupSubset,
+        down_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+        // The helper reads the flag itself; this wait reports a GPU error
+        // instead of letting the helper time out.  The ticket's drop cancels it.
+        let wait_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::CpuLatentWait);
+        let wait_result = v.cpu_latent.wait(stream);
+        mtp_profile::span_end(wait_mark, stream, 0);
+        wait_result?;
+        let cpu = self.verify_cpu.as_mut().ok_or("CPU experts are not enabled")?;
+        let cpu_mark = mtp_profile::span_begin(stream, mtp_profile::SpanKind::Cpu);
+        let cpu_result = cpu.finish(ticket);
+        mtp_profile::span_end(cpu_mark, stream, miss.group_expert_ids.len() as u64);
+        cpu_result?;
+        self.upload_cpu_rows(miss, down_out, stream)
+    }
+
+    fn upload_cpu_rows(
+        &mut self,
+        miss: &VerifyGroupSubset,
+        down_out: &mut DeviceBuf<f32>,
+        stream: &GpuStream,
+    ) -> Result<(), String> {
+        let d = self.cfg.moe_latent_size;
+        let v = self.verify.as_mut().ok_or("verify buffers are missing")?;
+        let mut slots: Vec<usize> = miss.item_out_slot.iter().map(|&s| s as usize).collect();
+        slots.sort_unstable();
+        for run in slots.chunk_by(|a, b| a + 1 == *b) {
+            let at = run[0] * d * 4;
+            gpu::memcpy_h2d_async(
+                unsafe { (down_out.device_ptr_mut() as *mut u8).add(at) } as *mut c_void,
+                unsafe { v.cpu_down_pinned.as_ptr().add(at) } as *const c_void,
+                run.len() * d * 4,
+                Some(stream),
+            )?;
+        }
+        Ok(())
     }
 
     /// Compute `miss` on the CPU and queue the upload of its output rows.
@@ -2883,18 +3009,7 @@ impl NanoMoeModel {
             miss.group_expert_ids.len() as u64,
         );
         cpu_result?;
-        let mut slots: Vec<usize> = miss.item_out_slot.iter().map(|&s| s as usize).collect();
-        slots.sort_unstable();
-        for run in slots.chunk_by(|a, b| a + 1 == *b) {
-            let at = run[0] * d * 4;
-            gpu::memcpy_h2d_async(
-                unsafe { (down_out.device_ptr_mut() as *mut u8).add(at) } as *mut c_void,
-                unsafe { v.cpu_down_pinned.as_ptr().add(at) } as *const c_void,
-                run.len() * d * 4,
-                Some(stream),
-            )?;
-        }
-        Ok(())
+        self.upload_cpu_rows(miss, down_out, stream)
     }
 
     /// Exact multi-token MoE layer for speculative verification (1..=8 tokens).

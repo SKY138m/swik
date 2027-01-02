@@ -41,6 +41,7 @@ int32_t my_hip_versions(int32_t* runtime_out, int32_t* driver_out);
 
 int32_t my_hip_malloc(void** ptr_out, size_t bytes);
 int32_t my_hip_free(void* ptr);
+int32_t my_hip_trim_default_pool(size_t keep, size_t* reserved_before_out);
 int32_t my_hip_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, void* stream);
 int32_t my_hip_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, void* stream);
 int32_t my_hip_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, void* stream);
@@ -1166,6 +1167,38 @@ int32_t my_hip_nano_sparse_indexer_scores_f32(
 
 /// Fill dense query rows with 0..n_allowed-1.  Rows with n_allowed > k are
 /// left to the top-k kernel.
+// Candidate reuse: score the cells `list[0..m)` and `first_new ..` up to
+// `n_cand` candidates for one query, exactly as the full scan scores them.
+int32_t my_hip_nano_sparse_indexer_scores_list_f32(
+    const float* q,
+    const float* weights,
+    const uint64_t* idx_table,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t n_cand,
+    float* scores,
+    int32_t chunk_size,
+    int32_t kv_fp8,
+    float weight_scale,
+    void* stream
+);
+int32_t my_hip_nano_sparse_candidates_to_cells_u32(
+    uint32_t* selected,
+    const uint32_t* list,
+    int32_t m,
+    int32_t first_new,
+    int32_t k,
+    void* stream
+);
+int32_t my_hip_nano_sparse_count_common_u32(
+    const uint32_t* a,
+    const uint32_t* b,
+    int32_t k,
+    uint32_t* count,
+    void* stream
+);
+
 int32_t my_hip_nano_sparse_fill_dense_indices_u32(
     const int32_t* n_allowed,
     int32_t fixed_n,
