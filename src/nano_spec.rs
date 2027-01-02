@@ -1040,6 +1040,18 @@ impl SpecSession {
             dflash: !suffix,
         };
         self.stats.record(&record);
+        if std::env::var_os("SWIK_ROUND_LOG").is_some() {
+            eprintln!(
+                "[round] dflash={} w={} acc={} draft_ms={:.2} verify_ms={:.2} round_ms={:.2} h2d={}",
+                u8::from(record.dflash),
+                record.width,
+                record.accepted,
+                record.draft_s * 1e3,
+                record.verify_s * 1e3,
+                record.round_s * 1e3,
+                model.moe.warehouse.stats().h2d_bytes
+            );
+        }
         if let (Some(p), true) = (&mut self.policy, judged) {
             p.record_dflash(&margins, accepted, draft_s, verify_s, misses);
         }
@@ -1421,6 +1433,18 @@ impl SpecSession {
             dflash: false,
         };
         self.stats.record(&record);
+        if std::env::var_os("SWIK_ROUND_LOG").is_some() {
+            eprintln!(
+                "[round] dflash={} w={} acc={} draft_ms={:.2} verify_ms={:.2} round_ms={:.2} h2d={}",
+                u8::from(record.dflash),
+                record.width,
+                record.accepted,
+                record.draft_s * 1e3,
+                record.verify_s * 1e3,
+                record.round_s * 1e3,
+                model.moe.warehouse.stats().h2d_bytes
+            );
+        }
         if let (Some(p), true) = (&mut self.policy, judged) {
             p.record(
                 &margins,
