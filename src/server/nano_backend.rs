@@ -471,6 +471,7 @@ impl NanoChatBackend {
                 prompt_tokens: req.prompt_tokens.len(),
                 prompt_secs,
                 stopped_on_cancel: true,
+                cached_tokens: outcome.reused_tokens,
                 ..Default::default()
             });
         }
@@ -549,6 +550,8 @@ impl NanoChatBackend {
             stopped_on_eos,
             stopped_on_cancel,
             stopped_on_callback,
+            cached_tokens: outcome.reused_tokens,
+            ..Default::default()
         })
     }
 }
