@@ -63,6 +63,7 @@ pub struct ServeArgs {
     pub prompt_cache: bool,
     pub prompt_cache_checkpoints: usize,
     pub prompt_cache_interval: usize,
+    pub prompt_cache_ram_gib: f64,
 }
 
 impl Default for ServeArgs {
@@ -112,6 +113,7 @@ impl Default for ServeArgs {
             prompt_cache: true,
             prompt_cache_checkpoints: 4,
             prompt_cache_interval: 16384,
+            prompt_cache_ram_gib: 2.0,
         }
     }
 }
@@ -179,7 +181,8 @@ pub fn usage() -> String {
                                    Keep prompt state between requests (default: on).\n\
                                    MTP/DFlash drafting disables it because drafter state is not cached.\n\
        --prompt-cache-checkpoints <N>  GDP checkpoints kept per conversation (default: 4)\n\
-       --prompt-cache-interval <N>     Tokens between GDP checkpoints (default: 16384)"
+       --prompt-cache-interval <N>     Tokens between GDP checkpoints (default: 16384)\n\
+       --prompt-cache-ram-gib <GiB>    RAM budget for saved conversations (default: 2)"
         .into()
 }
 
@@ -386,6 +389,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --prompt-cache-interval: {raw}"))?;
             }
+            "--prompt-cache-ram-gib" => {
+                let raw = next(&mut i, arg)?;
+                cfg.prompt_cache_ram_gib = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --prompt-cache-ram-gib: {raw}"))?;
+            }
             other => return Err(format!("unknown argument for `swik serve`: {other}")),
         }
         i += 1;
@@ -397,6 +406,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
     }
     if cfg.prompt_cache_interval == 0 {
         return Err("--prompt-cache-interval must be >= 1".into());
+    }
+    if !cfg.prompt_cache_ram_gib.is_finite() || cfg.prompt_cache_ram_gib < 0.0 {
+        return Err(format!(
+            "invalid --prompt-cache-ram-gib: {}",
+            cfg.prompt_cache_ram_gib
+        ));
     }
     if !cfg.fake && cfg.model.is_none() {
         return Err("provide `--model <path.gguf>` or `--fake`".into());
@@ -436,7 +451,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 SpecConfig, AUTO_SPEC_WIDTH, MAX_SPEC_WIDTH, PREFER_DFLASH_WHEN_BOTH,
             };
             use crate::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
-            use crate::server::nano_prompt_cache::PromptCacheConfig;
+            use crate::server::nano_prompt_cache::{gib_bytes, PromptCacheConfig};
             use crate::warehouse::ReplacePolicy;
 
             let replace = ReplacePolicy::parse(&cfg.replace)
@@ -474,6 +489,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 enabled: cfg.prompt_cache,
                 checkpoint_interval: cfg.prompt_cache_interval,
                 max_checkpoints: cfg.prompt_cache_checkpoints,
+                ram_limit_bytes: gib_bytes(cfg.prompt_cache_ram_gib)?,
             };
             let nano_cfg = NanoBackendConfig {
                 model_path: cfg.model.clone().expect("validated above"),

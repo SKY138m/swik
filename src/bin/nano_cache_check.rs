@@ -20,7 +20,7 @@ use swik::sampling::SamplingParams;
 use swik::server::engine::{BackendRequest, BackendStats, BackendStepControl, ChatBackend};
 use swik::server::nano_backend::{NanoBackendConfig, NanoChatBackend};
 use swik::server::nano_prompt_cache::{
-    PromptCacheConfig, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_CHECKPOINTS,
+    gib_bytes, PromptCacheConfig, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_CHECKPOINTS,
 };
 use swik::server::template::ReasoningEffort;
 use swik::tokenizer::Tokenizer;
@@ -35,6 +35,7 @@ struct Args {
     kv: KvFormat,
     interval: usize,
     checkpoints: usize,
+    ram_gib: f64,
     mtp_model: Option<PathBuf>,
     dflash_model: Option<PathBuf>,
     prefill_chunk: usize,
@@ -55,6 +56,7 @@ impl Default for Args {
             kv: KvFormat::Fp8,
             interval: DEFAULT_CHECKPOINT_INTERVAL,
             checkpoints: DEFAULT_MAX_CHECKPOINTS,
+            ram_gib: 2.0,
             mtp_model: None,
             dflash_model: None,
             prefill_chunk: 2048,
@@ -109,6 +111,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out.checkpoints = value
             .parse()
             .map_err(|_| format!("invalid --checkpoints: {value}"))?;
+    }
+    if let Some(value) = opt(args, "--ram-gib") {
+        out.ram_gib = value
+            .parse()
+            .map_err(|_| format!("invalid --ram-gib: {value}"))?;
     }
     if let Some(value) = opt(args, "--mtp-model") {
         out.mtp_model = Some(PathBuf::from(value));
@@ -246,12 +253,13 @@ fn backend_config(
     }
 }
 
-fn cache_config(args: &Args) -> PromptCacheConfig {
-    PromptCacheConfig {
+fn cache_config(args: &Args) -> Result<PromptCacheConfig, String> {
+    Ok(PromptCacheConfig {
         enabled: !args.no_prompt_cache,
         checkpoint_interval: args.interval,
         max_checkpoints: args.checkpoints,
-    }
+        ram_limit_bytes: gib_bytes(args.ram_gib)?,
+    })
 }
 
 fn generate(
@@ -455,9 +463,46 @@ fn run_kld(
 fn run_scenarios(
     backend: &mut NanoChatBackend,
     base: &[u32],
+    extra: &[u32],
+    steps: &[u32],
     anchor: usize,
 ) -> Result<(), String> {
     let anchor = Some(anchor.min(base.len().saturating_sub(2)).max(1));
+    let mut second = base[..4096.min(base.len())].to_vec();
+    for (index, token) in second.iter_mut().enumerate().skip(8) {
+        let candidate = extra[index % extra.len()];
+        *token = if candidate != base[index] {
+            candidate
+        } else {
+            base[index].wrapping_add(1) % 100_000
+        };
+    }
+    let mut a2 = base.to_vec();
+    a2.extend_from_slice(&extra[..16]);
+
+    // A -> B -> A
+    backend.debug_clear_cache();
+    let cancel = AtomicBool::new(false);
+    let (_, toks_a, _) = generate(backend, base, anchor, 1, &cancel)?;
+    let (_, toks_b, _) = generate(backend, &second, anchor, 1, &cancel)?;
+    println!(
+        "[scenario] A/B generated first tokens {:?} {:?}; now returning to A",
+        toks_a, toks_b
+    );
+    let (cached, reuse) = collect_cached(backend, &a2, anchor, steps, None)?;
+    if reuse < base.len() {
+        return Err(format!(
+            "A-B-A: restored with reuse {reuse}, expected at least {}",
+            base.len()
+        ));
+    }
+    let reference = collect_reference(backend, &a2, steps)?;
+    let (forward, backward) = mean_kld(&cached, &reference);
+    println!("[scenario] A-B-A: reuse={reuse} KL={forward:.6}/{backward:.6}");
+    if forward > 0.01 || backward > 0.01 {
+        return Err(format!("A-B-A KLD {forward:.6}/{backward:.6} exceeds 0.01"));
+    }
+
     // Cancel during a long prompt, then retry.
     backend.debug_clear_cache();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -531,7 +576,7 @@ fn run_262k(
     extra: &[u32],
     anchor: usize,
 ) -> Result<(), String> {
-    let cache = cache_config(args);
+    let cache = cache_config(args)?;
     let mut backend = NanoChatBackend::load(&backend_config(args, 262_144, cache))?;
     let cancel = AtomicBool::new(false);
     let anchor = Some(anchor.min(base.len().saturating_sub(2)).max(1));
@@ -575,7 +620,7 @@ fn run() -> Result<(), String> {
 
     match args.mode.as_str() {
         "kld" => {
-            let cache = cache_config(&args);
+            let cache = cache_config(&args)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
             if !backend.prompt_cache_active() {
@@ -584,16 +629,16 @@ fn run() -> Result<(), String> {
             run_kld(&mut backend, &base, &extra, steps, anchor, args.interval)?;
         }
         "scenarios" => {
-            let cache = cache_config(&args);
+            let cache = cache_config(&args)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
-            run_scenarios(&mut backend, &base, anchor)?;
+            run_scenarios(&mut backend, &base, &extra, steps, anchor)?;
         }
         "drafter" => {
             if args.mtp_model.is_none() && args.dflash_model.is_none() {
                 return Err("--mode drafter needs --mtp-model or --dflash-model".into());
             }
-            let cache = cache_config(&args);
+            let cache = cache_config(&args)?;
             let mut backend =
                 NanoChatBackend::load(&backend_config(&args, args.ctx, cache))?;
             run_drafter(&mut backend, &base, anchor)?;
