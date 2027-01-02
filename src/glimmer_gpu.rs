@@ -706,7 +706,10 @@ impl<'a> GlimmerGpuModel<'a> {
             return Ok(());
         }
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
-        gpu::compact_kv_rows_f32(&state.session.kv_table, pos_start, src_idx, kv_dim, Some(stream))
+        match &state.session.kv_table {
+            KvTable::Full(t) => gpu::compact_kv_rows_f32(t, pos_start, src_idx, kv_dim, Some(stream)),
+            KvTable::Compact(t) => t.compact(pos_start, src_idx, kv_dim, Some(stream)),
+        }
     }
 
     pub fn lookup_embeddings_host(&self, tokens: &[usize], out: &mut Vec<f32>) {
@@ -795,6 +798,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     s,
                 )?;
 
+                let _kv = state.session.layout(il).bind();
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::glimmer_attention_decode_q8_1_f32(
@@ -1062,6 +1066,7 @@ impl<'a> GlimmerGpuModel<'a> {
                 gpu::glimmer_gemm_x16(&w.verify_x16, &mut parts, n_embd, warmer, s)
             })?;
             run("attention", &[], &mut || {
+                let _kv = state.session.layout(il).bind();
                 gpu::glimmer_tree_attention(
                     [&w.q, &w.k, &w.v],
                     Some(&w.attn_gate),
@@ -1423,13 +1428,15 @@ impl<'a> GlimmerGpuModel<'a> {
 
             // KV cache write + GQA 16:1 attention
             let t0 = std::time::Instant::now();
+            let compact = state.session.is_compact();
+            let _kv = state.session.layout(il).bind();
             let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
             let swa = if layer.is_swa {
                 Some(self.cfg.swa_window)
             } else {
                 None
             };
-            if m == 1 {
+            if m == 1 && !compact {
                 gpu::kv_cache_write_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, kv_dim, s)?;
                 gpu::attention_step_f32(
                     &state.work.q,
@@ -1685,22 +1692,21 @@ impl<'a> GlimmerGpuModel<'a> {
         let model_id = self as *const Self as usize;
         let taps_ptr = taps_out.as_ref().map_or(0usize, |(buf, _)| buf.as_ptr() as usize);
         let key = (model_id, state.session.id, taps_ptr);
-        if !self.output_weight.is_interleaved || (state.work.verify_graph.is_some() && state.work.verify_graph_key == key) {
+        let slot = usize::from(taps_out.is_some());
+        if !self.output_weight.is_interleaved || state.work.verify_graphs[slot].as_ref().is_some_and(|g| g.key == key) {
             return Ok(());
         }
         stream.sync()?;
-        state.work.verify_graph = None;
-        let mut warmer = match state.work.verify_warmer.take() {
-            Some(w) => w,
-            None => gpu::GlimmerWarmer::new(4 * self.cfg.n_layer + 1, 4)?,
+        let (mut warmer, io) = match state.work.verify_graphs[slot].take() {
+            Some(g) => (g.warmer, g.io),
+            None => (
+                gpu::GlimmerWarmer::new(4 * self.cfg.n_layer + 1, 4)?,
+                gpu::GlimmerStepIo::new(16 * self.cfg.n_embd, gpu::GlimmerShortHead::WORDS)?,
+            ),
         };
         warmer.clear(stream)?;
-        let io = match state.work.verify_io.take() {
-            Some(io) => io,
-            None => gpu::GlimmerStepIo::new(16 * self.cfg.n_embd, gpu::GlimmerShortHead::WORDS)?,
-        };
         // Only checks of drafts come with taps, and they need no more than the best token.
-        state.work.short_head = if taps_out.is_some() { self.new_short_head()? } else { None };
+        let mut short_head = if taps_out.is_some() { self.new_short_head()? } else { None };
         stream.begin_capture()?;
         let w = &mut *state.work;
         io.record_input(
@@ -1709,20 +1715,17 @@ impl<'a> GlimmerGpuModel<'a> {
             &mut w.x,
             Some(stream),
         )?;
-        let short = state.work.short_head.is_some();
+        let short = short_head.is_some();
         self.verify_steps(state, &mut warmer, taps_out, !short, stream, &mut |_, _, step| step())?;
         let w = &mut *state.work;
         if short {
-            let y = self.record_short_head(&w.verify_x16, 16, &mut w.short_head, &io, 0, &mut warmer, stream)?;
+            let y = self.record_short_head(&w.verify_x16, 16, &mut short_head, &io, 0, &mut warmer, stream)?;
             io.record_argmax(y.ok_or("no high bits")?, 16, gpu::GlimmerShortHead::row_len(), Some(stream))?;
         } else {
             io.record_argmax(&w.verify_logits, 16, self.cfg.n_vocab, Some(stream))?;
         }
-        w.verify_short = short;
-        w.verify_graph = Some(stream.end_capture_instantiate()?);
-        w.verify_warmer = Some(warmer);
-        w.verify_io = Some(io);
-        w.verify_graph_key = key;
+        let exec = stream.end_capture_instantiate()?;
+        w.verify_graphs[slot] = Some(VerifyGraph { exec, warmer, io, _short_head: short_head, short, key });
         Ok(())
     }
 
@@ -1757,9 +1760,10 @@ impl<'a> GlimmerGpuModel<'a> {
         // One recorded graph of 16 tokens.  The tokens after the last see only
         // themselves, and their rows in the KV cache are free.
         if self.output_weight.is_interleaved {
-            if state.session.k_caches[0].len() < (pos_start + 16) * kv_dim {
+            if state.session.max_seq < pos_start + 16 {
                 return Err(format!("no room for 16 tokens at position {pos_start}"));
             }
+            let slot = usize::from(taps_out.is_some());
             self.prepare_verify(state, taps_out, stream)?;
             let (mut t, mut d, mut masks) = ([0usize; 16], [0i32; 16], std::array::from_fn::<i32, 16, _>(|i| 1 << i));
             t[..m].copy_from_slice(tokens);
@@ -1767,17 +1771,13 @@ impl<'a> GlimmerGpuModel<'a> {
             masks[..m].copy_from_slice(tree_masks);
             self.lookup_embeddings_host(&t, &mut state.work.host_embd_tmp);
             let w = &mut *state.work;
-            let (Some(graph), Some(warmer), Some(io)) =
-                (w.verify_graph.as_ref(), w.verify_warmer.as_mut(), w.verify_io.as_mut())
-            else {
-                return Err("verify graph was not captured".into());
-            };
-            io.set_input(pos_start as i32, Some([&d, &masks]), &w.host_embd_tmp)?;
-            graph.launch(stream)?;
-            warmer.launch()?;
-            let best = io.tokens(stream)?;
-            let list = io.results(stream)?;
-            let token = |v: i32| if w.verify_short { gpu::GlimmerStepIo::short_token(list, v as usize) } else { v as usize };
+            let g = w.verify_graphs[slot].as_mut().ok_or("verify graph was not captured")?;
+            g.io.set_input(pos_start as i32, Some([&d, &masks]), &w.host_embd_tmp)?;
+            g.exec.launch(stream)?;
+            g.warmer.launch()?;
+            let best = g.io.tokens(stream)?;
+            let list = g.io.results(stream)?;
+            let token = |v: i32| if g.short { gpu::GlimmerStepIo::short_token(list, v as usize) } else { v as usize };
             return Ok(best[..m].iter().map(|&v| token(v)).collect());
         }
 
@@ -1820,6 +1820,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.layout(il).bind();
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -1857,6 +1858,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.layout(il).bind();
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -1895,6 +1897,7 @@ impl<'a> GlimmerGpuModel<'a> {
                     gpu::rope_norm_tree_dev_f32(&mut state.work.k, None, m, n_kv, head_dim, head_dim, &state.work.verify_pos, &state.work.verify_depths, self.cfg.rope_freq_base, s)?;
                 }
 
+                let _kv = state.session.layout(il).bind();
                 let (k_cache, v_cache) = (&mut state.session.k_caches[il], &mut state.session.v_caches[il]);
                 let swa = if layer.is_swa { Some(self.cfg.swa_window) } else { None };
                 gpu::kv_cache_write_batch_f32(&state.work.k, &state.work.v, k_cache, v_cache, pos_start, m, kv_dim, s)?;
@@ -1973,33 +1976,206 @@ pub struct GlimmerGpuRun<'a> {
     pub work: &'a mut GlimmerGpuWorkspace,
 }
 
+/// A recorded pass over a tree of 16 tokens.
+struct VerifyGraph {
+    exec: GpuGraphExec,
+    warmer: gpu::GlimmerWarmer,
+    io: gpu::GlimmerStepIo,
+    _short_head: Option<gpu::GlimmerShortHead>,
+    /// The tokens are places in the short list.
+    short: bool,
+    key: (usize, usize, usize),
+}
+
+/// Element format of a KV cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    F32,
+    Q8,
+    Q4,
+}
+
+impl KvFormat {
+    /// Code shared with `hip/kv_store.h`.
+    fn code(self) -> i32 {
+        match self {
+            KvFormat::F32 => 0,
+            KvFormat::Q8 => 1,
+            KvFormat::Q4 => 2,
+        }
+    }
+
+    /// Bytes for `elems` elements, without the scales.
+    fn data_bytes(self, elems: usize) -> usize {
+        match self {
+            KvFormat::F32 => elems * 4,
+            KvFormat::Q8 => elems,
+            KvFormat::Q4 => elems / 2,
+        }
+    }
+
+    /// Bytes for `elems` elements: data plus one FP16 scale per 32 of them.
+    pub fn bytes(self, elems: usize) -> usize {
+        let scales = if self == KvFormat::F32 { 0 } else { elems / 32 * 2 };
+        self.data_bytes(elems) + scales
+    }
+}
+
+struct LayerKv {
+    fmt: KvFormat,
+    /// Ring positions, 0 when every position has its own slot.
+    cap: usize,
+    k_scale: Option<DeviceBuf<u16>>,
+    v_scale: Option<DeviceBuf<u16>>,
+}
+
+impl LayerKv {
+    fn is_compact(&self) -> bool {
+        self.cap > 0 || self.fmt != KvFormat::F32
+    }
+
+    fn layout(&self) -> gpu::KvLayout {
+        let ptr = |b: &Option<DeviceBuf<u16>>| b.as_ref().map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut u16);
+        gpu::KvLayout { k_scale: ptr(&self.k_scale), v_scale: ptr(&self.v_scale), fmt: self.fmt.code(), cap: self.cap as i32 }
+    }
+}
+
+/// Where the rows of all caches are, for the kernels that move them.
+enum KvTable {
+    Full(gpu::KvCacheTable),
+    Compact(gpu::KvRowsTable),
+}
+
 pub struct GlimmerGpuSession {
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
-    kv_table: gpu::KvCacheTable,
+    kv_table: KvTable,
     pub pos: usize,
     /// Unique per process; HIP graphs capture the KV cache pointers, so graph
     /// keys include this id when a workspace is shared by multiple sessions.
     pub id: usize,
+    /// Positions the session can hold.
+    pub max_seq: usize,
+    kv: Vec<LayerKv>,
 }
 
+/// Ring positions kept beyond the sliding window and one batch, so a short
+/// rewind finds the older window entries still in place.
+const RING_SLACK: usize = 64;
+
 impl GlimmerGpuSession {
+    /// Full-length F32 KV for every layer.
     pub fn new(cfg: &GlimmerConfig, max_seq_len: usize) -> Result<Self, String> {
+        Self::build(cfg, max_seq_len, None)
+    }
+
+    /// Sliding-window layers keep only a ring over the window, and global layers
+    /// store their KV in `global` format.  `max_batch` bounds one forward.
+    pub fn new_compact(
+        cfg: &GlimmerConfig,
+        max_seq_len: usize,
+        global: KvFormat,
+        max_batch: usize,
+    ) -> Result<Self, String> {
+        if cfg.head_dim != 128 || !gpu::wmma_gfx12_supported() {
+            return Err("compact KV needs head_dim 128 on gfx1200/gfx1201".into());
+        }
+        Self::build(cfg, max_seq_len, Some((global, Self::ring_positions(cfg, max_batch))))
+    }
+
+    /// Ring length of a compact session's sliding-window layers.
+    pub fn ring_positions(cfg: &GlimmerConfig, max_batch: usize) -> usize {
+        cfg.swa_window + max_batch.max(32) + RING_SLACK
+    }
+
+    fn build(
+        cfg: &GlimmerConfig,
+        max_seq_len: usize,
+        compact: Option<(KvFormat, usize)>,
+    ) -> Result<Self, String> {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         let mut k_caches = Vec::with_capacity(cfg.n_layer);
         let mut v_caches = Vec::with_capacity(cfg.n_layer);
-        for _ in 0..cfg.n_layer {
-            k_caches.push(DeviceBuf::alloc(max_seq_len * kv_dim)?);
-            v_caches.push(DeviceBuf::alloc(max_seq_len * kv_dim)?);
+        let mut kv = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let (fmt, cap, slots) = match compact {
+                Some((_, ring)) if cfg.sw_pattern[il] && ring < max_seq_len => {
+                    (KvFormat::F32, ring, ring)
+                }
+                Some((global, _)) if !cfg.sw_pattern[il] => (global, 0, max_seq_len),
+                _ => (KvFormat::F32, 0, max_seq_len),
+            };
+            let len = fmt.data_bytes(slots * kv_dim).div_ceil(4);
+            k_caches.push(DeviceBuf::alloc(len)?);
+            v_caches.push(DeviceBuf::alloc(len)?);
+            let scale = || -> Result<Option<DeviceBuf<u16>>, String> {
+                if fmt == KvFormat::F32 {
+                    Ok(None)
+                } else {
+                    Ok(Some(DeviceBuf::alloc(slots * kv_dim / 32)?))
+                }
+            };
+            kv.push(LayerKv { fmt, cap, k_scale: scale()?, v_scale: scale()? });
         }
+        let kv_table = if kv.iter().any(LayerKv::is_compact) {
+            let rows: Vec<_> = k_caches.iter().zip(&v_caches).zip(&kv).map(|((k, v), l)| (k, v, l.layout())).collect();
+            KvTable::Compact(gpu::KvRowsTable::new(&rows, kv_dim)?)
+        } else {
+            KvTable::Full(gpu::KvCacheTable::new(&k_caches, &v_caches)?)
+        };
         Ok(Self {
-            kv_table: gpu::KvCacheTable::new(&k_caches, &v_caches)?,
+            kv_table,
             k_caches,
             v_caches,
             pos: 0,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            max_seq: max_seq_len,
+            kv,
         })
+    }
+
+    /// Any layer stored as a ring or quantized.
+    pub fn is_compact(&self) -> bool {
+        matches!(self.kv_table, KvTable::Compact(_))
+    }
+
+    /// Layer `il`'s layout, to bind for its KV kernels.
+    pub fn layout(&self, il: usize) -> gpu::KvLayout {
+        self.kv[il].layout()
+    }
+
+    /// Positions a caller may rewind below the newest written one without the
+    /// ring layers losing window entries.  `None` when no layer is a ring.
+    pub fn rewind_limit(&self, cfg: &GlimmerConfig) -> Option<usize> {
+        let cap = self.kv.iter().filter(|l| l.cap > 0).map(|l| l.cap).min()?;
+        Some(cap + 1 - cfg.swa_window)
+    }
+
+    /// Copy the ring layers to host memory.
+    pub fn save_rings(&self, stream: &GpuStream) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::new();
+        for (il, l) in self.kv.iter().enumerate() {
+            if l.cap > 0 {
+                out.push(self.k_caches[il].to_vec(Some(stream))?);
+                out.push(self.v_caches[il].to_vec(Some(stream))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restore what [`Self::save_rings`] returned for this session.
+    pub fn load_rings(&mut self, saved: &[Vec<f32>], stream: &GpuStream) -> Result<(), String> {
+        let mut it = saved.iter();
+        for (il, l) in self.kv.iter().enumerate() {
+            if l.cap > 0 {
+                for buf in [&mut self.k_caches[il], &mut self.v_caches[il]] {
+                    let src = it.next().ok_or("ring snapshot is short")?;
+                    gpu::copy_prefix_h2d(buf, src, Some(stream))?;
+                }
+            }
+        }
+        stream.sync()
     }
 }
 
@@ -2029,8 +2205,6 @@ pub struct GlimmerGpuWorkspace {
     pub verify_x_sum16: DeviceBuf<f32>,
     pub verify_splitk: DeviceBuf<f32>,
     pub verify_logits: DeviceBuf<f32>,
-    short_head: Option<gpu::GlimmerShortHead>,
-    verify_short: bool,
     pub verify_ids: DeviceBuf<i32>,
     pub w_f16_scratch: DeviceBuf<u16>,
     pub x_f16_scratch: DeviceBuf<u16>,
@@ -2042,16 +2216,14 @@ pub struct GlimmerGpuWorkspace {
     pub decode_pos: DeviceBuf<i32>,
     pub decode_graph: Option<GpuGraphExec>,
     decode_warmer: Option<gpu::GlimmerWarmer>,
-    verify_warmer: Option<gpu::GlimmerWarmer>,
-    verify_io: Option<gpu::GlimmerStepIo>,
     verify_x16: DeviceBuf<u8>,
     decode_io: Option<gpu::GlimmerStepIo>,
     pub decode_graph_key: (usize, usize),
     pub verify_pos: DeviceBuf<i32>,
     pub verify_depths: DeviceBuf<i32>,
     pub verify_tree_mask: DeviceBuf<i32>,
-    pub verify_graph: Option<GpuGraphExec>,
-    pub verify_graph_key: (usize, usize, usize),
+    /// Without taps, which leaves all logits, and with taps, for checks of drafts.
+    verify_graphs: [Option<VerifyGraph>; 2],
 }
 
 /// Convenience wrapper that owns one session and one workspace.  Existing
@@ -2106,8 +2278,6 @@ impl GlimmerGpuWorkspace {
             verify_x_sum16: DeviceBuf::alloc(16 * (cfg.n_ff.max(cfg.n_embd) / 16).max(1))?,
             verify_splitk: DeviceBuf::alloc(8 * 16 * 8192)?,
             verify_logits: DeviceBuf::alloc(16 * cfg.n_vocab)?,
-            short_head: None,
-            verify_short: false,
             verify_ids: DeviceBuf::alloc(16)?,
             w_f16_scratch: DeviceBuf::alloc(if mb >= 2 { cfg.n_ff * cfg.n_embd } else { 1 })?,
             x_f16_scratch: DeviceBuf::alloc(if mb >= 2 { mb * cfg.n_ff } else { 1 })?,
@@ -2119,16 +2289,13 @@ impl GlimmerGpuWorkspace {
             decode_pos: DeviceBuf::alloc(1)?,
             decode_graph: None,
             decode_warmer: None,
-            verify_warmer: None,
-            verify_io: None,
             verify_x16: DeviceBuf::alloc(cfg.n_ff.max(cfg.n_embd) / 256 * gpu::X16_BYTES)?,
             decode_io: None,
             decode_graph_key: (0, 0),
             verify_pos: DeviceBuf::alloc(1)?,
             verify_depths: DeviceBuf::alloc(16)?,
             verify_tree_mask: DeviceBuf::alloc(16)?,
-            verify_graph: None,
-            verify_graph_key: (0, 0, 0),
+            verify_graphs: [None, None],
         };
         Ok(work)
     }

@@ -55,6 +55,7 @@ fn build_hip() {
     println!("cargo:rerun-if-changed=hip/glimmer_rows.h");
     println!("cargo:rerun-if-changed=hip/glimmer_gemm_rows.h");
     println!("cargo:rerun-if-changed=hip/prefetch.h");
+    println!("cargo:rerun-if-changed=hip/kv_store.h");
     println!("cargo:rerun-if-env-changed=HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");
     println!("cargo:rerun-if-env-changed=HIPCC");

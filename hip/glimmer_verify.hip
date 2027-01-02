@@ -7,6 +7,7 @@
 #include <cfloat>
 
 #include "glimmer_gemm_rows.h"
+#include "kv_store.h"
 #include "prefetch.h"
 
 namespace {
@@ -320,6 +321,65 @@ __device__ __forceinline__ void store_row(float* p, const Row128& r) {
     for (int i = 0; i < 16; ++i) *reinterpret_cast<float4*>(p + (i >> 1) * 16 + (i & 1) * 4) = r.v[i];
 }
 
+template <int FMT>
+struct Format { static constexpr int value = FMT; };
+
+// The Row128 of a row of a KV cache.
+template <int FMT>
+__device__ __forceinline__ Row128 load_kv(const float* row, const uint16_t* scale) {
+    Row128 r;
+    if constexpr (FMT == SWIK_KV_F32) {
+        row += (threadIdx.x >> 4 & 1) * 8;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) r.v[i] = *reinterpret_cast<const float4*>(row + (i >> 1) * 16 + (i & 1) * 4);
+    } else {
+        constexpr int kBits = FMT == SWIK_KV_Q8 ? 8 : 4;
+        const uint2 d2 = *reinterpret_cast<const uint2*>(scale);
+        const int from = (threadIdx.x >> 4 & 1) * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { // eight neighbors
+            const uint32_t pair = i < 4 ? d2.x : d2.y;
+            const float d = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(pair >> (i >> 1 & 1) * 16)));
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(row) + (from + i * 16) / (32 / kBits);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const auto code = [&](int e) __attribute__((always_inline)) -> float {
+                    if constexpr (FMT == SWIK_KV_Q8) {
+                        return d * static_cast<float>(static_cast<int8_t>(w[j] >> 8 * e));
+                    } else {
+                        return d * static_cast<float>(static_cast<int>(w[0] >> 4 * (4 * j + e) & 15u) - 8);
+                    }
+                };
+                r.v[2 * i + j] = {code(0), code(1), code(2), code(3)};
+            }
+        }
+    }
+    return r;
+}
+
+// Stores the same codes as swik_kv_store4.  All lanes of the wave call it.
+template <int FMT>
+__device__ __forceinline__ void store_kv(float* cache, uint16_t* scale, size_t at, const Row128& r) {
+    if constexpr (FMT == SWIK_KV_F32) {
+        store_row(cache + at, r);
+    } else {
+        const int half = threadIdx.x >> 4 & 1;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            float most = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) most = swik_kv_most(most, r.v[4 * b + i]);
+            most = swik_kv_most(most, __shfl_xor(most, 16));
+            const _Float16 d = swik_kv_scale<FMT>(most);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                swik_kv_put4<FMT>(cache, at + b * 32 + (i >> 1) * 16 + half * 8 + (i & 1) * 4, r.v[4 * b + i], d);
+            }
+            if (half == 0) scale[at / 32 + b] = __builtin_bit_cast(uint16_t, d);
+        }
+    }
+}
+
 __device__ __forceinline__ f16x8_t half8(const Row128& r, int i) {
     const float4 a = r.v[2 * i], b = r.v[2 * i + 1];
     return {static_cast<_Float16>(a.x), static_cast<_Float16>(a.y), static_cast<_Float16>(a.z), static_cast<_Float16>(a.w),
@@ -384,13 +444,14 @@ constexpr int kSlices = 4;
 // elementwise sigmoid gate (may be null).  Without depths and masks the tokens
 // follow each other, all see each other, and RoPE turns columns 64 apart.  A workgroup does two heads, which are 256 columns;
 // four waves share the keys of a head, 16 keys at a time.
+template <int FMT, bool RING>
 __global__ __launch_bounds__(256) void glimmer_tree_attention_kernel(
     const float* __restrict__ q, const float* __restrict__ k_in, const float* __restrict__ v_in,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm, float* k_cache, float* v_cache,
     const float* __restrict__ gate, X16* __restrict__ out, const int32_t* __restrict__ d_pos,
     const int32_t* __restrict__ d_depths, const int32_t* __restrict__ d_mask, int32_t n_heads, int32_t n_kv_heads,
     int32_t window, // 0: attend to everything, without RoPE
-    float freq_base, float eps
+    float freq_base, float eps, KvLayout kv
 ) {
     union Shared {
         struct { _Float16 v[128][16], p[16][16]; } wave[8];
@@ -436,12 +497,12 @@ __global__ __launch_bounds__(256) void glimmer_tree_attention_kernel(
 
     auto& mine = s.wave[wave];
     // 16 keys at once; sees(e): whether token e of this lane sees the lane's key.
-    const auto attend = [&](const Row128& kr, const float* v_row, auto sees) __attribute__((always_inline)) {
+    const auto attend = [&](const Row128& kr, auto fmt, const float* v_row, const uint16_t* v_scale, auto sees) __attribute__((always_inline)) {
         f16x8_t kf[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) kf[i] = half8(kr, i);
         asm volatile("" ::: "memory"); // too few registers for the floats of both rows
-        const Row128 vr = load_row(v_row);
+        const Row128 vr = load_kv<fmt.value>(v_row, v_scale);
         asm volatile("" ::: "memory");
         fp32x8_t sc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
@@ -482,29 +543,23 @@ __global__ __launch_bounds__(256) void glimmer_tree_attention_kernel(
         norm_rope(kr, k_norm, eps, my_pos, freq_base, d_depths == nullptr);
         if (h % (n_heads / n_kv_heads) == 0) {
             const Row128 vr = load_row(v_new);
-            const size_t row = static_cast<size_t>(pos + c) * stride + kv_h * 128 + half * 8;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                *reinterpret_cast<float4*>(k_cache + row + (i >> 1) * 16 + (i & 1) * 4) = kr.v[i];
-                *reinterpret_cast<float4*>(v_cache + row + (i >> 1) * 16 + (i & 1) * 4) = vr.v[i];
-            }
+            const size_t row = static_cast<size_t>(RING ? swik_kv_slot(kv, pos + c) : pos + c) * stride + kv_h * 128;
+            store_kv<FMT>(k_cache, kv.k_scale, row, kr);
+            store_kv<FMT>(v_cache, kv.v_scale, row, vr);
         }
-        attend(kr, v_new, [&](int e) __attribute__((always_inline)) { return (mask[e] >> c & 1u) != 0; });
+        attend(kr, Format<SWIK_KV_F32>{}, v_new, nullptr, [&](int e) __attribute__((always_inline)) { return (mask[e] >> c & 1u) != 0; });
     }
     const int begin = window > 0 ? max(0, pos + 1 - window) : 0;
     constexpr int kRound = 16 * kSlices;
+    int slot = RING ? swik_kv_slot(kv, begin) : 0; // of the first row of a round
     #pragma unroll 1
     for (int first = begin + slice * 16; first < pos; first += kRound) {
-        const int share = (h * kSlices + slice) * 1024;
-        const size_t next = static_cast<size_t>(first - slice * 16 + kRound) * stride + share;
-        if (share < kRound * stride && next + 1024 <= static_cast<size_t>(pos) * stride) {
-            swik_prefetch::data(k_cache + next);
-            swik_prefetch::data(v_cache + next);
-        }
-        const int at = first + c;
-        const size_t row = static_cast<size_t>(min(at, pos - 1)) * stride + kv_h * 128;
-        const Row128 kr = load_row(k_cache + row);
-        attend(kr, v_cache + row, [&](int e) __attribute__((always_inline)) { return at < pos && at >= start[e]; });
+        swik_kv_prefetch<FMT, RING>(k_cache, v_cache, kv, stride, slot, first - slice * 16, pos, kRound, h * kSlices + slice);
+        const int at = first + c, last = min(at, pos - 1);
+        const size_t row = static_cast<size_t>(RING ? swik_kv_wrap(kv, slot + last - (first - slice * 16)) : last) * stride + kv_h * 128;
+        const Row128 kr = load_kv<FMT>(swik_kv_at<FMT>(k_cache, row), kv.k_scale + row / 32);
+        attend(kr, Format<FMT>{}, swik_kv_at<FMT>(v_cache, row), kv.v_scale + row / 32, [&](int e) __attribute__((always_inline)) { return at < pos && at >= start[e]; });
+        if (RING) slot = swik_kv_wrap(kv, slot + kRound);
     }
 
     // Join the slices.
@@ -561,12 +616,13 @@ __global__ __launch_bounds__(256) void glimmer_tree_attention_kernel(
 // Norm and RoPE of 16 keys, and their rows of the KV cache.  One wave per head.
 __global__ __launch_bounds__(256) void glimmer_context_kv_kernel(
     const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ k_norm, float* __restrict__ k_cache,
-    float* __restrict__ v_cache, const int32_t* __restrict__ d_pos, int32_t n_kv_heads, float freq_base, float eps
+    float* __restrict__ v_cache, const int32_t* __restrict__ d_pos, int32_t n_kv_heads, float freq_base, float eps,
+    KvLayout kv
 ) {
     const int c = threadIdx.x & 15, h = blockIdx.x * 8 + (threadIdx.x >> 5), stride = n_kv_heads * 128;
     if (h >= n_kv_heads) return;
     const int pos = *d_pos + c, from = c * stride + h * 128;
-    const size_t to = static_cast<size_t>(pos) * stride + h * 128;
+    const size_t to = static_cast<size_t>(swik_kv_slot(kv, pos)) * stride + h * 128;
     Row128 r = load_row(k + from);
     norm_rope(r, k_norm, eps, pos, freq_base, true);
     store_row(k_cache + to, r);
@@ -820,9 +876,10 @@ extern "C" int32_t my_hip_glimmer_tree_attention(
     if (n_heads <= 0 || n_kv_heads <= 0 || n_heads % 2 != 0 || n_heads % n_kv_heads != 0) {
         return static_cast<int32_t>(hipErrorInvalidValue);
     }
-    hipLaunchKernelGGL(
+    SWIK_KV_LAUNCH_ROWS(
         glimmer_tree_attention_kernel, dim3(n_heads / 2), dim3(256), 0, static_cast<hipStream_t>(stream), q, k, v, q_norm,
-        k_norm, k_cache, v_cache, gate, static_cast<X16*>(out), d_pos, d_depths, d_mask, n_heads, n_kv_heads, window, freq_base, eps
+        k_norm, k_cache, v_cache, gate, static_cast<X16*>(out), d_pos, d_depths, d_mask, n_heads, n_kv_heads, window, freq_base, eps,
+        swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }
@@ -831,10 +888,10 @@ extern "C" int32_t my_hip_glimmer_context_kv(
     const float* k, const float* v, const float* k_norm, float* k_cache, float* v_cache, const int32_t* d_pos,
     int32_t n_kv_heads, float freq_base, float eps, void* stream
 ) {
-    if (n_kv_heads <= 0) return static_cast<int32_t>(hipErrorInvalidValue);
+    if (n_kv_heads <= 0 || swik_kv_layout.fmt != SWIK_KV_F32) return static_cast<int32_t>(hipErrorInvalidValue);
     hipLaunchKernelGGL(
         glimmer_context_kv_kernel, dim3((n_kv_heads + 7) / 8), dim3(256), 0, static_cast<hipStream_t>(stream), k, v, k_norm,
-        k_cache, v_cache, d_pos, n_kv_heads, freq_base, eps
+        k_cache, v_cache, d_pos, n_kv_heads, freq_base, eps, swik_kv_layout
     );
     return static_cast<int32_t>(hipGetLastError());
 }

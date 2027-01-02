@@ -1570,6 +1570,31 @@ int32_t my_hip_compact_kv_rows_f32(
     void*          stream
 );
 
+/// One K or V cache of my_hip_compact_kv_layout.
+typedef struct {
+    uint32_t* data;
+    uint16_t* scale; // null for F32
+    int32_t   words; // of `data` per position
+    int32_t   cap;   // ring positions, 0 = one slot per position
+} SwikKvRows;
+
+/// my_hip_compact_kv_rows_f32 for caches that are rings or quantized.
+int32_t my_hip_compact_kv_layout(
+    const SwikKvRows* caches, // on the device
+    int32_t           n_caches,
+    int32_t           pos_start,
+    const int32_t*    host_src_idx,
+    int32_t           n_keep,
+    int32_t           kv_dim,
+    void*             stream
+);
+
+/// How the KV kernels launched next by this thread store a layer (see
+/// hip/kv_store.h).  Null scales, fmt 0 and cap 0: F32, one slot per position.
+/// Only the batch writers, the batch and tree attention, and the Glimmer
+/// attention and context kernels follow it.
+void my_hip_set_kv_layout(uint16_t* k_scale, uint16_t* v_scale, int32_t fmt, int32_t cap);
+
 /// In-place topological row compaction (e.g. DFlash taps buffer, `src_idx[k] >= k`).
 int32_t my_hip_compact_rows_f32(
     float*         buf,

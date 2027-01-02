@@ -238,6 +238,7 @@ impl DFlashModel {
         stream: &GpuStream,
     ) -> Result<(), String> {
         let (st, s, h) = (state, Some(stream), self.cfg.n_embd);
+        let _kv = gpu::KvLayout::f32(st.ring).bind();
         let tap_dim = self.cfg.target_layers.len() * h;
         let warmer = if planned { &mut st.warmer } else { &mut st.unplanned };
         gpu::glimmer_to_x16(taps.unwrap_or(&st.taps_chunk), planned.then_some(&st.context_rows), &mut st.x16, tap_dim, s)?;
@@ -313,6 +314,7 @@ impl DFlashModel {
             gpu::glimmer_draft_conv(&st.df_norm, &st.df_delta, &layer.attn_conv_base, &mut st.x16, h, s)?;
             let mut qkv = [layer.attn_q.part(&mut st.q), layer.attn_k.part(&mut st.k), layer.attn_v.part(&mut st.v)];
             gpu::glimmer_gemm_x16(&st.x16, &mut qkv, h, &mut st.warmer, s)?;
+            let _kv = gpu::KvLayout::f32(st.ring).bind();
             gpu::glimmer_tree_attention(
                 [&st.q, &st.k, &st.v],
                 None,
@@ -622,6 +624,8 @@ pub struct DFlashState {
     io: gpu::GlimmerStepIo,
     unplanned: gpu::GlimmerWarmer,
     pub propose_graph_key: (usize, usize, usize),
+    /// Positions of the KV caches when they are rings, else 0.
+    ring: usize,
     pub k_caches: Vec<DeviceBuf<f32>>,
     pub v_caches: Vec<DeviceBuf<f32>>,
 }
@@ -643,7 +647,36 @@ impl DFlashState {
         });
     }
 
+    /// Before text that does not follow on the last round.
+    pub fn forget_round(&mut self) {
+        self.accepted = None;
+        self.checked = None;
+    }
+
     pub fn new(cfg: &DFlashConfig, max_seq_len: usize) -> Result<Self, String> {
+        Self::build(cfg, max_seq_len + cfg.block_size, 0)
+    }
+
+    /// For text of any length: the KV caches are rings of the window and `spare`
+    /// positions, at least 32.
+    pub fn new_ring(cfg: &DFlashConfig, spare: usize) -> Result<Self, String> {
+        let ring = cfg.swa_window + spare.max(2 * cfg.block_size);
+        Self::build(cfg, ring, ring)
+    }
+
+    /// The KV caches of a ring, to go back to with [`Self::load_ring`].
+    pub fn save_ring(&self, stream: &GpuStream) -> Result<Vec<Vec<f32>>, String> {
+        self.k_caches.iter().chain(&self.v_caches).map(|c| c.to_vec(Some(stream))).collect()
+    }
+
+    pub fn load_ring(&mut self, saved: &[Vec<f32>], stream: &GpuStream) -> Result<(), String> {
+        for (c, saved) in self.k_caches.iter_mut().chain(&mut self.v_caches).zip(saved) {
+            gpu::copy_prefix_h2d(c, saved, Some(stream))?;
+        }
+        stream.sync()
+    }
+
+    fn build(cfg: &DFlashConfig, positions: usize, ring: usize) -> Result<Self, String> {
         let m = cfg.block_size; // 16
         let h = cfg.n_embd;
         let q_dim = cfg.n_head * cfg.head_dim;
@@ -654,8 +687,8 @@ impl DFlashState {
         let mut k_caches = Vec::with_capacity(cfg.n_layer);
         let mut v_caches = Vec::with_capacity(cfg.n_layer);
         for _ in 0..cfg.n_layer {
-            k_caches.push(DeviceBuf::alloc((max_seq_len + m) * kv_dim)?);
-            v_caches.push(DeviceBuf::alloc((max_seq_len + m) * kv_dim)?);
+            k_caches.push(DeviceBuf::alloc(positions * kv_dim)?);
+            v_caches.push(DeviceBuf::alloc(positions * kv_dim)?);
         }
 
         Ok(Self {
@@ -687,6 +720,7 @@ impl DFlashState {
             io: gpu::GlimmerStepIo::new(h, (m - 1) * (32 + cfg.selector_rank) + gpu::GlimmerShortHead::WORDS)?,
             unplanned: gpu::GlimmerWarmer::new(cfg.n_layer + 1, 1)?,
             propose_graph_key: (0, 0, 0),
+            ring,
             k_caches,
             v_caches,
         })

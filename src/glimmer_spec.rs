@@ -9,7 +9,7 @@ use crate::dflash::{DFlashModel, DFlashState, SuffixDrafter};
 use crate::engine::{pick_one, DraftTree, Drafter, Model, Select, SpecStats, VerifyBatch};
 use crate::glimmer_gpu::GlimmerGpuSession;
 use crate::glimmer_model::GlimmerModel;
-use crate::gpu::DeviceBuf;
+use crate::gpu::{DeviceBuf, GpuStream};
 
 /// The DFlash model, its per-conversation state, and the target-tap buffer.
 pub struct DFlashRuntime {
@@ -59,6 +59,17 @@ impl GlimmerDrafter {
             t_commit_s: 0.0,
             last_root_only: false,
         }
+    }
+
+    /// Bring the KV cache of the DFlash model up to the last accepted token.
+    pub fn flush(&mut self, stream: &GpuStream) -> Result<(), String> {
+        let Some(df) = self.dflash.as_mut() else { return Ok(()) };
+        df.model.flush_accepted(&mut df.taps, &mut df.state, stream)
+    }
+
+    /// Hand the DFlash runtime back for the next request.
+    pub fn take_dflash(&mut self) -> Option<DFlashRuntime> {
+        self.dflash.take()
     }
 
     pub fn suffix_rounds(&self) -> usize {
